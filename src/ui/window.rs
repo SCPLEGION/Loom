@@ -1,0 +1,741 @@
+use gio::prelude::*;
+use gtk::prelude::*;
+use libadwaita as adw;
+
+/// Builds the window shell: an `adw::TabView`/`adw::TabBar` holding one or
+/// more tabs, each an independent `build_tab` instance (own toolbar,
+/// sidebar, file view, `AppState` - see that function's doc comment for
+/// what's shared vs. per-tab). `win.xyz` actions resolve per-tab (each
+/// tab's content root gets its own `"win"` `SimpleActionGroup`, which
+/// shadows anything registered directly on `window`/`app` under that same
+/// prefix for that tab's subtree) - `new-tab`/`close-tab` are therefore
+/// registered on `app` under `"app."` instead, since those two need to
+/// resolve identically no matter which tab has focus.
+pub fn build_window(
+    app: &adw::Application,
+    start_dir: std::path::PathBuf,
+    config: std::rc::Rc<crate::core::config::ConfigStore>,
+    folder_db: Option<std::rc::Rc<crate::core::folder_db::FolderDb>>,
+    index_db: Option<std::rc::Rc<crate::core::index_db::IndexDb>>,
+) -> adw::ApplicationWindow {
+    let tab_view = adw::TabView::new();
+    let tab_bar = adw::TabBar::builder().view(&tab_view).build();
+
+    let window_toolbar_view = adw::ToolbarView::new();
+    window_toolbar_view.add_top_bar(&tab_bar);
+    window_toolbar_view.set_content(Some(&tab_view));
+
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .default_width(1000)
+        .default_height(700)
+        .content(&window_toolbar_view)
+        .build();
+
+    // Confirms every close-page request immediately - a file manager has no
+    // "unsaved changes" concept to prompt about. Without a handler here,
+    // AdwTabView leaves the page waiting on a confirmation that never
+    // arrives and the tab never actually closes.
+    tab_view.connect_close_page(move |view, page| {
+        view.close_page_finish(page, true);
+        glib::Propagation::Stop
+    });
+
+    let (first_tab_content, _first_tab_state) = build_tab(
+        app,
+        &window,
+        config.clone(),
+        folder_db.clone(),
+        index_db.clone(),
+        start_dir.clone(),
+        true,
+    );
+    let first_page = tab_view.append(&first_tab_content);
+    first_page.set_title(&tab_title(&start_dir));
+    tab_view.set_selected_page(&first_page);
+
+    // Known v1 limitation: a new tab always starts at the user's home
+    // directory rather than "wherever the current tab is" - reading the
+    // active tab's directory back out would need `TabPage` <-> `AppState`
+    // bookkeeping this pass deliberately skips to keep the tabs feature's
+    // blast radius small. Same reasoning for plugins: `is_first_tab` means
+    // only the very first tab loads/binds `~/.config/filemanager/plugins`
+    // - the Lua API's `navigate`/`current_dir`/etc. calls act on that one
+    // tab's `AppState` regardless of which tab is focused when a plugin
+    // hook fires. Both are documented, not silent.
+    let new_tab_action = gio::SimpleAction::new("new-tab", None);
+    let app_for_new_tab = app.clone();
+    let window_for_new_tab = window.clone();
+    let tab_view_for_new_tab = tab_view.clone();
+    let config_for_new_tab = config.clone();
+    let folder_db_for_new_tab = folder_db.clone();
+    let index_db_for_new_tab = index_db.clone();
+    new_tab_action.connect_activate(move |_, _| {
+        let home = directories::BaseDirs::new()
+            .map(|b| b.home_dir().to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("/"));
+        let (content, _state) = build_tab(
+            &app_for_new_tab,
+            &window_for_new_tab,
+            config_for_new_tab.clone(),
+            folder_db_for_new_tab.clone(),
+            index_db_for_new_tab.clone(),
+            home.clone(),
+            false,
+        );
+        let page = tab_view_for_new_tab.append(&content);
+        page.set_title(&tab_title(&home));
+        tab_view_for_new_tab.set_selected_page(&page);
+    });
+    app.add_action(&new_tab_action);
+
+    let close_tab_action = gio::SimpleAction::new("close-tab", None);
+    let tab_view_for_close = tab_view.clone();
+    close_tab_action.connect_activate(move |_, _| {
+        // Refuses to close the last tab rather than leaving the window
+        // content-less (there's no "close window" fallback wired here).
+        if tab_view_for_close.n_pages() > 1 {
+            if let Some(page) = tab_view_for_close.selected_page() {
+                tab_view_for_close.close_page(&page);
+            }
+        }
+    });
+    app.add_action(&close_tab_action);
+
+    app.set_accels_for_action("app.new-tab", &["<Ctrl>t"]);
+    app.set_accels_for_action("app.close-tab", &["<Ctrl>w"]);
+
+    window.present();
+    window
+}
+
+fn tab_title(dir: &std::path::Path) -> String {
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.display().to_string())
+}
+
+/// Builds one tab's entire content: header bar, navigation toolbar,
+/// sidebar, file view, preview pane, and every `win.*` action/accel/menu
+/// entry this app defines - each tab is a fully independent
+/// `core::app_state::AppState` with its own history/selection/watcher, not
+/// a view onto shared state. `win.*` actions live in a `SimpleActionGroup`
+/// inserted on the returned root widget (not `window.add_action`, which
+/// would put them on the window's single shared native action map) so
+/// each tab's shortcuts/menus resolve against *that tab's* actions only -
+/// see `build_window`'s doc comment for why `new-tab`/`close-tab` are the
+/// one exception, registered on `app` instead.
+///
+/// `is_first_tab` gates the plugin system (discovery, loading, the
+/// "Plugins" context-menu section, custom columns, the `Startup` event):
+/// plugins bind to one `AppState` at load time, so only the first tab
+/// loads them - see the "known v1 limitation" note in `build_window`.
+fn build_tab(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    config: std::rc::Rc<crate::core::config::ConfigStore>,
+    folder_db: Option<std::rc::Rc<crate::core::folder_db::FolderDb>>,
+    index_db: Option<std::rc::Rc<crate::core::index_db::IndexDb>>,
+    start_dir: std::path::PathBuf,
+    is_first_tab: bool,
+) -> (gtk::Widget, crate::core::app_state::AppState) {
+    let action_group = gio::SimpleActionGroup::new();
+
+    let header_bar = adw::HeaderBar::builder()
+        .title_widget(&adw::WindowTitle::new("File Manager", ""))
+        .build();
+
+    let main_menu = gio::Menu::new();
+    main_menu.append(Some("New Tab"), Some("app.new-tab"));
+    main_menu.append(Some("Close Tab"), Some("app.close-tab"));
+    let organize_section = gio::Menu::new();
+    organize_section.append(Some("Organize Now"), Some("win.organize-now"));
+    main_menu.append_section(None, &organize_section);
+    let quick_open_section = gio::Menu::new();
+    quick_open_section.append(Some("Quick Open"), Some("win.quick-open"));
+    main_menu.append_section(None, &quick_open_section);
+    let settings_section = gio::Menu::new();
+    settings_section.append(Some("Settings"), Some("win.open-settings"));
+    main_menu.append_section(None, &settings_section);
+    let menu_button = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .menu_model(&main_menu)
+        .build();
+    header_bar.pack_end(&menu_button);
+
+    let (scrolled_file_view, store, selection_model, column_view, name_column, size_column, modified_column, file_view_state_cell) =
+        crate::ui::file_view::build_file_view(config.clone());
+    let (nav_box, back_button, forward_button, up_button, address_entry) =
+        crate::ui::toolbar::build_navigation_bar();
+
+    // "View" menu (grouping + row density): built here, alongside the
+    // hamburger Settings menu, for consistency - appended directly into the
+    // toolbar's nav_box rather than growing `build_navigation_bar`'s return
+    // tuple, since nav_box is already a plain gtk::Box the caller can append
+    // to.
+    let view_menu = gio::Menu::new();
+    let group_by_section = gio::Menu::new();
+    group_by_section.append(Some("No Grouping"), Some("win.group-by::none"));
+    group_by_section.append(Some("Group by Date"), Some("win.group-by::date"));
+    view_menu.append_section(None, &group_by_section);
+    let density_section = gio::Menu::new();
+    density_section.append(Some("Compact View"), Some("win.compact-view"));
+    density_section.append(Some("Show Preview"), Some("win.show-preview"));
+    view_menu.append_section(None, &density_section);
+    let view_menu_button = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .menu_model(&view_menu)
+        .build();
+    nav_box.append(&view_menu_button);
+
+    let status_label = gtk::Label::builder()
+        .halign(gtk::Align::Start)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(4)
+        .margin_bottom(4)
+        .build();
+
+    let state = crate::core::app_state::AppState::new(
+        store,
+        selection_model.clone(),
+        start_dir,
+        back_button.clone(),
+        forward_button.clone(),
+        up_button.clone(),
+        address_entry.clone(),
+        status_label.clone(),
+        config,
+        column_view.clone(),
+        name_column,
+        size_column,
+        modified_column,
+        folder_db,
+        index_db,
+    );
+    *file_view_state_cell.borrow_mut() = Some(state.clone());
+
+    let state_back = state.clone();
+    back_button.connect_clicked(move |_| {
+        state_back.go_back();
+    });
+
+    let state_forward = state.clone();
+    forward_button.connect_clicked(move |_| {
+        state_forward.go_forward();
+    });
+
+    let state_up = state.clone();
+    up_button.connect_clicked(move |_| {
+        state_up.go_up();
+    });
+
+    let state_address = state.clone();
+    address_entry.connect_activate(move |entry| {
+        state_address.navigate_to(std::path::PathBuf::from(entry.text().as_str()));
+    });
+
+    let (preview_widget, preview_controller) = crate::ui::preview_pane::build_preview_pane();
+    let preview_controller = std::rc::Rc::new(preview_controller);
+    // Hidden by default - `win.show-preview` (View menu) reveals it. Stays
+    // in the layout either way (see `content_paned` below); GtkPaned hides
+    // the separator/space for a non-visible child automatically.
+    preview_widget.set_visible(false);
+
+    let state_selection = state.clone();
+    let preview_controller_selection = preview_controller.clone();
+    selection_model.connect_selection_changed(move |_, _, _| {
+        state_selection.update_status();
+        let paths = state_selection.selected_paths();
+        let single = if paths.len() == 1 { paths.into_iter().next() } else { None };
+        preview_controller_selection.show(single);
+    });
+
+    let state_activate = state.clone();
+    let selection_model_activate = selection_model.clone();
+    column_view.connect_activate(move |_, position| {
+        if let Some(obj) = selection_model_activate.item(position) {
+            if let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
+                let entry = boxed.borrow::<crate::core::fs_model::FileEntry>();
+                if entry.is_dir {
+                    state_activate.navigate_to(entry.path.clone());
+                } else {
+                    let _ = gio::AppInfo::launch_default_for_uri(
+                        &gio::File::for_path(&entry.path).uri(),
+                        None::<&gio::AppLaunchContext>,
+                    );
+                }
+            }
+        }
+    });
+
+    let sidebar = crate::ui::sidebar::build_sidebar(state.clone());
+
+    let content_paned = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .start_child(&scrolled_file_view)
+        .end_child(&preview_widget)
+        .position(700)
+        .resize_start_child(true)
+        .shrink_start_child(false)
+        .build();
+
+    let paned = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .start_child(&sidebar)
+        .end_child(&content_paned)
+        .position(180)
+        .resize_start_child(false)
+        .shrink_start_child(false)
+        .build();
+
+    // Wraps the content (not the top/bottom bars) so undo/redo/paste/delete
+    // toasts float over the file view, matching Nautilus' toast placement.
+    let toast_overlay = adw::ToastOverlay::new();
+    toast_overlay.set_child(Some(&paned));
+
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header_bar);
+    toolbar_view.add_top_bar(&nav_box);
+    toolbar_view.set_content(Some(&toast_overlay));
+    toolbar_view.add_bottom_bar(&status_label);
+
+    let new_folder_action = gio::SimpleAction::new("new-folder", None);
+    let state_new_folder = state.clone();
+    new_folder_action.connect_activate(move |_, _| {
+        state_new_folder.create_new_folder();
+    });
+    action_group.add_action(&new_folder_action);
+
+    let rename_action = gio::SimpleAction::new("rename", None);
+    let state_rename = state.clone();
+    rename_action.connect_activate(move |_, _| {
+        state_rename.rename_selected();
+    });
+    action_group.add_action(&rename_action);
+
+    let bulk_rename_action = gio::SimpleAction::new("bulk-rename", None);
+    let state_bulk_rename = state.clone();
+    let window_bulk_rename = window.clone();
+    bulk_rename_action.connect_activate(move |_, _| {
+        crate::ui::bulk_rename_dialog::show_bulk_rename(
+            Some(&window_bulk_rename.clone().upcast::<gtk::Window>()),
+            state_bulk_rename.clone(),
+        );
+    });
+    action_group.add_action(&bulk_rename_action);
+
+    let delete_action = gio::SimpleAction::new("delete", None);
+    let state_delete = state.clone();
+    delete_action.connect_activate(move |_, _| {
+        state_delete.delete_selected(false);
+    });
+    action_group.add_action(&delete_action);
+
+    let delete_permanent_action = gio::SimpleAction::new("delete-permanent", None);
+    let state_delete_permanent = state.clone();
+    delete_permanent_action.connect_activate(move |_, _| {
+        state_delete_permanent.delete_selected(true);
+    });
+    action_group.add_action(&delete_permanent_action);
+
+    let copy_action = gio::SimpleAction::new("copy", None);
+    let state_copy = state.clone();
+    copy_action.connect_activate(move |_, _| {
+        state_copy.set_clipboard(crate::core::app_state::ClipboardMode::Copy);
+    });
+    action_group.add_action(&copy_action);
+
+    let cut_action = gio::SimpleAction::new("cut", None);
+    let state_cut = state.clone();
+    cut_action.connect_activate(move |_, _| {
+        state_cut.set_clipboard(crate::core::app_state::ClipboardMode::Cut);
+    });
+    action_group.add_action(&cut_action);
+
+    let paste_action = gio::SimpleAction::new("paste", None);
+    let state_paste = state.clone();
+    paste_action.connect_activate(move |_, _| {
+        state_paste.paste();
+    });
+    action_group.add_action(&paste_action);
+
+    let undo_action = gio::SimpleAction::new("undo", None);
+    undo_action.set_enabled(false);
+    let state_undo = state.clone();
+    undo_action.connect_activate(move |_, _| {
+        state_undo.undo();
+    });
+    action_group.add_action(&undo_action);
+
+    let redo_action = gio::SimpleAction::new("redo", None);
+    redo_action.set_enabled(false);
+    let state_redo = state.clone();
+    redo_action.connect_activate(move |_, _| {
+        state_redo.redo();
+    });
+    action_group.add_action(&redo_action);
+
+    let select_all_action = gio::SimpleAction::new("select-all", None);
+    let selection_model_select_all = selection_model.clone();
+    select_all_action.connect_activate(move |_, _| {
+        selection_model_select_all.select_all();
+    });
+    action_group.add_action(&select_all_action);
+
+    let clear_selection_action = gio::SimpleAction::new("clear-selection", None);
+    let selection_model_clear = selection_model.clone();
+    clear_selection_action.connect_activate(move |_, _| {
+        selection_model_clear.unselect_all();
+    });
+    action_group.add_action(&clear_selection_action);
+
+    let open_action = gio::SimpleAction::new("open", None);
+    let state_open = state.clone();
+    open_action.connect_activate(move |_, _| {
+        let paths = state_open.selected_paths();
+        if paths.len() == 1 {
+            let path = &paths[0];
+            if path.is_dir() {
+                state_open.navigate_to(path.clone());
+            } else {
+                let _ = gio::AppInfo::launch_default_for_uri(
+                    &gio::File::for_path(path).uri(),
+                    None::<&gio::AppLaunchContext>,
+                );
+            }
+        }
+    });
+    action_group.add_action(&open_action);
+
+    let open_with_action = gio::SimpleAction::new("open-with", None);
+    let state_open_with = state.clone();
+    let window_open_with = window.clone();
+    open_with_action.connect_activate(move |_, _| {
+        let paths = state_open_with.selected_paths();
+        if let Some(path) = paths.into_iter().next() {
+            crate::ui::open_with_dialog::show_open_with(
+                Some(&window_open_with.clone().upcast::<gtk::Window>()),
+                path,
+            );
+        }
+    });
+    action_group.add_action(&open_with_action);
+
+    let refresh_action = gio::SimpleAction::new("refresh", None);
+    let state_refresh = state.clone();
+    refresh_action.connect_activate(move |_, _| {
+        state_refresh.refresh();
+    });
+    action_group.add_action(&refresh_action);
+
+    let properties_action = gio::SimpleAction::new("properties", None);
+    let state_properties = state.clone();
+    let window_properties = window.clone();
+    properties_action.connect_activate(move |_, _| {
+        let paths = state_properties.selected_paths();
+        let entry = if paths.len() == 1 {
+            entry_from_path(&paths[0])
+        } else {
+            entry_from_path(&state_properties.current_dir())
+        };
+        if let Some(entry) = entry {
+            crate::ui::properties_dialog::show_properties(
+                Some(&window_properties.clone().upcast::<gtk::Window>()),
+                &entry,
+            );
+        }
+    });
+    action_group.add_action(&properties_action);
+
+    let add_bookmark_action = gio::SimpleAction::new("add-bookmark", None);
+    let state_add_bookmark = state.clone();
+    add_bookmark_action.connect_activate(move |_, _| {
+        let dir = state_add_bookmark.current_dir();
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
+        state_add_bookmark.add_bookmark(name, dir);
+    });
+    action_group.add_action(&add_bookmark_action);
+
+    // Stateful "group-by" action backing the View menu's radio-style entries:
+    // the activated target's string parameter ("none"/"date") both selects
+    // the grouping and becomes the new state, so the menu's checkmark tracks
+    // it automatically. `AppState::apply_group_for_current_dir` also calls
+    // `set_state` on this same action whenever the user navigates to a
+    // different folder, so the menu reflects *that* folder's remembered
+    // grouping rather than staying stuck on the previous one.
+    let group_by_action = gio::SimpleAction::new_stateful(
+        "group-by",
+        Some(glib::VariantTy::STRING),
+        &"none".to_variant(),
+    );
+    let state_group_by = state.clone();
+    group_by_action.connect_activate(move |action, parameter| {
+        let Some(value) = parameter.and_then(|v| v.str()) else {
+            return;
+        };
+        let group_by = match value {
+            "date" => crate::core::folder_db::GroupBy::Date,
+            _ => crate::core::folder_db::GroupBy::None,
+        };
+        state_group_by.set_group_by(group_by);
+        action.set_state(&value.to_variant());
+    });
+    action_group.add_action(&group_by_action);
+
+    // Stateful boolean "compact-view" action: a boolean-stateful action
+    // renders as a checkable menu item automatically in a PopoverMenu, no
+    // special menu-building needed beyond the plain `append` above.
+    let compact_view_action = gio::SimpleAction::new_stateful("compact-view", None, &false.to_variant());
+    let state_compact_view = state.clone();
+    compact_view_action.connect_activate(move |action, _parameter| {
+        let current = action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+        let new_value = !current;
+        state_compact_view.set_compact_view(new_value);
+        action.set_state(&new_value.to_variant());
+    });
+    action_group.add_action(&compact_view_action);
+
+    // Stateful boolean "show-preview" action, same idiom as compact-view.
+    // Toggling just flips the preview widget's visibility - GtkPaned
+    // collapses the separator/space for a hidden child on its own, no
+    // extra layout bookkeeping needed.
+    let show_preview_action = gio::SimpleAction::new_stateful("show-preview", None, &false.to_variant());
+    let preview_widget_toggle = preview_widget.clone();
+    let preview_controller_toggle = preview_controller.clone();
+    let state_show_preview = state.clone();
+    show_preview_action.connect_activate(move |action, _parameter| {
+        let current = action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+        let new_value = !current;
+        preview_widget_toggle.set_visible(new_value);
+        if new_value {
+            let paths = state_show_preview.selected_paths();
+            let single = if paths.len() == 1 { paths.into_iter().next() } else { None };
+            preview_controller_toggle.show(single);
+        }
+        action.set_state(&new_value.to_variant());
+    });
+    action_group.add_action(&show_preview_action);
+
+    let open_settings_action = gio::SimpleAction::new("open-settings", None);
+    let state_settings = state.clone();
+    let window_settings = window.clone();
+    open_settings_action.connect_activate(move |_, _| {
+        crate::ui::settings_dialog::show_settings(
+            Some(&window_settings.clone().upcast::<gtk::Window>()),
+            state_settings.clone(),
+            state_settings.config(),
+        );
+    });
+    action_group.add_action(&open_settings_action);
+
+    let organize_action = gio::SimpleAction::new("organize-now", None);
+    let state_organize = state.clone();
+    organize_action.connect_activate(move |_, _| {
+        state_organize.organize_now();
+    });
+    action_group.add_action(&organize_action);
+
+    let extract_archive_action = gio::SimpleAction::new("extract-archive", None);
+    let state_extract = state.clone();
+    extract_archive_action.connect_activate(move |_, _| {
+        state_extract.extract_selected_archive();
+    });
+    action_group.add_action(&extract_archive_action);
+
+    let compress_action = gio::SimpleAction::new("compress", None);
+    let state_compress = state.clone();
+    compress_action.connect_activate(move |_, _| {
+        state_compress.compress_selected();
+    });
+    action_group.add_action(&compress_action);
+
+    let quick_open_action = gio::SimpleAction::new("quick-open", None);
+    let state_quick_open = state.clone();
+    let window_quick_open = window.clone();
+    quick_open_action.connect_activate(move |_, _| {
+        crate::ui::quick_open::show_quick_open(
+            Some(&window_quick_open.clone().upcast::<gtk::Window>()),
+            state_quick_open.clone(),
+        );
+    });
+    action_group.add_action(&quick_open_action);
+
+    // App-level accelerators: idempotent to call once per tab (same
+    // action-name -> keybinding mapping every time), but only actually
+    // needs to run once. Left here rather than hoisted to `build_window`
+    // so `build_tab` stays a single self-contained unit - redundant calls
+    // on tab 2+ are harmless.
+    app.set_accels_for_action("win.new-folder", &["<Ctrl><Shift>n"]);
+    app.set_accels_for_action("win.rename", &["F2"]);
+    app.set_accels_for_action("win.bulk-rename", &["<Ctrl>F2"]);
+    app.set_accels_for_action("win.delete", &["Delete"]);
+    app.set_accels_for_action("win.delete-permanent", &["<Shift>Delete"]);
+    app.set_accels_for_action("win.copy", &["<Ctrl>c"]);
+    app.set_accels_for_action("win.cut", &["<Ctrl>x"]);
+    app.set_accels_for_action("win.paste", &["<Ctrl>v"]);
+    app.set_accels_for_action("win.undo", &["<Ctrl>z"]);
+    app.set_accels_for_action("win.redo", &["<Ctrl><Shift>z", "<Ctrl>y"]);
+    app.set_accels_for_action("win.select-all", &["<Ctrl>a"]);
+    app.set_accels_for_action("win.clear-selection", &["Escape"]);
+    app.set_accels_for_action("win.refresh", &["F5"]);
+    app.set_accels_for_action("win.properties", &["<Alt>Return"]);
+    app.set_accels_for_action("win.add-bookmark", &["<Ctrl>d"]);
+    app.set_accels_for_action("win.open-settings", &["<Ctrl>comma"]);
+    app.set_accels_for_action("win.quick-open", &["<Ctrl>k"]);
+
+    let context_menu = gio::Menu::new();
+    context_menu.append(Some("Open"), Some("win.open"));
+    context_menu.append(Some("Open With\u{2026}"), Some("win.open-with"));
+
+    let clipboard_section = gio::Menu::new();
+    clipboard_section.append(Some("Cut"), Some("win.cut"));
+    clipboard_section.append(Some("Copy"), Some("win.copy"));
+    clipboard_section.append(Some("Paste"), Some("win.paste"));
+    context_menu.append_section(None, &clipboard_section);
+
+    let undo_redo_section = gio::Menu::new();
+    undo_redo_section.append(Some("Undo"), Some("win.undo"));
+    undo_redo_section.append(Some("Redo"), Some("win.redo"));
+    context_menu.append_section(None, &undo_redo_section);
+
+    let modify_section = gio::Menu::new();
+    modify_section.append(Some("Rename"), Some("win.rename"));
+    modify_section.append(Some("Bulk Rename\u{2026}"), Some("win.bulk-rename"));
+    modify_section.append(Some("Delete"), Some("win.delete"));
+    modify_section.append(Some("Delete Permanently"), Some("win.delete-permanent"));
+    context_menu.append_section(None, &modify_section);
+
+    let new_section = gio::Menu::new();
+    new_section.append(Some("New Folder"), Some("win.new-folder"));
+    context_menu.append_section(None, &new_section);
+
+    let properties_section = gio::Menu::new();
+    properties_section.append(Some("Properties"), Some("win.properties"));
+    context_menu.append_section(None, &properties_section);
+
+    let organize_menu_section = gio::Menu::new();
+    organize_menu_section.append(Some("Organize Now"), Some("win.organize-now"));
+    context_menu.append_section(None, &organize_menu_section);
+
+    let archive_section = gio::Menu::new();
+    archive_section.append(Some("Extract Here"), Some("win.extract-archive"));
+    archive_section.append(Some("Compress to Zip"), Some("win.compress"));
+    context_menu.append_section(None, &archive_section);
+
+    // Live, initially-empty section for plugin-registered context-menu
+    // actions - appended now, before any plugin has loaded, so the
+    // already-built `PopoverMenu` below picks up later mutations
+    // automatically (`gio::Menu` is a live model). GTK hides empty
+    // sections, so zero plugins registering a menu action means no visible
+    // "Plugins" heading at all. Populated further down (first tab only -
+    // see `is_first_tab`), once `plugin_manager.load_all` has run.
+    let plugins_section = gio::Menu::new();
+    context_menu.append_section(None, &plugins_section);
+
+    let popover = gtk::PopoverMenu::from_model(Some(&context_menu));
+    popover.set_parent(&column_view);
+
+    let popover_click = popover.clone();
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(3);
+    gesture.connect_pressed(move |_, _, x, y| {
+        popover_click.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover_click.popup();
+    });
+    column_view.add_controller(gesture);
+
+    state.set_window(window);
+    state.set_toast_overlay(&toast_overlay);
+
+    if is_first_tab {
+        // Plugin system: discover and load `~/.config/filemanager/plugins/*.lua`
+        // now that `state` has a window (plugin dialogs need it as their
+        // transient parent) and every action/menu above is wired up.
+        // `Startup` is queued (not invoked synchronously - `emit` only ever
+        // enqueues + idle-schedules a drain) so its hooks run at the top of
+        // the main loop right after the window first appears. Only the
+        // first tab does this - see this function's doc comment.
+        let plugin_manager = crate::plugins::PluginManager::new();
+        state.set_plugin_manager(plugin_manager.clone());
+        plugin_manager.load_all(&state, &state.config());
+
+        // One parameterized dispatcher action for every plugin menu action,
+        // rather than N dynamically-named actions - no name-sanitization or
+        // collision bookkeeping needed, a single guarded dispatch site, and
+        // it matches this codebase's existing stateful-string action idiom
+        // (see `group-by` above). The clicked action's `action_id` travels
+        // as the action's target value, not baked into a detailed-action-
+        // name string (`"win.plugin-action::id"`), since that syntax breaks
+        // for any id containing characters outside GVariant's detailed-name
+        // grammar.
+        let plugin_action = gio::SimpleAction::new("plugin-action", Some(glib::VariantTy::STRING));
+        let state_plugin_action = state.clone();
+        let plugin_registry_for_dispatch = plugin_manager.registry();
+        plugin_action.connect_activate(move |_, parameter| {
+            let Some(action_id) = parameter.and_then(|v| v.str()) else {
+                return;
+            };
+            let ctx = crate::plugins::MenuContext {
+                selected: state_plugin_action.selected_paths(),
+                current_dir: state_plugin_action.current_dir(),
+            };
+            plugin_registry_for_dispatch.dispatch_menu_action(action_id, &ctx);
+        });
+        action_group.add_action(&plugin_action);
+
+        // Populate the "Plugins" context-menu section built earlier, now
+        // that every plugin's `setup()` has run and therefore registered
+        // every menu action it's ever going to (see
+        // `PluginRegistry::menu_snapshot`'s doc comment).
+        // `set_action_and_target_value`, not the `"win.plugin-action::id"`
+        // detailed-name string form, so `action_id` can safely contain
+        // arbitrary characters.
+        for (action_id, label) in plugin_manager.registry().menu_snapshot() {
+            let item = gio::MenuItem::new(Some(&label), None);
+            item.set_action_and_target_value(Some("win.plugin-action"), Some(&action_id.to_variant()));
+            plugins_section.append_item(&item);
+        }
+
+        // Custom columns (Phase 5): appended once, now that every plugin's
+        // `setup()` has registered every column it's ever going to
+        // (`columns_snapshot` is a one-time snapshot, same "must register
+        // in setup()" contract as the menu snapshot above). No sorter/id is
+        // attached - see `ui::file_view::append_plugin_column`'s doc
+        // comment - so these can never interfere with the three built-in
+        // columns' sorting or grouping.
+        for (column_id, title) in plugin_manager.registry().columns_snapshot() {
+            crate::ui::file_view::append_plugin_column(
+                &column_view,
+                plugin_manager.registry(),
+                column_id,
+                &title,
+                state.config(),
+            );
+        }
+
+        plugin_manager.emit(
+            crate::plugins::EventKind::Startup,
+            crate::plugins::EventPayload::None,
+        );
+    }
+
+    toolbar_view.insert_action_group("win", Some(&action_group));
+
+    (toolbar_view.upcast::<gtk::Widget>(), state)
+}
+
+fn entry_from_path(path: &std::path::Path) -> Option<crate::core::fs_model::FileEntry> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(crate::core::fs_model::FileEntry {
+        name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+        path: path.to_path_buf(),
+        is_dir: metadata.is_dir(),
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+        is_group_header: false,
+    })
+}

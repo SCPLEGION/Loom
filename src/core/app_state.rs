@@ -1,0 +1,1775 @@
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gio::prelude::*;
+use gtk::prelude::*;
+use libadwaita as adw;
+
+use crate::core::fs_model::{format_size, FileEntry};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardMode {
+    Copy,
+    Cut,
+}
+
+/// True if moving `src` into `dest_dir` is either a no-op (already there)
+/// or would require moving a directory into itself/one of its own
+/// descendants - both must be filtered out by `AppState::move_paths_into`
+/// before ever reaching `file_ops::move_paths`, since the latter's
+/// rename-then-copy-fallback would try to recursively copy a directory into
+/// itself once the initial `std::fs::rename` correctly fails with EINVAL.
+fn is_move_into_self_or_descendant(src: &Path, dest_dir: &Path) -> bool {
+    src.parent() == Some(dest_dir) || dest_dir.starts_with(src)
+}
+
+struct AppStateInner {
+    current_dir: RefCell<PathBuf>,
+    back_stack: RefCell<Vec<PathBuf>>,
+    forward_stack: RefCell<Vec<PathBuf>>,
+    store: gio::ListStore,
+    selection_model: gtk::MultiSelection,
+    back_button: gtk::Button,
+    forward_button: gtk::Button,
+    up_button: gtk::Button,
+    address_entry: gtk::Entry,
+    status_label: gtk::Label,
+    clipboard: RefCell<Option<(Vec<PathBuf>, ClipboardMode)>>,
+    window: RefCell<Option<gtk::Window>>,
+    config: Rc<crate::core::config::ConfigStore>,
+    bookmarks_list_box: RefCell<Option<gtk::ListBox>>,
+    column_view: gtk::ColumnView,
+    name_column: gtk::ColumnViewColumn,
+    size_column: gtk::ColumnViewColumn,
+    modified_column: gtk::ColumnViewColumn,
+    folder_db: Option<Rc<crate::core::folder_db::FolderDb>>,
+    last_sorted_dir: RefCell<Option<PathBuf>>,
+    last_entries: RefCell<Vec<FileEntry>>,
+    // Alongside `last_entries`, these two make the flicker-fix "unchanged"
+    // comparison in `reload()` also aware of the two purely-display-time
+    // render toggles this feature adds (grouping, row density) - neither is
+    // part of `FileEntry` content, so without tracking them here a
+    // `refresh()` triggered by `set_group_by`/`set_compact_view` on an
+    // otherwise-unchanged directory would hit the "unchanged, skip
+    // store repopulation" fast path and silently fail to re-render.
+    last_group_by: std::cell::Cell<crate::core::folder_db::GroupBy>,
+    last_compact_view: std::cell::Cell<bool>,
+    applying_remembered_sort: std::cell::Cell<bool>,
+    watcher: RefCell<
+        Option<
+            notify_debouncer_full::Debouncer<
+                notify_debouncer_full::notify::RecommendedWatcher,
+                notify_debouncer_full::RecommendedCache,
+            >,
+        >,
+    >,
+    watched_dir: RefCell<Option<PathBuf>>,
+    // `Arc`, not `Rc`, is deliberate: search snapshots must be cheaply
+    // cloneable (O(1) refcount bump) and `Send` so they can cross into
+    // `tokio::task::spawn_blocking` for background fuzzy matching without
+    // cloning the actual Vec contents on every keystroke.
+    index: RefCell<std::sync::Arc<Vec<crate::core::indexer::IndexedPath>>>,
+    index_db: Option<Rc<crate::core::index_db::IndexDb>>,
+    // Set by `navigate_and_select` (quick-open "reveal after navigating"),
+    // consumed by `reload()`'s callback once the store for the target
+    // directory is in its final state for that call.
+    pending_select: RefCell<Option<PathBuf>>,
+    // Set once by `ui::window::build_window` right after construction
+    // (mirrors `window`). `None` until then, and permanently `None` if the
+    // plugins directory can't be resolved - every call site treats absence
+    // as "no plugins configured yet", never as an error.
+    plugin_manager: RefCell<Option<Rc<crate::plugins::PluginManager>>>,
+    // File-op events (`FilesDeleted`/`FilesPasted`/`FileRenamed`/
+    // `DirChanged`) are queued here by their originating call sites instead
+    // of being emitted directly, and only actually forwarded to
+    // `plugin_manager` at the very end of `reload()`'s `spawn_local`
+    // continuation - i.e. only once the store/index/watcher for the
+    // resulting view are all consistent again. Queuing (rather than a
+    // direct `plugin_manager.emit(...)` call) also means these events don't
+    // require `plugin_manager` to be set yet: the very first `reload()` in
+    // `AppState::new` runs before `set_plugin_manager` does, and simply
+    // drains this into nothing (see `reload()`'s drain step).
+    undo_stack: crate::core::undo::UndoStack,
+    // Set once by `ui::window::build_window` (mirrors `window`/`set_window`).
+    // `None` until then; every call site treats absence as "no toast surface
+    // yet", never as an error - same precedent as `plugin_manager`.
+    toast_overlay: RefCell<Option<adw::ToastOverlay>>,
+    pending_plugin_events: RefCell<Vec<(crate::plugins::EventKind, crate::plugins::EventPayload)>>,
+}
+
+#[derive(Clone)]
+pub struct AppState(Rc<AppStateInner>);
+
+impl AppState {
+    pub fn new(
+        store: gio::ListStore,
+        selection_model: gtk::MultiSelection,
+        start_dir: PathBuf,
+        back_button: gtk::Button,
+        forward_button: gtk::Button,
+        up_button: gtk::Button,
+        address_entry: gtk::Entry,
+        status_label: gtk::Label,
+        config: Rc<crate::core::config::ConfigStore>,
+        column_view: gtk::ColumnView,
+        name_column: gtk::ColumnViewColumn,
+        size_column: gtk::ColumnViewColumn,
+        modified_column: gtk::ColumnViewColumn,
+        folder_db: Option<Rc<crate::core::folder_db::FolderDb>>,
+        index_db: Option<Rc<crate::core::index_db::IndexDb>>,
+    ) -> Self {
+        let state = AppState(Rc::new(AppStateInner {
+            current_dir: RefCell::new(start_dir),
+            back_stack: RefCell::new(Vec::new()),
+            forward_stack: RefCell::new(Vec::new()),
+            store,
+            selection_model,
+            back_button,
+            forward_button,
+            up_button,
+            address_entry,
+            status_label,
+            clipboard: RefCell::new(None),
+            window: RefCell::new(None),
+            config,
+            bookmarks_list_box: RefCell::new(None),
+            column_view,
+            name_column,
+            size_column,
+            modified_column,
+            folder_db,
+            last_sorted_dir: RefCell::new(None),
+            last_entries: RefCell::new(Vec::new()),
+            last_group_by: std::cell::Cell::new(crate::core::folder_db::GroupBy::None),
+            last_compact_view: std::cell::Cell::new(false),
+            applying_remembered_sort: std::cell::Cell::new(false),
+            watcher: RefCell::new(None),
+            watched_dir: RefCell::new(None),
+            index: RefCell::new(std::sync::Arc::new(Vec::new())),
+            index_db,
+            pending_select: RefCell::new(None),
+            plugin_manager: RefCell::new(None),
+            pending_plugin_events: RefCell::new(Vec::new()),
+            undo_stack: crate::core::undo::UndoStack::new(),
+            toast_overlay: RefCell::new(None),
+        }));
+        state.reload();
+        state.apply_group_for_current_dir();
+        let dir = state.current_dir();
+        state.start_watching(&dir);
+        state.build_index_now();
+
+        if let Some(sorter) = state
+            .0
+            .column_view
+            .sorter()
+            .and_downcast::<gtk::ColumnViewSorter>()
+        {
+            let state_col = state.clone();
+            sorter.connect_primary_sort_column_notify(move |sorter| {
+                state_col.handle_sort_change(sorter);
+            });
+            let state_order = state.clone();
+            sorter.connect_primary_sort_order_notify(move |sorter| {
+                state_order.handle_sort_change(sorter);
+            });
+        }
+
+        state
+    }
+
+    fn column_for(&self, col: crate::core::folder_db::SortColumn) -> gtk::ColumnViewColumn {
+        match col {
+            crate::core::folder_db::SortColumn::Name => self.0.name_column.clone(),
+            crate::core::folder_db::SortColumn::Size => self.0.size_column.clone(),
+            crate::core::folder_db::SortColumn::Modified => self.0.modified_column.clone(),
+        }
+    }
+
+    /// Applies the remembered sort for the current directory (or the smart
+    /// default — folders first, natural-order name — if nothing is
+    /// remembered). Guards `applying_remembered_sort` around the programmatic
+    /// sort change so the sorter-change persistence hook (connected in
+    /// `AppState::new`) doesn't treat this as a user-driven header click and
+    /// write it straight back to the database.
+    fn apply_sort_for_current_dir(&self) {
+        let dir = self.current_dir();
+        let (column, direction) = match self.0.folder_db.as_ref().and_then(|db| db.get_sort(&dir))
+        {
+            Some(state) => (
+                self.column_for(state.column),
+                if state.ascending {
+                    gtk::SortType::Ascending
+                } else {
+                    gtk::SortType::Descending
+                },
+            ),
+            None => (self.0.name_column.clone(), gtk::SortType::Ascending),
+        };
+
+        self.0.applying_remembered_sort.set(true);
+        self.0.column_view.sort_by_column(Some(&column), direction);
+        self.0.applying_remembered_sort.set(false);
+    }
+
+    /// Single point of truth for "what sort/grouping state should the
+    /// current directory's column view be in" - callers (`AppState::new`,
+    /// `reload()`'s is-new-dir branch) call this instead of
+    /// `apply_sort_for_current_dir` directly.
+    ///
+    /// Looks up the remembered `GroupBy` for the current directory (default
+    /// `GroupBy::None` if unavailable/unset) and:
+    /// - `GroupBy::Date`: disables interactive column-click sorting - clears
+    ///   the `ColumnView`'s primary sort column and detaches all three
+    ///   columns' sorters - so `SortListModel` leaves the manually
+    ///   bucket-ordered rows `reload()` pushes into the store (via
+    ///   `build_grouped_rows`) alone instead of re-sorting them out from
+    ///   under the grouping.
+    /// - `GroupBy::None`: reattaches each column's normal sorter and
+    ///   delegates to `apply_sort_for_current_dir` to restore the
+    ///   remembered/default sort, exactly as before this feature existed.
+    ///
+    /// Either way, also resyncs the View menu's "group-by" stateful action
+    /// (if the window has been set yet - harmlessly skipped during the very
+    /// first call from `AppState::new`, before `set_window` has run) so its
+    /// radio selection reflects *this* folder's grouping rather than
+    /// whatever folder was open before a navigation.
+    fn apply_group_for_current_dir(&self) {
+        let dir = self.current_dir();
+        let group_by = self
+            .0
+            .folder_db
+            .as_ref()
+            .and_then(|db| db.get_group_by(&dir))
+            .unwrap_or(crate::core::folder_db::GroupBy::None);
+
+        self.0.applying_remembered_sort.set(true);
+        match group_by {
+            crate::core::folder_db::GroupBy::Date => {
+                self.0
+                    .column_view
+                    .sort_by_column(None, gtk::SortType::Ascending);
+                self.0.name_column.set_sorter(None::<&gtk::Sorter>);
+                self.0.size_column.set_sorter(None::<&gtk::Sorter>);
+                self.0.modified_column.set_sorter(None::<&gtk::Sorter>);
+            }
+            crate::core::folder_db::GroupBy::None => {
+                self.0
+                    .name_column
+                    .set_sorter(Some(&crate::ui::file_view::default_sorter()));
+                self.0
+                    .size_column
+                    .set_sorter(Some(&crate::ui::file_view::size_sorter()));
+                self.0
+                    .modified_column
+                    .set_sorter(Some(&crate::ui::file_view::modified_sorter()));
+            }
+        }
+        self.0.applying_remembered_sort.set(false);
+
+        if group_by == crate::core::folder_db::GroupBy::None {
+            self.apply_sort_for_current_dir();
+        }
+
+        let action = self
+            .0
+            .window
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.dynamic_cast_ref::<gio::ActionMap>())
+            .and_then(|action_map| action_map.lookup_action("group-by"))
+            .and_downcast::<gio::SimpleAction>();
+        if let Some(action) = action {
+            let state_str = match group_by {
+                crate::core::folder_db::GroupBy::Date => "date",
+                crate::core::folder_db::GroupBy::None => "none",
+            };
+            action.set_state(&state_str.to_variant());
+        }
+    }
+
+    /// Shared handler for both `ColumnViewSorter::primary-sort-column` and
+    /// `primary-sort-order` notify signals: persists the new sort for the
+    /// current directory, unless the change was triggered programmatically
+    /// by `apply_sort_for_current_dir` (guarded via `applying_remembered_sort`)
+    /// — otherwise every remembered-sort restore would immediately get
+    /// re-persisted as a pointless (if harmless) extra write.
+    fn handle_sort_change(&self, sorter: &gtk::ColumnViewSorter) {
+        if self.0.applying_remembered_sort.get() {
+            return;
+        }
+        let Some(folder_db) = self.0.folder_db.as_ref() else {
+            return;
+        };
+        let Some(column) = sorter.primary_sort_column() else {
+            return;
+        };
+        let Some(id) = column.id() else {
+            return;
+        };
+        let Some(sort_column) = crate::core::folder_db::SortColumn::from_str(&id) else {
+            return;
+        };
+        let ascending = sorter.primary_sort_order() == gtk::SortType::Ascending;
+        folder_db.set_sort(
+            &self.current_dir(),
+            crate::core::folder_db::FolderSortState {
+                column: sort_column,
+                ascending,
+            },
+        );
+    }
+
+    /// (Re)starts the filesystem watcher for `dir`, replacing (and thereby
+    /// dropping/stopping) any previously active watcher. Watch failures
+    /// (network mounts, unsupported filesystems, etc.) are logged and
+    /// degrade gracefully — `win.refresh`/F5 remains the fallback.
+    fn start_watching(&self, dir: &Path) {
+        let (sender, receiver) = async_channel::unbounded::<()>();
+        let debounce_ms = self.0.config.snapshot().settings.watcher_debounce_ms;
+
+        match crate::core::watcher::watch(dir, debounce_ms, move || {
+            let _ = sender.send_blocking(());
+        }) {
+            Ok(debouncer) => {
+                *self.0.watcher.borrow_mut() = Some(debouncer);
+            }
+            Err(e) => {
+                tracing::warn!("Failed to watch directory {:?}: {}", dir, e);
+                *self.0.watcher.borrow_mut() = None;
+            }
+        }
+        *self.0.watched_dir.borrow_mut() = Some(dir.to_path_buf());
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            while receiver.recv().await.is_ok() {
+                state.reload();
+            }
+        });
+    }
+
+    pub fn set_window(&self, window: &impl IsA<gtk::Window>) {
+        *self.0.window.borrow_mut() = Some(window.clone().upcast());
+    }
+
+    /// The app's main window, if `set_window` has run yet - used by plugin
+    /// dialogs (Phase 4) as their transient parent.
+    pub fn window(&self) -> Option<gtk::Window> {
+        self.0.window.borrow().clone()
+    }
+
+    pub fn set_toast_overlay(&self, overlay: &adw::ToastOverlay) {
+        *self.0.toast_overlay.borrow_mut() = Some(overlay.clone());
+    }
+
+    /// Shows a plain informational toast (no action button).
+    pub fn show_toast(&self, message: &str) {
+        let overlay = self.0.toast_overlay.borrow().clone();
+        let Some(overlay) = overlay else {
+            return;
+        };
+        overlay.add_toast(adw::Toast::new(message));
+    }
+
+    /// Shows a toast with an "Undo" button wired directly to `self.undo()`.
+    /// Used after a trash-delete, mirroring Nautilus/Files' delete-toast UX.
+    pub fn show_toast_with_undo(&self, message: &str) {
+        let overlay = self.0.toast_overlay.borrow().clone();
+        let Some(overlay) = overlay else {
+            return;
+        };
+        let toast = adw::Toast::builder()
+            .title(message)
+            .button_label("Undo")
+            .timeout(6u32)
+            .build();
+        let state = self.clone();
+        toast.connect_button_clicked(move |_| {
+            state.undo();
+        });
+        overlay.add_toast(toast);
+    }
+
+    /// Enables/disables the `win.undo`/`win.redo` actions to match current
+    /// stack state - same "look up the action on the window, set its state"
+    /// idiom `apply_group_for_current_dir` already uses for `win.group-by`.
+    pub fn sync_undo_actions(&self) {
+        let window_ref = self.0.window.borrow();
+        let Some(action_map) = window_ref
+            .as_ref()
+            .and_then(|w| w.dynamic_cast_ref::<gio::ActionMap>())
+        else {
+            return;
+        };
+        if let Some(undo_action) = action_map.lookup_action("undo").and_downcast::<gio::SimpleAction>() {
+            undo_action.set_enabled(self.0.undo_stack.can_undo());
+        }
+        if let Some(redo_action) = action_map.lookup_action("redo").and_downcast::<gio::SimpleAction>() {
+            redo_action.set_enabled(self.0.undo_stack.can_redo());
+        }
+    }
+
+    /// Pops and executes the top undo entry (if any), then pushes its
+    /// inverse onto the redo stack. No-op if the undo stack is empty.
+    pub fn undo(&self) {
+        let Some(op) = self.0.undo_stack.pop_undo() else {
+            return;
+        };
+        let description = op.description();
+        let (sender, receiver) = async_channel::unbounded::<Result<crate::core::undo::UndoOp, String>>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::undo::perform_undo(op).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                match result {
+                    Ok(redo_op) => {
+                        state.0.undo_stack.push_redo(redo_op);
+                        state.show_toast(&format!("Undid {description}"));
+                    }
+                    Err(err) => {
+                        eprintln!("undo failed: {err}");
+                        state.show_toast(&format!("Undo failed: {err}"));
+                    }
+                }
+                state.sync_undo_actions();
+                state.reload();
+            }
+        });
+    }
+
+    /// Pops and executes the top redo entry (if any), then pushes it back
+    /// onto the undo stack. No-op if the redo stack is empty.
+    pub fn redo(&self) {
+        let Some(op) = self.0.undo_stack.pop_redo() else {
+            return;
+        };
+        let description = op.description();
+        let (sender, receiver) = async_channel::unbounded::<Result<crate::core::undo::UndoOp, String>>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::undo::perform_redo(op).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                match result {
+                    Ok(undo_op) => {
+                        state.0.undo_stack.push_undo_silent(undo_op);
+                        state.show_toast(&format!("Redid {description}"));
+                    }
+                    Err(err) => {
+                        eprintln!("redo failed: {err}");
+                        state.show_toast(&format!("Redo failed: {err}"));
+                    }
+                }
+                state.sync_undo_actions();
+                state.reload();
+            }
+        });
+    }
+
+    pub fn set_plugin_manager(&self, manager: Rc<crate::plugins::PluginManager>) {
+        *self.0.plugin_manager.borrow_mut() = Some(manager);
+    }
+
+    pub fn plugin_manager(&self) -> Option<Rc<crate::plugins::PluginManager>> {
+        self.0.plugin_manager.borrow().clone()
+    }
+
+    /// Queues a plugin event for later forwarding - deliberately never emits
+    /// directly. See `pending_plugin_events`'s doc comment on
+    /// `AppStateInner` for why: file-op call sites (`delete_selected`,
+    /// `paste`, `rename_selected`) call this from their async completion
+    /// handlers, *before* calling `self.reload()`, so the event is queued
+    /// but not yet visible to plugins; `reload()`'s `spawn_local`
+    /// continuation drains and forwards this buffer as its very last step,
+    /// once the store is consistent again.
+    fn queue_plugin_event(&self, kind: crate::plugins::EventKind, payload: crate::plugins::EventPayload) {
+        self.0.pending_plugin_events.borrow_mut().push((kind, payload));
+    }
+
+    /// Drains `pending_plugin_events` and forwards each queued event to
+    /// `plugin_manager` (if one has been set yet - see
+    /// `pending_plugin_events`'s doc comment on `AppStateInner` for why
+    /// absence is a normal, harmless case, e.g. the very first `reload()` in
+    /// `AppState::new`). Called as the very last step of `reload()`'s
+    /// `spawn_local` continuation, once the store/index/watcher for the
+    /// resulting view are all consistent again - `PluginManager::emit` only
+    /// enqueues + idle-schedules a drain, so this never invokes a hook
+    /// synchronously either.
+    fn drain_plugin_events(&self) {
+        let events: Vec<_> = self.0.pending_plugin_events.borrow_mut().drain(..).collect();
+        let Some(manager) = self.plugin_manager() else {
+            return;
+        };
+        for (kind, payload) in events {
+            manager.emit(kind, payload);
+        }
+    }
+
+    pub fn set_bookmarks_list_box(&self, lb: &gtk::ListBox) {
+        *self.0.bookmarks_list_box.borrow_mut() = Some(lb.clone());
+        let state = self.clone();
+        lb.connect_row_activated(move |_, row| {
+            let index = row.index();
+            if index >= 0 {
+                if let Some(bookmark) = state.bookmarks().get(index as usize) {
+                    state.navigate_to(bookmark.path.clone());
+                }
+            }
+        });
+    }
+
+    pub fn bookmarks(&self) -> Vec<crate::core::config::Bookmark> {
+        let mut bookmarks = self.0.config.snapshot().bookmarks.clone();
+        bookmarks.sort_by_key(|b| b.order);
+        bookmarks
+    }
+
+    pub fn add_bookmark(&self, name: String, path: PathBuf) {
+        self.0.config.update(|c| {
+            if c.bookmarks.iter().any(|b| b.path == path) {
+                return;
+            }
+            let order = c.bookmarks.iter().map(|b| b.order).max().map(|m| m + 1).unwrap_or(0);
+            c.bookmarks.push(crate::core::config::Bookmark { name, path, order });
+        });
+        self.refresh_bookmarks();
+    }
+
+    pub fn remove_bookmark(&self, path: &std::path::Path) {
+        self.0.config.update(|c| c.bookmarks.retain(|b| b.path != path));
+        self.refresh_bookmarks();
+    }
+
+    pub fn move_bookmark(&self, path: &std::path::Path, delta: i32) {
+        let sorted = self.bookmarks();
+        let len = sorted.len() as i32;
+        let Some(index) = sorted.iter().position(|b| b.path == path) else { return; };
+        let target_index = index as i32 + delta;
+        if target_index < 0 || target_index >= len {
+            return;
+        }
+        let order_a = sorted[index].order;
+        let order_b = sorted[target_index as usize].order;
+        let path_a = sorted[index].path.clone();
+        let path_b = sorted[target_index as usize].path.clone();
+        self.0.config.update(|c| {
+            for b in c.bookmarks.iter_mut() {
+                if b.path == path_a {
+                    b.order = order_b;
+                } else if b.path == path_b {
+                    b.order = order_a;
+                }
+            }
+        });
+        self.refresh_bookmarks();
+    }
+
+    pub fn refresh_bookmarks(&self) {
+        let list_box_opt = self.0.bookmarks_list_box.borrow().clone();
+        let Some(list_box) = list_box_opt else { return; };
+
+        while let Some(child) = list_box.first_child() {
+            list_box.remove(&child);
+        }
+
+        for bookmark in self.bookmarks() {
+            let row_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .margin_start(8)
+                .margin_end(8)
+                .margin_top(4)
+                .margin_bottom(4)
+                .build();
+
+            let icon = gtk::Image::from_icon_name("folder-symbolic");
+            let label = gtk::Label::builder()
+                .label(&bookmark.name)
+                .halign(gtk::Align::Start)
+                .hexpand(true)
+                .build();
+            row_box.append(&icon);
+            row_box.append(&label);
+
+            let gesture = gtk::GestureClick::new();
+            gesture.set_button(3);
+            let state_ctx = self.clone();
+            let path_ctx = bookmark.path.clone();
+            let row_box_for_popover = row_box.clone();
+            gesture.connect_pressed(move |_, _, x, y| {
+                let popover = gtk::Popover::new();
+                popover.set_parent(&row_box_for_popover);
+                let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+
+                let up_btn = gtk::Button::with_label("Move Up");
+                let state_up = state_ctx.clone();
+                let path_up = path_ctx.clone();
+                let popover_up = popover.clone();
+                up_btn.connect_clicked(move |_| {
+                    popover_up.popdown();
+                    state_up.move_bookmark(&path_up, -1);
+                });
+                menu_box.append(&up_btn);
+
+                let down_btn = gtk::Button::with_label("Move Down");
+                let state_down = state_ctx.clone();
+                let path_down = path_ctx.clone();
+                let popover_down = popover.clone();
+                down_btn.connect_clicked(move |_| {
+                    popover_down.popdown();
+                    state_down.move_bookmark(&path_down, 1);
+                });
+                menu_box.append(&down_btn);
+
+                let remove_btn = gtk::Button::with_label("Remove");
+                let state_remove = state_ctx.clone();
+                let path_remove = path_ctx.clone();
+                let popover_remove = popover.clone();
+                remove_btn.connect_clicked(move |_| {
+                    popover_remove.popdown();
+                    state_remove.remove_bookmark(&path_remove);
+                });
+                menu_box.append(&remove_btn);
+
+                popover.set_child(Some(&menu_box));
+                popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                popover.popup();
+            });
+            row_box.add_controller(gesture);
+
+            list_box.append(&row_box);
+        }
+    }
+
+    pub fn current_dir(&self) -> PathBuf {
+        self.0.current_dir.borrow().clone()
+    }
+
+    pub fn navigate_to(&self, path: PathBuf) {
+        let current = self.0.current_dir.borrow().clone();
+        if current == path {
+            return;
+        }
+        if !path.is_dir() {
+            self.0
+                .status_label
+                .set_label(&format!("Cannot open \"{}\": not a valid directory", path.display()));
+            self.0.address_entry.set_text(&current.display().to_string());
+            return;
+        }
+        self.0.back_stack.borrow_mut().push(current);
+        self.0.forward_stack.borrow_mut().clear();
+        *self.0.current_dir.borrow_mut() = path;
+        self.reload();
+    }
+
+    /// Navigates to `path`'s containing directory (or `path` itself if it's
+    /// already a directory) and arranges for `path` to end up selected once
+    /// the target directory's contents are loaded - used by quick-open so
+    /// activating a result both opens the right folder and highlights the
+    /// specific file/folder the user picked.
+    ///
+    /// `navigate_to` no-ops (does not call `reload()`) when the target
+    /// directory is already the current one, so `apply_pending_select` is
+    /// also called directly here for that case - `reload()`'s callback
+    /// covers every other case (an actual navigation, or a watcher-triggered
+    /// reload that happens to land after this call).
+    pub fn navigate_and_select(&self, path: PathBuf) {
+        *self.0.pending_select.borrow_mut() = Some(path.clone());
+        let target_dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
+        };
+        self.navigate_to(target_dir);
+        self.apply_pending_select();
+    }
+
+    /// Consumes `pending_select` (set by `navigate_and_select`) if its parent
+    /// matches the current directory: walks the current (post-sort)
+    /// selection model looking for a matching path and, if found, selects
+    /// it. No-ops harmlessly if there's nothing pending, the pending path
+    /// isn't in this directory (navigation elsewhere already happened
+    /// underneath), or the walk simply doesn't find it - a best-effort
+    /// polish detail, not load-bearing for quick-open's core functionality.
+    fn apply_pending_select(&self) {
+        let Some(target) = self.0.pending_select.borrow().clone() else {
+            return;
+        };
+        let dir = self.current_dir();
+        if target.parent() != Some(dir.as_path()) {
+            return;
+        }
+
+        let model = &self.0.selection_model;
+        let n = model.n_items();
+        for i in 0..n {
+            let Some(obj) = model.item(i) else { continue };
+            let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() else { continue };
+            let matches = boxed.borrow::<FileEntry>().path == target;
+            if matches {
+                model.select_item(i, true);
+                *self.0.pending_select.borrow_mut() = None;
+                return;
+            }
+        }
+    }
+
+    pub fn go_back(&self) {
+        // `.pop()`'s `RefMut` temporary must be dropped before `reload()` runs
+        // (which itself borrows `back_stack`) - binding it in its own `let`
+        // first, rather than in the `if let` scrutinee, drops it at the end
+        // of this statement instead of keeping it alive through the whole
+        // `if let` body. Without this, back_stack ends up double-borrowed
+        // and panics.
+        let prev = self.0.back_stack.borrow_mut().pop();
+        if let Some(prev) = prev {
+            let current = self.0.current_dir.replace(prev);
+            self.0.forward_stack.borrow_mut().push(current);
+            self.reload();
+        }
+    }
+
+    pub fn go_forward(&self) {
+        // Same `RefMut` temporary-lifetime fix as `go_back()` above.
+        let next = self.0.forward_stack.borrow_mut().pop();
+        if let Some(next) = next {
+            let current = self.0.current_dir.replace(next);
+            self.0.back_stack.borrow_mut().push(current);
+            self.reload();
+        }
+    }
+
+    pub fn go_up(&self) {
+        let current = self.0.current_dir.borrow().clone();
+        if let Some(parent) = current.parent() {
+            self.navigate_to(parent.to_path_buf());
+        }
+    }
+
+    pub fn update_status(&self) {
+        let model = &self.0.selection_model;
+        let total = model.n_items();
+        let selection = model.selection();
+        let selected_count = selection.size();
+        if selected_count == 0 {
+            self.0.status_label.set_label(&format!("{} items", total));
+        } else {
+            let mut total_size = 0u64;
+            for i in 0..selection.size() {
+                let pos = selection.nth(i as u32);
+                if let Some(obj) = model.item(pos) {
+                    if let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
+                        let entry = boxed.borrow::<FileEntry>();
+                        if !entry.is_dir {
+                            total_size += entry.size;
+                        }
+                    }
+                }
+            }
+            self.0.status_label.set_label(&format!(
+                "{} of {} selected ({})",
+                selected_count,
+                total,
+                format_size(total_size)
+            ));
+        }
+    }
+
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        let bitset = self.0.selection_model.selection();
+        let mut paths = Vec::new();
+        for i in 0..bitset.size() {
+            let pos = bitset.nth(i as u32);
+            if let Some(obj) = self.0.selection_model.item(pos) {
+                if let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
+                    let entry = boxed.borrow::<FileEntry>();
+                    // Synthetic "group by date" header rows are never real
+                    // files - a header must never be treated as a "selected
+                    // path" for delete/rename/copy/properties/etc, even if a
+                    // user somehow manages to click-select one.
+                    if entry.is_group_header {
+                        continue;
+                    }
+                    paths.push(entry.path.clone());
+                }
+            }
+        }
+        paths
+    }
+
+    pub fn set_clipboard(&self, mode: ClipboardMode) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        *self.0.clipboard.borrow_mut() = Some((paths, mode));
+    }
+
+    pub fn paste(&self) {
+        let clipboard = self.0.clipboard.borrow().clone();
+        let (paths, mode) = match clipboard {
+            Some((paths, mode)) if !paths.is_empty() => (paths, mode),
+            _ => return,
+        };
+        let dest = self.current_dir();
+        // Cloned before the `RUNTIME.spawn` block below moves `paths`/`dest`
+        // - the plugin event needs its own copy of exactly what was
+        // requested, queued only once the operation actually succeeds.
+        let event_sources = paths.clone();
+        let event_dest = dest.clone();
+        // Precomputed per-file destination paths for the undo stack -
+        // mirrors exactly what `copy_paths`/`move_paths` compute internally
+        // (`dest_dir.join(file_name)`), so the recorded undo entry matches
+        // reality without the async op needing to report its own results.
+        let undo_targets: Vec<PathBuf> = paths
+            .iter()
+            .filter_map(|p| p.file_name().map(|name| dest.join(name)))
+            .collect();
+        let undo_sources = paths.clone();
+        let undo_dest = dest.clone();
+
+        let (sender, receiver) = async_channel::unbounded::<Result<(), std::io::Error>>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = match mode {
+                ClipboardMode::Copy => crate::core::file_ops::copy_paths(paths, dest).await,
+                ClipboardMode::Cut => crate::core::file_ops::move_paths(paths, dest).await,
+            };
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                if let Err(err) = result {
+                    eprintln!("paste failed: {err}");
+                } else {
+                    if mode == ClipboardMode::Cut {
+                        *state.0.clipboard.borrow_mut() = None;
+                    }
+                    state.queue_plugin_event(
+                        crate::plugins::EventKind::FilesPasted,
+                        crate::plugins::EventPayload::Pasted {
+                            sources: event_sources,
+                            dest: event_dest,
+                        },
+                    );
+                    let count = undo_targets.len();
+                    match mode {
+                        ClipboardMode::Copy => {
+                            state.0.undo_stack.push(crate::core::undo::UndoOp::Copy {
+                                sources: undo_sources,
+                                dest: undo_dest,
+                                created: undo_targets,
+                            });
+                            state.show_toast(&format!(
+                                "Copied {} item{}",
+                                count,
+                                if count == 1 { "" } else { "s" }
+                            ));
+                        }
+                        ClipboardMode::Cut => {
+                            let pairs = undo_sources.into_iter().zip(undo_targets).collect();
+                            state
+                                .0
+                                .undo_stack
+                                .push(crate::core::undo::UndoOp::Move { pairs });
+                            state.show_toast(&format!(
+                                "Moved {} item{}",
+                                count,
+                                if count == 1 { "" } else { "s" }
+                            ));
+                        }
+                    }
+                    state.sync_undo_actions();
+                }
+                state.reload();
+            }
+        });
+    }
+
+    /// Moves `sources` into `dest_dir` - backs drag-and-drop drops (both
+    /// onto a folder row and onto the general file-view background; see
+    /// `ui/file_view.rs`), undoable as a single `UndoOp::Move` batch, same
+    /// as `paste()`'s Cut-mode branch.
+    ///
+    /// Filters out any source that is `dest_dir` itself or an ancestor of
+    /// it before doing anything else: without this, dropping a folder onto
+    /// itself (or one of its own descendants) would have `move_paths`'
+    /// rename-then-copy-fallback try to recursively copy a directory into
+    /// itself once the initial `std::fs::rename` correctly fails with
+    /// EINVAL - unbounded disk growth, not just a no-op. A source whose
+    /// parent already *is* `dest_dir` is filtered out too since that drop
+    /// is a genuine no-op (already there).
+    pub fn move_paths_into(&self, sources: Vec<PathBuf>, dest_dir: PathBuf) {
+        let sources: Vec<PathBuf> = sources
+            .into_iter()
+            .filter(|src| !is_move_into_self_or_descendant(src, &dest_dir))
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+
+        let undo_targets: Vec<PathBuf> = sources
+            .iter()
+            .filter_map(|p| p.file_name().map(|name| dest_dir.join(name)))
+            .collect();
+        let undo_sources = sources.clone();
+
+        let (sender, receiver) = async_channel::unbounded::<Result<(), std::io::Error>>();
+        let dest_for_task = dest_dir.clone();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::file_ops::move_paths(sources, dest_for_task).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                match result {
+                    Ok(()) => {
+                        let count = undo_targets.len();
+                        let pairs = undo_sources.into_iter().zip(undo_targets).collect();
+                        state.0.undo_stack.push(crate::core::undo::UndoOp::Move { pairs });
+                        state.sync_undo_actions();
+                        state.show_toast(&format!(
+                            "Moved {} item{}",
+                            count,
+                            if count == 1 { "" } else { "s" }
+                        ));
+                    }
+                    Err(err) => {
+                        eprintln!("move failed: {err}");
+                        state.show_toast(&format!("Move failed: {err}"));
+                    }
+                }
+                state.reload();
+            }
+        });
+    }
+
+    pub fn create_new_folder(&self) {
+        let parent = self.current_dir();
+
+        let (sender, receiver) = async_channel::unbounded::<std::io::Result<PathBuf>>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::file_ops::create_unique_folder(parent).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                match result {
+                    Ok(path) => {
+                        state
+                            .0
+                            .undo_stack
+                            .push(crate::core::undo::UndoOp::CreateFolder(path));
+                        state.sync_undo_actions();
+                        state.show_toast("Folder created");
+                    }
+                    Err(err) => {
+                        eprintln!("create folder failed: {err}");
+                    }
+                }
+                state.reload();
+            }
+        });
+    }
+
+    /// Extracts a single selected `.zip` file into a new sibling folder
+    /// named after the archive (matching Nautilus/Thunar's "Extract Here"
+    /// behavior - a dedicated subfolder, not a flat dump into the current
+    /// directory, so extraction can never silently overwrite unrelated
+    /// files already there). No-op if the selection isn't exactly one
+    /// `.zip` file.
+    pub fn extract_selected_archive(&self) {
+        let paths = self.selected_paths();
+        if paths.len() != 1 {
+            return;
+        }
+        let archive_path = paths.into_iter().next().unwrap();
+        if archive_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("zip"))
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let dest_dir = match archive_path.file_stem() {
+            Some(stem) => archive_path.with_file_name(stem),
+            None => return,
+        };
+
+        let (sender, receiver) = async_channel::unbounded::<std::io::Result<()>>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::archive::extract_zip(archive_path, dest_dir).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                match result {
+                    Ok(()) => state.show_toast("Extracted archive"),
+                    Err(err) => {
+                        eprintln!("extract failed: {err}");
+                        state.show_toast(&format!("Extract failed: {err}"));
+                    }
+                }
+                state.reload();
+            }
+        });
+    }
+
+    /// Compresses every currently selected file/folder into a single
+    /// `Archive.zip` (or `Archive (2).zip` etc. if that name is already
+    /// taken) in the current directory. No-op if nothing is selected.
+    pub fn compress_selected(&self) {
+        let sources = self.selected_paths();
+        if sources.is_empty() {
+            return;
+        }
+        let dir = self.current_dir();
+        let mut dest_zip = dir.join("Archive.zip");
+        let mut n = 2;
+        while dest_zip.exists() {
+            dest_zip = dir.join(format!("Archive ({n}).zip"));
+            n += 1;
+        }
+
+        let (sender, receiver) = async_channel::unbounded::<std::io::Result<()>>();
+        let dest_for_task = dest_zip.clone();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::archive::create_zip(sources, dest_for_task).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                match result {
+                    Ok(()) => state.show_toast("Created archive"),
+                    Err(err) => {
+                        eprintln!("compress failed: {err}");
+                        state.show_toast(&format!("Compress failed: {err}"));
+                    }
+                }
+                state.reload();
+            }
+        });
+    }
+
+    pub fn delete_selected(&self, permanent: bool) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        let heading = format!("Delete {} item{}?", count, if count == 1 { "" } else { "s" });
+        let body = if permanent {
+            "This will permanently delete the selected items. This action cannot be undone."
+        } else {
+            "The selected items will be moved to Trash."
+        };
+
+        let state = self.clone();
+        let window = self.0.window.borrow().clone();
+        crate::ui::dialogs::confirm(
+            window.as_ref(),
+            &heading,
+            body,
+            "Delete",
+            true,
+            move || {
+                let paths = paths.clone();
+                // Cloned before `RUNTIME.spawn` below moves `paths` - same
+                // reasoning as `paste()`'s `event_sources`: the plugin event
+                // needs its own copy of exactly what was requested, queued
+                // only once the operation actually succeeds.
+                let event_paths = paths.clone();
+                let (sender, receiver) =
+                    async_channel::unbounded::<Result<Option<Vec<trash::TrashItem>>, String>>();
+                crate::core::runtime::RUNTIME.spawn(async move {
+                    let result = if permanent {
+                        crate::core::file_ops::delete_permanently(paths)
+                            .await
+                            .map(|_| None)
+                            .map_err(|e| e.to_string())
+                    } else {
+                        crate::core::file_ops::delete_to_trash(paths)
+                            .await
+                            .map(Some)
+                            .map_err(|e| e.to_string())
+                    };
+                    let _ = sender.send(result).await;
+                });
+
+                let state = state.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    if let Ok(result) = receiver.recv().await {
+                        match result {
+                            Ok(trashed) => {
+                                state.queue_plugin_event(
+                                    crate::plugins::EventKind::FilesDeleted,
+                                    crate::plugins::EventPayload::Paths(event_paths),
+                                );
+                                if let Some(items) = trashed {
+                                    let count = items.len();
+                                    state
+                                        .0
+                                        .undo_stack
+                                        .push(crate::core::undo::UndoOp::Trash { items });
+                                    state.sync_undo_actions();
+                                    state.show_toast_with_undo(&format!(
+                                        "{} item{} moved to Trash",
+                                        count,
+                                        if count == 1 { "" } else { "s" }
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("delete failed: {err}");
+                            }
+                        }
+                        state.reload();
+                    }
+                });
+            },
+        );
+    }
+
+    pub fn rename_selected(&self) {
+        let paths = self.selected_paths();
+        if paths.len() != 1 {
+            return;
+        }
+        let path = paths.into_iter().next().unwrap();
+        let current_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let state = self.clone();
+        let window = self.0.window.borrow().clone();
+        crate::ui::dialogs::prompt_text(
+            window.as_ref(),
+            "Rename",
+            &current_name,
+            "Rename",
+            move |new_name| {
+                let path = path.clone();
+                // Cloned before `RUNTIME.spawn` below moves `path` - the
+                // plugin event's `from` needs the pre-rename path, and
+                // `rename()` only hands back the new one on success.
+                let event_from = path.clone();
+                let (sender, receiver) = async_channel::unbounded::<std::io::Result<PathBuf>>();
+                crate::core::runtime::RUNTIME.spawn(async move {
+                    let result = crate::core::file_ops::rename(path, new_name).await;
+                    let _ = sender.send(result).await;
+                });
+
+                let state = state.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    if let Ok(result) = receiver.recv().await {
+                        match result {
+                            Ok(new_path) => {
+                                state.queue_plugin_event(
+                                    crate::plugins::EventKind::FileRenamed,
+                                    crate::plugins::EventPayload::Renamed {
+                                        from: event_from.clone(),
+                                        to: new_path.clone(),
+                                    },
+                                );
+                                state.0.undo_stack.push(crate::core::undo::UndoOp::Rename {
+                                    from: event_from,
+                                    to: new_path,
+                                });
+                                state.sync_undo_actions();
+                                state.show_toast("Renamed");
+                            }
+                            Err(err) => {
+                                eprintln!("rename failed: {err}");
+                            }
+                        }
+                        state.reload();
+                    }
+                });
+            },
+        );
+    }
+
+    /// Renames every `(from, to)` pair in one batch, undoable as a single
+    /// Ctrl+Z (`UndoOp::Batch`) rather than N separate entries. Used by the
+    /// bulk rename dialog. Stops at the first failure - already-renamed
+    /// entries stay renamed, and the toast reports exactly how many
+    /// succeeded before the error.
+    pub fn bulk_rename(&self, renames: Vec<(PathBuf, PathBuf)>) {
+        if renames.is_empty() {
+            return;
+        }
+        let (sender, receiver) =
+            async_channel::unbounded::<(Vec<(PathBuf, PathBuf)>, Option<String>)>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let mut succeeded = Vec::new();
+            let mut error = None;
+            for (from, to) in renames {
+                match crate::core::file_ops::rename_exact(from.clone(), to.clone()).await {
+                    Ok(()) => succeeded.push((from, to)),
+                    Err(e) => {
+                        error = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            let _ = sender.send((succeeded, error)).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok((succeeded, error)) = receiver.recv().await {
+                let count = succeeded.len();
+                if count > 0 {
+                    let ops: Vec<crate::core::undo::UndoOp> = succeeded
+                        .iter()
+                        .map(|(from, to)| crate::core::undo::UndoOp::Rename {
+                            from: from.clone(),
+                            to: to.clone(),
+                        })
+                        .collect();
+                    for (from, to) in &succeeded {
+                        state.queue_plugin_event(
+                            crate::plugins::EventKind::FileRenamed,
+                            crate::plugins::EventPayload::Renamed {
+                                from: from.clone(),
+                                to: to.clone(),
+                            },
+                        );
+                    }
+                    state
+                        .0
+                        .undo_stack
+                        .push(crate::core::undo::UndoOp::Batch(ops));
+                    state.sync_undo_actions();
+                }
+                let message = match error {
+                    Some(err) if count == 0 => format!("Bulk rename failed: {err}"),
+                    Some(err) => format!(
+                        "Renamed {count} item{}, then failed: {err}",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    None => format!("Renamed {count} item{}", if count == 1 { "" } else { "s" }),
+                };
+                state.show_toast(&message);
+                state.reload();
+            }
+        });
+    }
+
+    pub fn config(&self) -> Rc<crate::core::config::ConfigStore> {
+        self.0.config.clone()
+    }
+
+    /// Persists `group_by` as the current directory's remembered grouping
+    /// (per-folder, like the remembered sort) and re-renders.
+    ///
+    /// Calls both `apply_group_for_current_dir` (detaches/reattaches column
+    /// sorters so `SortListModel` doesn't fight the manually-grouped row
+    /// order, and resyncs the View menu's radio state) and `refresh`
+    /// (re-runs `reload()`, which is what actually recomputes and pushes the
+    /// grouped-or-not row list into the store - `last_group_by` tracking on
+    /// `AppStateInner` ensures `reload()`'s flicker-fix "unchanged" check
+    /// doesn't skip that repopulation just because the underlying file list
+    /// itself hasn't changed). Deliberately does *not* try to hand-roll a
+    /// shortcut straight from `last_entries` - `refresh()` is cheap enough
+    /// here (grouping toggles are not a hot path) and reuses the exact same
+    /// store-repopulation logic every other reload goes through.
+    pub fn set_group_by(&self, group_by: crate::core::folder_db::GroupBy) {
+        if let Some(db) = self.0.folder_db.as_ref() {
+            db.set_group_by(&self.current_dir(), group_by);
+        }
+        self.apply_group_for_current_dir();
+        self.refresh();
+    }
+
+    /// Persists the global "compact view" row-density setting and
+    /// re-renders so every currently-visible row rebinds with the new
+    /// density (see `last_compact_view` doc comment for why `refresh()`
+    /// alone would otherwise no-op when the file list itself is unchanged).
+    pub fn set_compact_view(&self, compact: bool) {
+        self.0.config.update(|c| c.settings.compact_view = compact);
+        self.refresh();
+    }
+
+    /// Kicks off a full background index rebuild (path list + small
+    /// config-file contents) rooted at the configured `index_roots`.
+    /// Fire-and-forget: the app must not block startup on this, so the
+    /// actual walk runs on `RUNTIME` and results are applied to the main
+    /// thread only once they arrive, via the same
+    /// `RUNTIME.spawn` + `async_channel` + `spawn_local` pattern used
+    /// everywhere else in this file.
+    pub fn build_index_now(&self) {
+        let settings = self.0.config.snapshot().settings.clone();
+        let roots = settings.index_roots.clone();
+        let config_extensions = settings.index_config_extensions.clone();
+        let max_config_bytes = settings.index_max_config_bytes;
+
+        let (sender, receiver) =
+            async_channel::unbounded::<crate::core::indexer::BuildResult>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result =
+                crate::core::indexer::build_index(roots, config_extensions, max_config_bytes)
+                    .await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                let path_count = result.paths.len();
+                let config_count = result.config_files.len();
+                *state.0.index.borrow_mut() = std::sync::Arc::new(result.paths);
+                if let Some(db) = &state.0.index_db {
+                    db.replace_all(&result.config_files);
+                }
+                tracing::info!(
+                    "Index build complete: {} paths, {} config files indexed",
+                    path_count,
+                    config_count
+                );
+            }
+        });
+    }
+
+    /// Keeps the index "live" for the currently open directory by
+    /// piggybacking on the existing per-folder watcher rather than adding a
+    /// new recursive filesystem watch: drops this directory's stale
+    /// `IndexedPath` entries and replaces them with fresh ones built from
+    /// `entries` (the just-rescanned `FileEntry` list for `dir`).
+    ///
+    /// The filter step below scans the *entire* index, not just this one
+    /// folder's entries - with the default "whole home directory" index
+    /// scope that's potentially hundreds of thousands of items, so (unlike
+    /// most of `AppStateInner`'s state) this must NOT run synchronously on
+    /// the GTK main thread: doing so caused a visible stall on every single
+    /// directory navigation. `self.0.index` itself is still only ever
+    /// *written* on the main thread (inside the `spawn_local` below), just
+    /// not filtered/rebuilt there.
+    fn patch_index_for_dir(&self, dir: &Path, entries: &[FileEntry]) {
+        let current = self.0.index.borrow().clone();
+        let dir = dir.to_path_buf();
+        let new_entries: Vec<crate::core::indexer::IndexedPath> = entries
+            .iter()
+            .map(|entry| crate::core::indexer::IndexedPath {
+                path: entry.path.clone(),
+                display: entry.path.to_string_lossy().into_owned(),
+            })
+            .collect();
+
+        let (sender, receiver) = async_channel::unbounded::<Vec<crate::core::indexer::IndexedPath>>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let mut rebuilt: Vec<crate::core::indexer::IndexedPath> = current
+                    .iter()
+                    .filter(|p| p.path.parent() != Some(dir.as_path()))
+                    .cloned()
+                    .collect();
+                rebuilt.extend(new_entries);
+                rebuilt
+            })
+            .await;
+            match result {
+                Ok(rebuilt) => {
+                    let _ = sender.send(rebuilt).await;
+                }
+                Err(e) => {
+                    tracing::error!("patch_index_for_dir task panicked: {e}");
+                }
+            }
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(rebuilt) = receiver.recv().await {
+                *state.0.index.borrow_mut() = std::sync::Arc::new(rebuilt);
+            }
+        });
+    }
+
+    /// Fuzzy-searches the current path index for `query` in the background
+    /// (nucleo-matcher's `match_list` is explicitly documented as unsuitable
+    /// for large item counts on the calling thread, so it always runs inside
+    /// `tokio::task::spawn_blocking` via `RUNTIME`, never directly on the GTK
+    /// main thread) and invokes `on_results` with up to `limit` best-scoring
+    /// paths once matching completes.
+    pub fn search_quick_open(&self, query: String, limit: usize, on_results: impl Fn(Vec<PathBuf>) + 'static) {
+        let snapshot = self.0.index.borrow().clone();
+
+        let (sender, receiver) = async_channel::unbounded::<Vec<PathBuf>>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = match tokio::task::spawn_blocking(move || {
+                use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+                use nucleo_matcher::{Config as NucleoConfig, Matcher};
+
+                let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
+                let pattern = Pattern::parse(&query, CaseMatching::Smart, Normalization::Smart);
+                let matches = pattern.match_list(snapshot.iter(), &mut matcher);
+                matches
+                    .into_iter()
+                    .take(limit)
+                    .map(|(item, _score)| item.path.clone())
+                    .collect::<Vec<PathBuf>>()
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(e) => {
+                    // Never let a panicked/cancelled background match task
+                    // abort the whole GTK app - log and report "no matches"
+                    // for this one search instead.
+                    tracing::error!("search_quick_open background task failed: {}", e);
+                    Vec::new()
+                }
+            };
+            let _ = sender.send(result).await;
+        });
+
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                on_results(result);
+            }
+        });
+    }
+
+    /// Searches indexed small config-file contents for `query`. Synchronous:
+    /// `IndexDb` queries must stay on the main thread per its own documented
+    /// constraint, and small-config-file row counts keep this fast enough to
+    /// call directly from a debounced UI callback.
+    pub fn search_config_content(&self, query: &str, limit: usize) -> Vec<crate::core::index_db::ConfigMatch> {
+        self.0
+            .index_db
+            .as_ref()
+            .map(|db| db.search_content(query, limit))
+            .unwrap_or_default()
+    }
+
+    /// Plans, confirms, and (only after explicit confirmation) executes an
+    /// "Organize now" pass: on-demand only, never triggered by the file
+    /// watcher or any background/automatic path. `auto_organize` on a rule
+    /// means "eligible when Organize is explicitly run", not "runs
+    /// unattended" - see core::organize for the planning/execution split.
+    pub fn organize_now(&self) {
+        let dir = self.current_dir();
+        let rules = self.0.config.snapshot().category_rules.clone();
+        let window = self.0.window.borrow().clone();
+        let state = self.clone();
+
+        let (sender, receiver) = async_channel::unbounded::<
+            std::io::Result<Vec<crate::core::organize::OrganizePlanItem>>,
+        >();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::organize::plan_organize(dir, rules).await;
+            let _ = sender.send(result).await;
+        });
+
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(Ok(plan)) = receiver.recv().await {
+                if plan.is_empty() {
+                    state
+                        .0
+                        .status_label
+                        .set_label("Nothing to organize \u{2014} no files match an auto-organize rule.");
+                    return;
+                }
+                let subfolders: std::collections::BTreeSet<String> = plan
+                    .iter()
+                    .filter_map(|item| {
+                        item.to
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                    })
+                    .collect();
+                let body = format!(
+                    "{} file{} will be organized into {} subfolder{} ({}).",
+                    plan.len(),
+                    if plan.len() == 1 { "" } else { "s" },
+                    subfolders.len(),
+                    if subfolders.len() == 1 { "" } else { "s" },
+                    subfolders.into_iter().collect::<Vec<_>>().join(", ")
+                );
+                let state_confirm = state.clone();
+                crate::ui::dialogs::confirm(
+                    window.as_ref(),
+                    "Organize files?",
+                    &body,
+                    "Organize",
+                    false,
+                    move || {
+                        let plan = plan.clone();
+                        let state_execute = state_confirm.clone();
+                        let (sender2, receiver2) = async_channel::unbounded::<std::io::Result<()>>();
+                        crate::core::runtime::RUNTIME.spawn(async move {
+                            let result = crate::core::organize::execute_organize(plan).await;
+                            let _ = sender2.send(result).await;
+                        });
+                        glib::MainContext::default().spawn_local(async move {
+                            if let Ok(result) = receiver2.recv().await {
+                                if let Err(err) = result {
+                                    eprintln!("organize failed: {err}");
+                                }
+                                state_execute.reload();
+                            }
+                        });
+                    },
+                );
+            }
+        });
+    }
+
+    pub fn refresh(&self) {
+        self.reload();
+    }
+
+    fn reload(&self) {
+        let dir = self.0.current_dir.borrow().clone();
+        self.0.address_entry.set_text(&dir.display().to_string());
+        self.0
+            .back_button
+            .set_sensitive(!self.0.back_stack.borrow().is_empty());
+        self.0
+            .forward_button
+            .set_sensitive(!self.0.forward_stack.borrow().is_empty());
+        self.0.up_button.set_sensitive(dir.parent().is_some());
+
+        // Computed synchronously, before any async hand-off, so a
+        // watcher-triggered reload of the *same* directory (dir unchanged)
+        // is correctly distinguished from an actual navigation - the former
+        // must not re-trigger sort-reapplication (would fight a just-clicked
+        // column sort) or a watcher restart (would pointlessly tear down and
+        // rebuild it).
+        let is_new_dir = self.0.last_sorted_dir.borrow().as_deref() != Some(dir.as_path());
+        let needs_rewatch = self.0.watched_dir.borrow().as_deref() != Some(dir.as_path());
+
+        let scan_dir = dir.clone();
+        let (sender, receiver) = async_channel::unbounded::<Vec<FileEntry>>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            if let Ok(entries) = crate::core::fs_model::scan_directory(scan_dir).await {
+                let _ = sender.send(entries).await;
+            }
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(mut entries) = receiver.recv().await {
+                // read_dir order isn't stable across calls even when nothing
+                // changed, so compare sorted snapshots - otherwise every
+                // watcher-triggered reload (every debounce_ms, on any fs
+                // event) would look "different" and force a destructive
+                // store.remove_all() + repopulate, flashing the view empty
+                // and wiping the current selection even when nothing
+                // actually changed on disk.
+                entries.sort_by(|a, b| a.path.cmp(&b.path));
+
+                let group_by = state
+                    .0
+                    .folder_db
+                    .as_ref()
+                    .and_then(|db| db.get_group_by(&dir))
+                    .unwrap_or(crate::core::folder_db::GroupBy::None);
+                let compact_view = state.0.config.snapshot().settings.compact_view;
+
+                // Grouping/density are pure display-time toggles, not part of
+                // `FileEntry` content, so the flicker-fix comparison above
+                // must fold them in too - otherwise toggling either one via
+                // `set_group_by`/`set_compact_view` on an otherwise-unchanged
+                // directory would hit this "unchanged" fast path and silently
+                // fail to re-render (see `last_group_by`/`last_compact_view`
+                // doc comment on `AppStateInner`).
+                let unchanged = *state.0.last_entries.borrow() == entries
+                    && state.0.last_group_by.get() == group_by
+                    && state.0.last_compact_view.get() == compact_view;
+
+                if !unchanged {
+                    // Plugin column values are cached per (column_id, path) -
+                    // see `PluginRegistry::column_value`'s doc comment. Real
+                    // content changes (this branch) must invalidate the whole
+                    // cache so every provider recomputes for whatever changed;
+                    // a same-directory watcher no-op reload never reaches this
+                    // branch at all (that's exactly what `unchanged` guards
+                    // against), so the cache stays warm across those. Must run
+                    // before `store.remove_all()` below - not that ordering
+                    // matters for correctness here, but it keeps this
+                    // invalidation visually grouped with the "content changed"
+                    // decision rather than buried after the render work.
+                    if let Some(manager) = state.plugin_manager() {
+                        manager.registry().clear_column_cache();
+                    }
+
+                    // `entries` itself (the clean, non-grouped, sorted-by-path
+                    // list) must stay untouched here - `last_entries` below
+                    // and `patch_index_for_dir` further down both need it in
+                    // its original real-files-only form. Only the rows
+                    // actually pushed into the GTK store get swapped for the
+                    // grouped/header-interleaved version when grouping is
+                    // active.
+                    let objects: Vec<glib::BoxedAnyObject> =
+                        if group_by == crate::core::folder_db::GroupBy::Date {
+                            build_grouped_rows(&entries)
+                                .into_iter()
+                                .map(glib::BoxedAnyObject::new)
+                                .collect()
+                        } else {
+                            entries.iter().cloned().map(glib::BoxedAnyObject::new).collect()
+                        };
+                    state.0.store.remove_all();
+                    state.0.store.extend_from_slice(&objects);
+                    *state.0.last_entries.borrow_mut() = entries.clone();
+                    state.0.last_group_by.set(group_by);
+                    state.0.last_compact_view.set(compact_view);
+                    state.patch_index_for_dir(&dir, &entries);
+                }
+                state.update_status();
+                state.apply_pending_select();
+
+                if is_new_dir {
+                    state.apply_group_for_current_dir();
+                    *state.0.last_sorted_dir.borrow_mut() = Some(dir.clone());
+                    // Only a real navigation, never a same-dir watcher
+                    // refresh - `is_new_dir` was computed above, before this
+                    // async hand-off, precisely so it reflects the directory
+                    // that was current *before* this reload started.
+                    state.queue_plugin_event(
+                        crate::plugins::EventKind::DirChanged,
+                        crate::plugins::EventPayload::Dir(dir.clone()),
+                    );
+                }
+                if needs_rewatch {
+                    state.start_watching(&dir);
+                }
+
+                // Very last step: the store/index/watcher for this view are
+                // all consistent again now, so any events queued above (or
+                // earlier, by delete/paste/rename call sites, before they
+                // called `reload()`) are safe to forward to plugins.
+                state.drain_plugin_events();
+            }
+        });
+    }
+}
+
+/// Maps a `fs_model::date_bucket_label` string to a small integer sort rank
+/// so date buckets order as Today, Yesterday, This Week, This Month, Older,
+/// Unknown Date - alphabetical order would scramble that (e.g. "Older"
+/// sorts before "This Week").
+fn group_bucket_rank(label: &str) -> u8 {
+    match label {
+        "Today" => 0,
+        "Yesterday" => 1,
+        "This Week" => 2,
+        "This Month" => 3,
+        "Older" => 4,
+        _ => 5, // "Unknown Date" (date_bucket_label's own defensive fallback)
+    }
+}
+
+/// Re-sorts a clone of `entries` into (date bucket, dirs-first, natural name)
+/// order and interleaves a synthetic header `FileEntry` (`is_group_header:
+/// true`, `name` set to the bucket label) before the first entry of each new
+/// bucket, for the "group by date" display transform.
+///
+/// Pure display-time transform: never mutates `entries` itself, and its
+/// output must only ever be pushed into the GTK store, never into
+/// `last_entries` or passed to `patch_index_for_dir` - both of those must
+/// keep seeing only real, non-header entries in their normal scanned order.
+fn build_grouped_rows(entries: &[FileEntry]) -> Vec<FileEntry> {
+    let now = std::time::SystemTime::now();
+    let mut rows: Vec<FileEntry> = entries.to_vec();
+    rows.sort_by(|a, b| {
+        let rank_a = group_bucket_rank(crate::core::fs_model::date_bucket_label(a.modified, now));
+        let rank_b = group_bucket_rank(crate::core::fs_model::date_bucket_label(b.modified, now));
+        rank_a.cmp(&rank_b).then_with(|| match b.is_dir.cmp(&a.is_dir) {
+            std::cmp::Ordering::Equal => natord::compare_ignore_case(&a.name, &b.name),
+            other => other,
+        })
+    });
+
+    let mut result = Vec::with_capacity(rows.len() + 6);
+    let mut prev_bucket: Option<&'static str> = None;
+    for entry in rows {
+        let bucket = crate::core::fs_model::date_bucket_label(entry.modified, now);
+        if prev_bucket != Some(bucket) {
+            result.push(FileEntry {
+                name: bucket.to_string(),
+                path: PathBuf::new(),
+                is_dir: false,
+                size: 0,
+                modified: None,
+                is_group_header: true,
+            });
+            prev_bucket = Some(bucket);
+        }
+        result.push(entry);
+    }
+    result
+}
+
+#[cfg(test)]
+mod move_guard_tests {
+    use super::is_move_into_self_or_descendant;
+    use std::path::PathBuf;
+
+    #[test]
+    fn allows_moving_into_a_genuinely_different_directory() {
+        let src = PathBuf::from("/a/file.txt");
+        let dest = PathBuf::from("/b");
+        assert!(!is_move_into_self_or_descendant(&src, &dest));
+    }
+
+    #[test]
+    fn rejects_no_op_drop_onto_current_parent() {
+        let src = PathBuf::from("/a/file.txt");
+        let dest = PathBuf::from("/a");
+        assert!(is_move_into_self_or_descendant(&src, &dest));
+    }
+
+    #[test]
+    fn rejects_dropping_a_folder_onto_itself() {
+        let src = PathBuf::from("/a/dir");
+        let dest = PathBuf::from("/a/dir");
+        assert!(is_move_into_self_or_descendant(&src, &dest));
+    }
+
+    #[test]
+    fn rejects_dropping_a_folder_onto_its_own_descendant() {
+        // This is the dangerous case: without the guard, `move_paths`'
+        // rename-then-copy-fallback would try to recursively copy "/a/dir"
+        // into "/a/dir/nested" - i.e. into itself - once the initial
+        // `std::fs::rename` correctly fails with EINVAL.
+        let src = PathBuf::from("/a/dir");
+        let dest = PathBuf::from("/a/dir/nested");
+        assert!(is_move_into_self_or_descendant(&src, &dest));
+    }
+
+    #[test]
+    fn allows_moving_a_folder_into_an_unrelated_folder_with_a_similar_prefix() {
+        // "/a/dir2" is NOT a descendant of "/a/dir" even though it shares a
+        // string prefix - `Path::starts_with` is component-wise, not a
+        // naive string prefix check, and this guards against a regression
+        // to the naive (wrong) version.
+        let src = PathBuf::from("/a/dir");
+        let dest = PathBuf::from("/a/dir2");
+        assert!(!is_move_into_self_or_descendant(&src, &dest));
+    }
+}

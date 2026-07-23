@@ -1,0 +1,12 @@
+pub mod bulk_rename_dialog;
+pub mod category_rule_dialog;
+pub mod dialogs;
+pub mod file_view;
+pub mod open_with_dialog;
+pub mod preview_pane;
+pub mod properties_dialog;
+pub mod quick_open;
+pub mod settings_dialog;
+pub mod sidebar;
+pub mod toolbar;
+pub mod window;

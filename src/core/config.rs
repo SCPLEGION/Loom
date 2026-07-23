@@ -1,0 +1,205 @@
+use std::cell::RefCell;
+use std::io;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub name: String,
+    pub path: PathBuf,
+    pub order: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MatchKind {
+    Extensions(Vec<String>),
+    MimePrefixes(Vec<String>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryRule {
+    pub id: u64,
+    pub name: String,
+    pub match_kind: MatchKind,
+    pub color: Option<String>,
+    pub icon_name: Option<String>,
+    pub enabled: bool,
+    pub auto_organize: bool,
+    pub target_subfolder: String,
+    pub order: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub watcher_debounce_ms: u64,
+    pub use_smart_default_sort: bool,
+    pub index_roots: Vec<PathBuf>,
+    pub index_config_extensions: Vec<String>,
+    pub index_max_config_bytes: u64,
+    // Global (not per-folder) row-density toggle for the "compact view"
+    // feature: controls row height/padding and icon size together across
+    // the whole app. Grouping (per-folder) lives in folder_db::GroupBy
+    // instead, since it's remembered per directory, not globally.
+    pub compact_view: bool,
+    // Plugin ids (file stem of their `.lua` file) the user has disabled from
+    // the Settings "Plugins" page. `#[serde(default)]` is load-bearing: this
+    // field did not exist before the plugin system, so every config.json
+    // written before this change lacks it entirely - without `default`,
+    // `serde_json::from_str::<Config>` would fail on every one of those
+    // existing files and `ConfigStore::load_or_default` would silently fall
+    // back to `Config::default()`, discarding the user's bookmarks and
+    // category rules on their very next launch.
+    #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            watcher_debounce_ms: 500,
+            use_smart_default_sort: true,
+            // Kept empty here (no directory lookups in a pure Default impl) -
+            // ConfigStore::load_or_default fills this with the user's home
+            // directory when it's still empty after load, so a real default
+            // ("index the whole home directory") only ever materializes at
+            // load time, not construction time.
+            index_roots: Vec::new(),
+            index_config_extensions: vec![
+                "json".to_string(),
+                "toml".to_string(),
+                "yaml".to_string(),
+                "yml".to_string(),
+                "ini".to_string(),
+                "conf".to_string(),
+                "cfg".to_string(),
+                "env".to_string(),
+            ],
+            index_max_config_bytes: 131_072,
+            compact_view: false,
+            disabled_plugins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub version: u32,
+    pub bookmarks: Vec<Bookmark>,
+    pub category_rules: Vec<CategoryRule>,
+    pub settings: Settings,
+    pub next_rule_id: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            version: 1,
+            bookmarks: Vec::new(),
+            category_rules: Vec::new(),
+            settings: Settings::default(),
+            next_rule_id: 1,
+        }
+    }
+}
+
+/// Resolves `~/.config/FileManager/plugins` - the same `ProjectDirs` triple
+/// `ConfigStore::load_or_default` uses for `config.json`, just joined with
+/// `plugins` instead. Kept as a free function (rather than a `ConfigStore`
+/// method) so `PluginManager::load_all` can call it without needing a
+/// loaded `ConfigStore` in hand.
+pub fn plugins_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("io.github.scplegion", "", "FileManager")
+        .map(|proj_dirs| proj_dirs.config_dir().join("plugins"))
+}
+
+pub struct ConfigStore {
+    path: PathBuf,
+    inner: RefCell<Rc<Config>>,
+}
+
+impl ConfigStore {
+    pub fn load_or_default() -> Self {
+        let proj_dirs = directories::ProjectDirs::from("io.github.scplegion", "", "FileManager");
+
+        match proj_dirs {
+            Some(proj_dirs) => {
+                let config_dir = proj_dirs.config_dir();
+                if let Err(e) = std::fs::create_dir_all(config_dir) {
+                    tracing::warn!("Failed to create config directory {:?}: {}", config_dir, e);
+                }
+
+                let path = config_dir.join("config.json");
+
+                let mut config = match std::fs::read_to_string(&path) {
+                    Ok(contents) => match serde_json::from_str::<Config>(&contents) {
+                        Ok(config) => config,
+                        Err(e) => {
+                            tracing::warn!("Failed to parse config file {:?}: {}", path, e);
+                            Config::default()
+                        }
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
+                    Err(e) => {
+                        tracing::warn!("Failed to read config file {:?}: {}", path, e);
+                        Config::default()
+                    }
+                };
+
+                if config.settings.index_roots.is_empty() {
+                    if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
+                        config.settings.index_roots.push(home);
+                    }
+                }
+
+                ConfigStore {
+                    path,
+                    inner: RefCell::new(Rc::new(config)),
+                }
+            }
+            None => {
+                let path = PathBuf::from(".").join("config.json");
+                let mut config = Config::default();
+                if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
+                    config.settings.index_roots.push(home);
+                }
+                ConfigStore {
+                    path,
+                    inner: RefCell::new(Rc::new(config)),
+                }
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Rc<Config> {
+        self.inner.borrow().clone()
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut Config)) {
+        let mut config = (**self.inner.borrow()).clone();
+        f(&mut config);
+        *self.inner.borrow_mut() = Rc::new(config);
+
+        let new_config = self.inner.borrow().clone();
+        let json = match serde_json::to_string_pretty(&*new_config) {
+            Ok(json) => json,
+            Err(e) => {
+                tracing::error!("Failed to serialize config: {}", e);
+                return;
+            }
+        };
+
+        let tmp_path = self.path.with_file_name("config.json.tmp");
+
+        if let Err(e) = std::fs::write(&tmp_path, json) {
+            tracing::error!("Failed to write temp config file {:?}: {}", tmp_path, e);
+            return;
+        }
+
+        if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
+            tracing::error!("Failed to rename temp config file to {:?}: {}", self.path, e);
+            return;
+        }
+    }
+}
