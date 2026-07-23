@@ -1,10 +1,26 @@
 use gtk::prelude::*;
 use libadwaita as adw;
+use libadwaita::prelude::*;
 
 use crate::core::app_state::AppState;
 
 const SUPPORTED_SCHEMES: [&str; 7] =
     ["smb://", "sftp://", "ssh://", "ftp://", "ftps://", "dav://", "davs://"];
+
+// Same "small, global, most-recent-first" shape as a shell/browser history,
+// not a full bookmark manager - capped so `Settings.network_history` (and
+// this dialog's "Recent" list) can't grow without bound across a long-lived
+// config.json.
+const NETWORK_HISTORY_LIMIT: usize = 8;
+
+/// Moves `address` to the front of `history` (removing any prior occurrence
+/// first, so reconnecting to the same server doesn't create a duplicate
+/// entry) and truncates to `NETWORK_HISTORY_LIMIT`.
+fn record_network_history(history: &mut Vec<String>, address: &str) {
+    history.retain(|existing| existing != address);
+    history.insert(0, address.to_string());
+    history.truncate(NETWORK_HISTORY_LIMIT);
+}
 
 /// "Connect to Server" (View > Network locations - Thunar/Nautilus parity,
 /// see `docs/comparison.md`). Mounts an `smb://`/`sftp://`/`ftp://`/`dav://`
@@ -62,6 +78,32 @@ pub fn show_connect_to_server(parent: Option<&gtk::Window>, state: AppState) {
     content_box.append(&connect_button);
     content_box.append(&status_label);
 
+    // Recent addresses (most recent first) - only shown at all when there's
+    // history to show, same "no empty heading" treatment `ui::sidebar` uses
+    // for its Drives section. Clicking a row fills the entry and connects
+    // immediately, matching how Nautilus' own recent-servers list behaves.
+    let history = state.config().snapshot().settings.network_history.clone();
+    let recent_list_box = if !history.is_empty() {
+        let recent_heading = gtk::Label::builder()
+            .label("Recent")
+            .halign(gtk::Align::Start)
+            .css_classes(vec!["dim-label".to_string()])
+            .build();
+        let list_box = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(vec!["boxed-list".to_string()])
+            .build();
+        for address in &history {
+            let row = adw::ActionRow::builder().title(address.as_str()).activatable(true).build();
+            list_box.append(&row);
+        }
+        content_box.append(&recent_heading);
+        content_box.append(&list_box);
+        Some(list_box)
+    } else {
+        None
+    };
+
     let header_bar = adw::HeaderBar::builder()
         .title_widget(&adw::WindowTitle::new("Connect to Server", ""))
         .build();
@@ -93,6 +135,17 @@ pub fn show_connect_to_server(parent: Option<&gtk::Window>, state: AppState) {
     address_entry.connect_activate(move |_| {
         connect_button_for_entry.emit_clicked();
     });
+
+    if let Some(recent_list_box) = recent_list_box {
+        let address_entry_for_recent = address_entry.clone();
+        let connect_button_for_recent = connect_button.clone();
+        recent_list_box.connect_row_activated(move |_, row| {
+            if let Some(action_row) = row.downcast_ref::<adw::ActionRow>() {
+                address_entry_for_recent.set_text(&action_row.title());
+                connect_button_for_recent.emit_clicked();
+            }
+        });
+    }
 
     let window_connect = window.clone();
     connect_button.connect_clicked(move |connect_button| {
@@ -136,6 +189,10 @@ pub fn show_connect_to_server(parent: Option<&gtk::Window>, state: AppState) {
             if reachable {
                 match file.path() {
                     Some(path) => {
+                        let address_for_history = address.clone();
+                        state.config().update(move |cfg| {
+                            record_network_history(&mut cfg.settings.network_history, &address_for_history);
+                        });
                         state.navigate_to(path);
                         window.close();
                         return;
@@ -158,4 +215,37 @@ pub fn show_connect_to_server(parent: Option<&gtk::Window>, state: AppState) {
     });
 
     window.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_network_history_puts_the_new_address_first() {
+        let mut history = vec!["sftp://a".to_string()];
+        record_network_history(&mut history, "smb://b");
+        assert_eq!(history, vec!["smb://b".to_string(), "sftp://a".to_string()]);
+    }
+
+    #[test]
+    fn record_network_history_moves_a_repeated_address_to_front_without_duplicating() {
+        let mut history =
+            vec!["smb://a".to_string(), "sftp://b".to_string(), "ftp://c".to_string()];
+        record_network_history(&mut history, "sftp://b");
+        assert_eq!(
+            history,
+            vec!["sftp://b".to_string(), "smb://a".to_string(), "ftp://c".to_string()]
+        );
+    }
+
+    #[test]
+    fn record_network_history_caps_at_the_limit() {
+        let mut history: Vec<String> =
+            (0..NETWORK_HISTORY_LIMIT).map(|i| format!("smb://host{i}")).collect();
+        record_network_history(&mut history, "smb://newest");
+        assert_eq!(history.len(), NETWORK_HISTORY_LIMIT);
+        assert_eq!(history.first(), Some(&"smb://newest".to_string()));
+        assert!(!history.contains(&format!("smb://host{}", NETWORK_HISTORY_LIMIT - 1)));
+    }
 }

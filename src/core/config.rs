@@ -78,6 +78,13 @@ pub struct Settings {
     // before it lacks it entirely.
     #[serde(default)]
     pub visible_columns: Vec<String>,
+    // Recently-used "Connect to Server" addresses, most recent first, capped
+    // at `NETWORK_HISTORY_LIMIT` entries by `ui::connect_server_dialog`.
+    // `#[serde(default)]` for the same reason as `disabled_plugins` above:
+    // newer than the config format, so pre-existing config.json files lack
+    // it entirely.
+    #[serde(default)]
+    pub network_history: Vec<String>,
 }
 
 impl Default for Settings {
@@ -105,6 +112,7 @@ impl Default for Settings {
             compact_view: false,
             disabled_plugins: Vec::new(),
             visible_columns: Vec::new(),
+            network_history: Vec::new(),
         }
     }
 }
