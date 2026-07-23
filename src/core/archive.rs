@@ -407,6 +407,58 @@ fn add_path_to_tar<W: Write>(
     Ok(())
 }
 
+/// Creates a `.7z` archive at `dest_7z` containing every path in `sources`.
+/// Same "each source relative to its own parent" naming convention as
+/// `create_zip`/`create_tar_gz`, and the same manual recursive walk those
+/// two use - `sevenz_rust2::ArchiveWriter::push_archive_entry` adds exactly
+/// one entry per call, no built-in "add this whole directory tree" helper
+/// (unlike `sevenz_rust2::compress_to_path`, which only takes a single
+/// source directory and can't combine an arbitrary multi-source selection
+/// the way this function needs to).
+pub async fn create_7z(sources: Vec<PathBuf>, dest_7z: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut writer = sevenz_rust2::ArchiveWriter::create(&dest_7z)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        for src in &sources {
+            let base = src.parent().unwrap_or_else(|| Path::new(""));
+            add_path_to_7z(&mut writer, src, base)?;
+        }
+        writer.finish()?;
+        Ok(())
+    })
+    .await
+    .expect("create_7z task panicked")
+}
+
+fn add_path_to_7z<W: Write + std::io::Seek>(
+    writer: &mut sevenz_rust2::ArchiveWriter<W>,
+    path: &Path,
+    base: &Path,
+) -> std::io::Result<()> {
+    let name = path.strip_prefix(base).unwrap_or(path).to_string_lossy().into_owned();
+    let entry = sevenz_rust2::ArchiveEntry::from_path(path, name);
+    if path.is_dir() {
+        writer
+            .push_archive_entry::<std::fs::File>(entry, None)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // Sorted for deterministic archive contents, same reasoning as
+        // `add_path_to_zip`/`add_path_to_tar` above.
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        entries.sort();
+        for entry_path in entries {
+            add_path_to_7z(writer, &entry_path, base)?;
+        }
+    } else {
+        let file = std::fs::File::open(path)?;
+        writer
+            .push_archive_entry(entry, Some(file))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,6 +688,48 @@ mod tests {
             std::fs::read(extract_dir.join("src/nested/inner.txt")).unwrap(),
             b"nested content"
         );
+    }
+
+    #[tokio::test]
+    async fn create_7z_then_extract_round_trip_preserves_file_and_dir_structure() {
+        let dir = scratch_dir("create_7z_round_trip");
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+        std::fs::write(src_dir.join("top.txt"), b"top level").unwrap();
+        std::fs::write(src_dir.join("nested/inner.txt"), b"nested content").unwrap();
+
+        let sevenz_path = dir.join("out.7z");
+        create_7z(vec![src_dir.clone()], sevenz_path.clone()).await.unwrap();
+        assert!(sevenz_path.exists());
+
+        let extract_dir = dir.join("extracted");
+        extract_7z(sevenz_path, extract_dir.clone()).await.unwrap();
+        assert_eq!(std::fs::read(extract_dir.join("src/top.txt")).unwrap(), b"top level");
+        assert_eq!(
+            std::fs::read(extract_dir.join("src/nested/inner.txt")).unwrap(),
+            b"nested content"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_7z_of_multiple_sources_from_different_parents() {
+        let dir = scratch_dir("create_7z_multi_source");
+        let a_dir = dir.join("a");
+        let b_dir = dir.join("b");
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::create_dir_all(&b_dir).unwrap();
+        std::fs::write(a_dir.join("one.txt"), b"one").unwrap();
+        std::fs::write(b_dir.join("two.txt"), b"two").unwrap();
+
+        let sevenz_path = dir.join("multi.7z");
+        create_7z(vec![a_dir.join("one.txt"), b_dir.join("two.txt")], sevenz_path.clone())
+            .await
+            .unwrap();
+
+        let extract_dir = dir.join("extracted");
+        extract_7z(sevenz_path, extract_dir.clone()).await.unwrap();
+        assert_eq!(std::fs::read(extract_dir.join("one.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(extract_dir.join("two.txt")).unwrap(), b"two");
     }
 
     #[tokio::test]

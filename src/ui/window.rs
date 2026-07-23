@@ -679,6 +679,7 @@ fn build_tab(
     compress_action.connect_activate(move |_, parameter| {
         let format = match parameter.and_then(|v| v.str()) {
             Some("targz") => crate::core::app_state::CompressFormat::TarGz,
+            Some("7z") => crate::core::app_state::CompressFormat::SevenZ,
             _ => crate::core::app_state::CompressFormat::Zip,
         };
         state_compress.compress_selected(format);
@@ -759,6 +760,7 @@ fn build_tab(
     let compress_menu = gio::Menu::new();
     compress_menu.append(Some("To Zip"), Some("win.compress::zip"));
     compress_menu.append(Some("To tar.gz"), Some("win.compress::targz"));
+    compress_menu.append(Some("To 7z"), Some("win.compress::7z"));
     archive_section.append_submenu(Some("Compress"), &compress_menu);
     context_menu.append_section(None, &archive_section);
 

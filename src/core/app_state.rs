@@ -34,14 +34,17 @@ enum ArchiveKind {
     Rar,
 }
 
-/// Formats `AppState::compress_selected` can create - deliberately a small,
-/// closed set (unlike the six extraction formats `ArchiveKind` above
-/// recognizes): `.rar`/`.7z` compression aren't offered here at all, see
-/// `docs/comparison.md`'s Gaps section for why.
+/// Formats `AppState::compress_selected` can create - deliberately a
+/// smaller set than the six extraction formats `ArchiveKind` above
+/// recognizes: `.rar` compression specifically isn't offered (no free
+/// encoder exists to build one with - see `docs/comparison.md`'s Gaps
+/// section), but the other three (matching the three formats this app's
+/// own extractors are pure-Rust for) are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressFormat {
     Zip,
     TarGz,
+    SevenZ,
 }
 
 impl CompressFormat {
@@ -49,6 +52,7 @@ impl CompressFormat {
         match self {
             CompressFormat::Zip => ".zip",
             CompressFormat::TarGz => ".tar.gz",
+            CompressFormat::SevenZ => ".7z",
         }
     }
 }
@@ -1272,6 +1276,9 @@ impl AppState {
                 CompressFormat::Zip => crate::core::archive::create_zip(sources, dest_for_task).await,
                 CompressFormat::TarGz => {
                     crate::core::archive::create_tar_gz(sources, dest_for_task).await
+                }
+                CompressFormat::SevenZ => {
+                    crate::core::archive::create_7z(sources, dest_for_task).await
                 }
             };
             let _ = sender.send(result).await;

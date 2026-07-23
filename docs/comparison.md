@@ -23,7 +23,7 @@ sell the project, it's meant to say plainly where it stands.
 | Real image thumbnails | Yes, built in (`gdk_pixbuf`, no daemon) | Yes, but requires `tumblerd` running separately | Yes, built in |
 | Grid/icon view | Yes | Yes | Yes |
 | Archive extract | Yes - `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz`/`.tbz2`, `.7z`, `.rar` (via the system's `unrar` tool - RAR is proprietary, so unlike the other five formats this one shells out rather than using a Rust decoder, and has no decompression-bomb guard of its own since `unrar` controls its own extraction) | Yes, via file-roller/xarchiver | Yes, via libarchive |
-| Archive compress | Yes - **.zip or .tar.gz**, format choice at compress time | Yes, broader format choice at compress time | Yes, broader format choice at compress time |
+| Archive compress | Yes - **.zip, .tar.gz, or .7z**, format choice at compress time | Yes, format choice at compress time | Yes, format choice at compress time |
 | Trash (list/restore/purge/empty) | Yes | Yes | Yes |
 | Permissions editing | Yes (owner/group/other × read/write/execute checkboxes, plus a recursive "apply to enclosed files" option for directories) | Yes, similar checkbox grid with the same recursive option | Yes, similar |
 | Drag-and-drop | Yes (drag out to other apps, drop-to-move onto folders/background) | Yes, mature | Yes, mature |
@@ -36,7 +36,7 @@ sell the project, it's meant to say plainly where it stands.
 
 ## Gaps - things Thunar and/or Nautilus have that this app doesn't
 
-- **Compress to .7z or .rar** - only `.zip`/`.tar.gz` are offered as compress targets; RAR compression specifically requires a non-free encoder (see the Archive extract row above) so it's unlikely to ever be added, but `.7z` compress is a plausible future addition (`sevenz_rust2::ArchiveWriter` supports it, this just hasn't been wired up yet).
+- **Compress to .rar** - RAR compression requires a non-free encoder (see the Archive extract row above), so unlike `.zip`/`.tar.gz`/`.7z` this one is unlikely to ever be added.
 - **Split-pane / dual-pane view** (present in some Thunar configurations and several Nautilus forks, not in stock Nautilus either - so this is a wash more than a gap, but noting it since it's a common file-manager capability).
 - **Type-ahead search polish**: GTK's ColumnView/GridView give free type-ahead-to-select within the current folder, same as both competitors get from their own list widgets - this is parity, not a gap, but it's inherited behavior, not something this app built.
 
