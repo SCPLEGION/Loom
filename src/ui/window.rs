@@ -153,6 +153,9 @@ fn build_tab(
     let quick_open_section = gio::Menu::new();
     quick_open_section.append(Some("Quick Open"), Some("win.quick-open"));
     main_menu.append_section(None, &quick_open_section);
+    let network_section = gio::Menu::new();
+    network_section.append(Some("Connect to Server\u{2026}"), Some("win.connect-to-server"));
+    main_menu.append_section(None, &network_section);
     let settings_section = gio::Menu::new();
     settings_section.append(Some("Settings"), Some("win.open-settings"));
     main_menu.append_section(None, &settings_section);
@@ -615,6 +618,17 @@ fn build_tab(
         );
     });
     action_group.add_action(&open_settings_action);
+
+    let connect_to_server_action = gio::SimpleAction::new("connect-to-server", None);
+    let state_connect = state.clone();
+    let window_connect = window.clone();
+    connect_to_server_action.connect_activate(move |_, _| {
+        crate::ui::connect_server_dialog::show_connect_to_server(
+            Some(&window_connect.clone().upcast::<gtk::Window>()),
+            state_connect.clone(),
+        );
+    });
+    action_group.add_action(&connect_to_server_action);
 
     let organize_action = gio::SimpleAction::new("organize-now", None);
     let state_organize = state.clone();

@@ -9,6 +9,7 @@ pub mod folder_db;
 pub mod fs_model;
 pub mod index_db;
 pub mod indexer;
+pub mod network_locations;
 pub mod organize;
 pub mod runtime;
 pub mod undo;

@@ -140,6 +140,84 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
         container.append(&drives_list_box);
     }
 
+    // Network: live GVfs mounts (smb://, sftp://, ...), same "auto-populated,
+    // not user-managed" treatment as Drives above - plus a permanent
+    // "Connect to Server..." row (not conditional on any mounts existing,
+    // unlike the Drives heading) since it's the only way to create one.
+    let network_heading = gtk::Label::builder()
+        .label("Network")
+        .halign(gtk::Align::Start)
+        .margin_start(8)
+        .margin_top(12)
+        .margin_bottom(4)
+        .build();
+    network_heading.add_css_class("dim-label");
+
+    let network_mounts = crate::core::network_locations::list_network_mounts();
+    let network_list_box = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+
+    let network_paths: Vec<std::path::PathBuf> =
+        network_mounts.iter().map(|m| m.path.clone()).collect();
+
+    for mount in &network_mounts {
+        let row_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(4)
+            .margin_bottom(4)
+            .build();
+        row_box.append(&gtk::Image::from_icon_name("network-server-symbolic"));
+        row_box.append(
+            &gtk::Label::builder()
+                .label(&mount.name)
+                .halign(gtk::Align::Start)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .build(),
+        );
+        network_list_box.append(&row_box);
+    }
+
+    let connect_row_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(4)
+        .margin_bottom(4)
+        .build();
+    connect_row_box.append(&gtk::Image::from_icon_name("list-add-symbolic"));
+    connect_row_box.append(
+        &gtk::Label::builder().label("Connect to Server\u{2026}").halign(gtk::Align::Start).build(),
+    );
+    network_list_box.append(&connect_row_box);
+    // Always the last row - index == network_paths.len() once every mounted
+    // entry above it has an index into `network_paths`.
+    let connect_row_index = network_paths.len() as i32;
+
+    let state_network = state.clone();
+    network_list_box.connect_row_activated(move |_, row| {
+        let index = row.index();
+        if index < 0 {
+            return;
+        }
+        if index == connect_row_index {
+            let parent = state_network.window();
+            crate::ui::connect_server_dialog::show_connect_to_server(
+                parent.as_ref(),
+                state_network.clone(),
+            );
+        } else if let Some(path) = network_paths.get(index as usize) {
+            state_network.navigate_to(path.clone());
+        }
+    });
+
+    container.append(&network_heading);
+    container.append(&network_list_box);
+
     // Trash: a single static row, not part of `places` above - clicking it
     // opens the Trash dialog (`ui::trash_dialog`) rather than navigating
     // there, since trash contents aren't a real directory this app's

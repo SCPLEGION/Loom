@@ -30,10 +30,10 @@ sell the project, it's meant to say plainly where it stands.
 | Open With picker | Yes | Yes | Yes |
 | Custom Actions (shell command bound to a context-menu entry, no code) | Yes (`%f`/`%d` placeholders, shell-quoted safely - see `src/core/custom_actions.rs`) | Yes - the original; more configuration surface (per-file-type visibility conditions, custom icons) | No native equivalent |
 | Column customization in list view | Yes - optional Type/Permissions/Owner/Group columns (View > Columns), native drag-to-reorder on every column header | Yes | Yes |
+| Network locations (`smb://`, `sftp://`, `ftp://`, `dav://` via GVfs) | Yes - "Connect to Server" (hamburger menu or the sidebar's Network section), authentication handled by GTK's own native `GtkMountOperation` password dialog. Mounted shares appear in the sidebar and browse/copy/move/delete exactly like a local folder, since GVfs exposes every mount as a real path via `gvfsd-fuse` (`src/core/network_locations.rs`) - no separate URI-based code path needed anywhere else in the app | Yes, the reference implementation | Yes, mature |
 
 ## Gaps - things Thunar and/or Nautilus have that this app doesn't
 
-- **Network locations** (`smb://`, `sftp://`, `ftp://` via GVfs). The `url` crate is declared in `Cargo.toml` for this and has never been wired up. Neither browsing nor mounting network shares works here at all.
 - **Archive format breadth beyond .zip/.tar/.tar.gz/.7z** - `.tar.bz2`/`.rar` extraction, and any compress format other than `.zip`.
 - **Split-pane / dual-pane view** (present in some Thunar configurations and several Nautilus forks, not in stock Nautilus either - so this is a wash more than a gap, but noting it since it's a common file-manager capability).
 - **Recent files / Starred-favorites** as a first-class sidebar location - this app has Bookmarks (user-managed) and auto-detected Drives, but no "Recent" or "Starred" view.
