@@ -64,9 +64,12 @@ syntect = "5.3.0"   # syntax-highlighted text/code preview
 # ppmd/xz/zstd/time/chrono for a feature that just needs read+write of
 # ordinary zip files.
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
-# Not yet wired up - reserved for extending archive support to .tar.gz/.7z
-# read (extraction), matching what "Extract Here" already does for .zip.
-tar = "0.4.46"
+tar = "0.4.46"            # .tar/.tar.gz extraction (see core/archive.rs) - built-in path-traversal guard
+# rust_backend (miniz_oxide) default feature - pure Rust, no C zlib, for
+# .tar.gz's outer gzip layer. Same "avoid an unnecessary C dependency"
+# reasoning as zip's "deflate" (non-C) feature choice above.
+flate2 = "1.1.9"
+# Not yet wired up - reserved for extending archive support to .7z read.
 sevenz-rust2 = "0.21.3"   # maintained fork; upstream sevenz-rust is dead
 
 # --- XDG compliance ---

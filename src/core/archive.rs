@@ -1,9 +1,13 @@
-//! Zip archive extract/create - backs the "Extract Here" and "Compress to
-//! Zip" context-menu actions. Deliberately scoped to real extraction to/from
-//! real directories on disk (not virtual in-archive browsing, which would
-//! need a parallel filesystem layer through `fs_model`/`app_state` - a much
-//! larger feature). All work runs in `tokio::task::spawn_blocking`, same
-//! layering discipline as `file_ops.rs`: no GTK/glib imports here.
+//! Archive extract/create - backs the "Extract Here" and "Compress to Zip"
+//! context-menu actions. "Compress" only ever produces `.zip` (the common,
+//! near-universally-readable default); "Extract Here" reads `.zip`,
+//! `.tar`, `.tar.gz`, and `.tgz` - `ui::window`/`core::app_state` dispatch
+//! to the right function here by extension. Deliberately scoped to real
+//! extraction to/from real directories on disk (not virtual in-archive
+//! browsing, which would need a parallel filesystem layer through
+//! `fs_model`/`app_state` - a much larger feature). All work runs in
+//! `tokio::task::spawn_blocking`, same layering discipline as
+//! `file_ops.rs`: no GTK/glib imports here.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -103,6 +107,80 @@ async fn extract_zip_with_limits(
     })
     .await
     .expect("extract_zip task panicked")
+}
+
+/// Extracts a `.tar`, `.tar.gz`, or `.tgz` archive into `dest_dir` (created
+/// if missing). The `tar` crate protects against path traversal on its own
+/// (`Entry::unpack_in` - the documented safe entry point, not the lower-
+/// level `unpack` - rejects `..` components and validates symlink targets;
+/// see the crate's top-level "Security" docs), but has no notion of a size
+/// cap, so the same `MAX_ENTRY_BYTES`/`MAX_TOTAL_BYTES` guards as
+/// `extract_zip` apply here too - an oversized entry is skipped (never
+/// unpacked in the first place, so nothing partial to clean up) without
+/// aborting the rest of the archive; exceeding the running total aborts
+/// with an error, same reasoning as the zip case.
+pub async fn extract_tar(archive_path: PathBuf, dest_dir: PathBuf, gzip: bool) -> std::io::Result<()> {
+    extract_tar_with_limits(archive_path, dest_dir, gzip, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES).await
+}
+
+async fn extract_tar_with_limits(
+    archive_path: PathBuf,
+    dest_dir: PathBuf,
+    gzip: bool,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dest_dir)?;
+        let file = std::fs::File::open(&archive_path)?;
+        let mut total_bytes: u64 = 0;
+
+        // `Archive<R>` is generic over the reader; gzip wraps the file in a
+        // decoder first, a plain .tar reads the file directly - boxed as
+        // `dyn Read` so both branches produce the same concrete type below.
+        let reader: Box<dyn Read> = if gzip {
+            Box::new(flate2::read::GzDecoder::new(file))
+        } else {
+            Box::new(file)
+        };
+        let mut archive = tar::Archive::new(reader);
+
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let size = entry.size();
+            let name = entry
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+
+            if size > max_entry_bytes {
+                tracing::warn!(
+                    "skipping oversized archive entry ({size} bytes claimed, limit {max_entry_bytes}): {name:?}"
+                );
+                // Deliberately does NOT call unpack/unpack_in - dropping
+                // this `Entry` without reading it is how the `tar` crate
+                // expects callers to skip an entry; the next iterator step
+                // still lands on the correct following header.
+                continue;
+            }
+            if total_bytes.saturating_add(size) > max_total_bytes {
+                return Err(std::io::Error::other(format!(
+                    "archive extraction aborted: total size exceeds the {max_total_bytes}-byte limit"
+                )));
+            }
+
+            match entry.unpack_in(&dest_dir) {
+                Ok(true) => total_bytes += size,
+                Ok(false) => {
+                    tracing::warn!("skipping unsafe archive entry (escapes destination): {name:?}");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })
+    .await
+    .expect("extract_tar task panicked")
 }
 
 /// Creates a zip archive at `dest_zip` containing every path in `sources`.
@@ -291,5 +369,84 @@ mod tests {
         // rather than silently keep extracting past it.
         let result = extract_zip_with_limits(zip_path, dest, 1_000, 250).await;
         assert!(result.is_err(), "extraction must abort once the total budget is exceeded");
+    }
+
+    #[tokio::test]
+    async fn extract_tar_plain_round_trip_preserves_file_and_dir_structure() {
+        let dir = scratch_dir("tar_round_trip");
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+        std::fs::write(src_dir.join("top.txt"), b"top level").unwrap();
+        std::fs::write(src_dir.join("nested/inner.txt"), b"nested content").unwrap();
+
+        let tar_path = dir.join("out.tar");
+        {
+            let file = std::fs::File::create(&tar_path).unwrap();
+            let mut builder = tar::Builder::new(file);
+            builder.append_dir_all("src", &src_dir).unwrap();
+            builder.finish().unwrap();
+        }
+
+        let extract_dir = dir.join("extracted");
+        extract_tar(tar_path, extract_dir.clone(), false).await.unwrap();
+
+        assert_eq!(std::fs::read(extract_dir.join("src/top.txt")).unwrap(), b"top level");
+        assert_eq!(
+            std::fs::read(extract_dir.join("src/nested/inner.txt")).unwrap(),
+            b"nested content"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_tar_gz_round_trip_decompresses_and_extracts() {
+        let dir = scratch_dir("tar_gz_round_trip");
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("a.txt"), b"gzipped content").unwrap();
+
+        let tar_gz_path = dir.join("out.tar.gz");
+        {
+            let file = std::fs::File::create(&tar_gz_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            builder.append_dir_all("src", &src_dir).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let extract_dir = dir.join("extracted");
+        extract_tar(tar_gz_path, extract_dir.clone(), true).await.unwrap();
+
+        assert_eq!(std::fs::read(extract_dir.join("src/a.txt")).unwrap(), b"gzipped content");
+    }
+
+    #[tokio::test]
+    async fn extract_tar_oversized_entry_is_skipped_not_written_and_siblings_still_extract() {
+        let dir = scratch_dir("tar_oversized_entry");
+        let tar_path = dir.join("big.tar");
+        {
+            let file = std::fs::File::create(&tar_path).unwrap();
+            let mut builder = tar::Builder::new(file);
+
+            let mut big_header = tar::Header::new_gnu();
+            big_header.set_size(1000);
+            big_header.set_mode(0o644);
+            big_header.set_cksum();
+            builder.append_data(&mut big_header, "too_big.bin", &vec![0u8; 1000][..]).unwrap();
+
+            let mut small_header = tar::Header::new_gnu();
+            small_header.set_size(b"small enough".len() as u64);
+            small_header.set_mode(0o644);
+            small_header.set_cksum();
+            builder.append_data(&mut small_header, "fine.txt", &b"small enough"[..]).unwrap();
+
+            builder.finish().unwrap();
+        }
+
+        let dest = dir.join("dest");
+        extract_tar_with_limits(tar_path, dest.clone(), false, 100, 1_000_000)
+            .await
+            .unwrap();
+        assert!(!dest.join("too_big.bin").exists(), "entry over the per-entry limit must be skipped");
+        assert_eq!(std::fs::read(dest.join("fine.txt")).unwrap(), b"small enough");
     }
 }

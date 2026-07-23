@@ -478,6 +478,7 @@ dependencies = [
  "async-channel",
  "chrono",
  "directories",
+ "flate2",
  "futures",
  "gio",
  "glib",

@@ -24,6 +24,49 @@ fn is_move_into_self_or_descendant(src: &Path, dest_dir: &Path) -> bool {
     src.parent() == Some(dest_dir) || dest_dir.starts_with(src)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveKind {
+    Zip,
+    Tar,
+    TarGz,
+}
+
+/// Recognizes `path` as an archive `extract_selected_archive` knows how to
+/// handle and returns `(destination folder, kind)`. The destination is a
+/// sibling folder named after the archive with its extension(s) stripped -
+/// `.tar.gz`/`.tgz` need special-casing here since `Path::file_stem` only
+/// ever strips one extension (`"archive.tar.gz".file_stem()` gives
+/// `"archive.tar"`, not `"archive"`), unlike the single-extension `.zip`/
+/// `.tar` cases where it's exactly right.
+fn archive_dest_and_kind(path: &Path) -> Option<(PathBuf, ArchiveKind)> {
+    let name = path.file_name()?.to_string_lossy();
+    let lower = name.to_lowercase();
+
+    // Strips a fixed-length ASCII suffix from the *original* (not
+    // lowercased) name by byte count, not by slicing the lowercased copy -
+    // `String::to_lowercase` can change a string's byte length for some
+    // non-ASCII input, so slicing the original by an offset measured in
+    // the lowercased copy could panic on a non-char-boundary or silently
+    // cut the name wrong. Byte-length arithmetic on a known-ASCII suffix
+    // has no such risk.
+    let strip_ascii_suffix = |suffix_len: usize| -> Option<PathBuf> {
+        let stem_len = name.len().checked_sub(suffix_len)?;
+        Some(path.with_file_name(&name[..stem_len]))
+    };
+
+    if lower.ends_with(".tar.gz") {
+        strip_ascii_suffix(".tar.gz".len()).map(|dest| (dest, ArchiveKind::TarGz))
+    } else if lower.ends_with(".tgz") {
+        strip_ascii_suffix(".tgz".len()).map(|dest| (dest, ArchiveKind::TarGz))
+    } else if lower.ends_with(".zip") {
+        strip_ascii_suffix(".zip".len()).map(|dest| (dest, ArchiveKind::Zip))
+    } else if lower.ends_with(".tar") {
+        strip_ascii_suffix(".tar".len()).map(|dest| (dest, ArchiveKind::Tar))
+    } else {
+        None
+    }
+}
+
 struct AppStateInner {
     current_dir: RefCell<PathBuf>,
     back_stack: RefCell<Vec<PathBuf>>,
@@ -989,34 +1032,29 @@ impl AppState {
         });
     }
 
-    /// Extracts a single selected `.zip` file into a new sibling folder
-    /// named after the archive (matching Nautilus/Thunar's "Extract Here"
-    /// behavior - a dedicated subfolder, not a flat dump into the current
-    /// directory, so extraction can never silently overwrite unrelated
-    /// files already there). No-op if the selection isn't exactly one
-    /// `.zip` file.
+    /// Extracts a single selected `.zip`/`.tar`/`.tar.gz`/`.tgz` file into a
+    /// new sibling folder named after the archive (matching Nautilus/
+    /// Thunar's "Extract Here" behavior - a dedicated subfolder, not a flat
+    /// dump into the current directory, so extraction can never silently
+    /// overwrite unrelated files already there). No-op if the selection
+    /// isn't exactly one recognized archive file.
     pub fn extract_selected_archive(&self) {
         let paths = self.selected_paths();
         if paths.len() != 1 {
             return;
         }
         let archive_path = paths.into_iter().next().unwrap();
-        if archive_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| !e.eq_ignore_ascii_case("zip"))
-            .unwrap_or(true)
-        {
+        let Some((dest_dir, kind)) = archive_dest_and_kind(&archive_path) else {
             return;
-        }
-        let dest_dir = match archive_path.file_stem() {
-            Some(stem) => archive_path.with_file_name(stem),
-            None => return,
         };
 
         let (sender, receiver) = async_channel::unbounded::<std::io::Result<()>>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let result = crate::core::archive::extract_zip(archive_path, dest_dir).await;
+            let result = match kind {
+                ArchiveKind::Zip => crate::core::archive::extract_zip(archive_path, dest_dir).await,
+                ArchiveKind::Tar => crate::core::archive::extract_tar(archive_path, dest_dir, false).await,
+                ArchiveKind::TarGz => crate::core::archive::extract_tar(archive_path, dest_dir, true).await,
+            };
             let _ = sender.send(result).await;
         });
 
@@ -1773,5 +1811,66 @@ mod move_guard_tests {
         let src = PathBuf::from("/a/dir");
         let dest = PathBuf::from("/a/dir2");
         assert!(!is_move_into_self_or_descendant(&src, &dest));
+    }
+}
+
+#[cfg(test)]
+mod archive_kind_tests {
+    use super::{archive_dest_and_kind, ArchiveKind};
+    use std::path::PathBuf;
+
+    #[test]
+    fn zip_strips_the_single_extension() {
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/photos.zip")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/photos"));
+        assert_eq!(kind, ArchiveKind::Zip);
+    }
+
+    #[test]
+    fn plain_tar_strips_the_single_extension() {
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/backup.tar")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/backup"));
+        assert_eq!(kind, ArchiveKind::Tar);
+    }
+
+    #[test]
+    fn tar_gz_strips_the_compound_extension_not_just_the_last_one() {
+        // The whole reason this needs its own function instead of
+        // `Path::file_stem` (which only ever strips one extension):
+        // "archive.tar.gz".file_stem() gives "archive.tar", not "archive".
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/archive.tar.gz")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/archive"));
+        assert_eq!(kind, ArchiveKind::TarGz);
+    }
+
+    #[test]
+    fn tgz_short_form_is_recognized_as_tar_gz() {
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/archive.tgz")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/archive"));
+        assert_eq!(kind, ArchiveKind::TarGz);
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/Archive.TAR.GZ")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/Archive"));
+        assert_eq!(kind, ArchiveKind::TarGz);
+    }
+
+    #[test]
+    fn unrecognized_extension_returns_none() {
+        assert!(archive_dest_and_kind(&PathBuf::from("/x/document.pdf")).is_none());
+        assert!(archive_dest_and_kind(&PathBuf::from("/x/no_extension")).is_none());
+    }
+
+    #[test]
+    fn a_directory_named_like_an_archive_does_not_confuse_stripping_with_the_full_path() {
+        // Regression guard: the extension check/strip must operate on the
+        // file name alone, not accidentally match against a parent
+        // directory in the path that happens to contain ".tar.gz".
+        let (dest, kind) =
+            archive_dest_and_kind(&PathBuf::from("/home/user/my.tar.gz.folder/data.zip")).unwrap();
+        assert_eq!(dest, PathBuf::from("/home/user/my.tar.gz.folder/data"));
+        assert_eq!(kind, ArchiveKind::Zip);
     }
 }
