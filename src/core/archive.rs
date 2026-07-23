@@ -183,6 +183,64 @@ async fn extract_tar_with_limits(
     .expect("extract_tar task panicked")
 }
 
+/// Extracts a `.7z` archive into `dest_dir` (created if missing). Like
+/// `tar`, `sevenz_rust2` has its own built-in path-traversal protection -
+/// `decompress_with_extract_fn`'s `safe_join` rejects `..`/absolute/drive-
+/// prefixed entry names before this function's callback ever sees them -
+/// but no size cap of its own, so the same `MAX_ENTRY_BYTES`/
+/// `MAX_TOTAL_BYTES` guards as `extract_zip`/`extract_tar` apply here too.
+/// Returns `std::io::Result` like its siblings even though the underlying
+/// crate uses its own `sevenz_rust2::Error` type, so callers (see
+/// `AppState::extract_selected_archive`) can treat all three archive kinds
+/// identically.
+pub async fn extract_7z(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::Result<()> {
+    extract_7z_with_limits(archive_path, dest_dir, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES).await
+}
+
+async fn extract_7z_with_limits(
+    archive_path: PathBuf,
+    dest_dir: PathBuf,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let mut total_bytes: u64 = 0;
+        let result = sevenz_rust2::decompress_file_with_extract_fn(
+            &archive_path,
+            &dest_dir,
+            move |entry, reader, dest_path| {
+                if !entry.is_directory() && entry.size() > max_entry_bytes {
+                    tracing::warn!(
+                        "skipping oversized archive entry ({} bytes claimed, limit {max_entry_bytes}): {:?}",
+                        entry.size(),
+                        entry.name()
+                    );
+                    // `false` tells the crate this entry was deliberately
+                    // not extracted (not an error) - same semantics as
+                    // `tar::Entry::unpack_in`'s `Ok(false)`.
+                    return Ok(false);
+                }
+                if total_bytes.saturating_add(entry.size()) > max_total_bytes {
+                    return Err(sevenz_rust2::Error::Io(
+                        std::io::Error::other(format!(
+                            "archive extraction aborted: total size exceeds the {max_total_bytes}-byte limit"
+                        )),
+                        std::borrow::Cow::Borrowed("size limit"),
+                    ));
+                }
+                let unpacked = sevenz_rust2::default_entry_extract_fn(entry, reader, dest_path)?;
+                if unpacked {
+                    total_bytes += entry.size();
+                }
+                Ok(unpacked)
+            },
+        );
+        result.map_err(|e| std::io::Error::other(e.to_string()))
+    })
+    .await
+    .expect("extract_7z task panicked")
+}
+
 /// Creates a zip archive at `dest_zip` containing every path in `sources`.
 /// Each source is added relative to *its own* parent directory, so zipping
 /// `/a/b/dir` produces entries rooted at `dir/...` rather than the absolute
@@ -448,5 +506,70 @@ mod tests {
             .unwrap();
         assert!(!dest.join("too_big.bin").exists(), "entry over the per-entry limit must be skipped");
         assert_eq!(std::fs::read(dest.join("fine.txt")).unwrap(), b"small enough");
+    }
+
+    #[tokio::test]
+    async fn extract_7z_round_trip_preserves_file_and_dir_structure() {
+        let dir = scratch_dir("7z_round_trip");
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+        std::fs::write(src_dir.join("top.txt"), b"top level").unwrap();
+        std::fs::write(src_dir.join("nested/inner.txt"), b"nested content").unwrap();
+
+        let archive_path = dir.join("out.7z");
+        sevenz_rust2::compress_to_path(&src_dir, &archive_path).unwrap();
+
+        let extract_dir = dir.join("extracted");
+        extract_7z(archive_path, extract_dir.clone()).await.unwrap();
+
+        // Unlike this test file's zip/tar round-trip tests (which
+        // deliberately name entries "src/...", rooted under the source
+        // directory's own name), sevenz_rust2::compress_to_path on a
+        // directory names entries *relative to that directory itself* -
+        // no extra "src/" prefix layer.
+        assert_eq!(std::fs::read(extract_dir.join("top.txt")).unwrap(), b"top level");
+        assert_eq!(
+            std::fs::read(extract_dir.join("nested/inner.txt")).unwrap(),
+            b"nested content"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_7z_oversized_entry_is_skipped_not_written_and_siblings_still_extract() {
+        let dir = scratch_dir("7z_oversized_entry");
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("too_big.bin"), vec![0u8; 1000]).unwrap();
+        std::fs::write(src_dir.join("fine.txt"), b"small enough").unwrap();
+
+        let archive_path = dir.join("big.7z");
+        sevenz_rust2::compress_to_path(&src_dir, &archive_path).unwrap();
+
+        let dest = dir.join("dest");
+        extract_7z_with_limits(archive_path, dest.clone(), 100, 1_000_000)
+            .await
+            .unwrap();
+        assert!(!dest.join("too_big.bin").exists(), "entry over the per-entry limit must be skipped");
+        assert_eq!(std::fs::read(dest.join("fine.txt")).unwrap(), b"small enough");
+    }
+
+    #[tokio::test]
+    async fn extract_7z_total_size_over_budget_aborts_extraction() {
+        let dir = scratch_dir("7z_total_budget");
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        for i in 0..5 {
+            std::fs::write(src_dir.join(format!("f{i}.bin")), vec![0u8; 100]).unwrap();
+        }
+
+        let archive_path = dir.join("many.7z");
+        sevenz_rust2::compress_to_path(&src_dir, &archive_path).unwrap();
+
+        let dest = dir.join("dest");
+        // Each entry (100 bytes) is under the per-entry limit, but 5 of
+        // them blow a 250-byte total budget - must abort with an error
+        // rather than silently keep extracting past it.
+        let result = extract_7z_with_limits(archive_path, dest, 1_000, 250).await;
+        assert!(result.is_err(), "extraction must abort once the total budget is exceeded");
     }
 }

@@ -29,6 +29,7 @@ enum ArchiveKind {
     Zip,
     Tar,
     TarGz,
+    SevenZ,
 }
 
 /// Recognizes `path` as an archive `extract_selected_archive` knows how to
@@ -62,6 +63,8 @@ fn archive_dest_and_kind(path: &Path) -> Option<(PathBuf, ArchiveKind)> {
         strip_ascii_suffix(".zip".len()).map(|dest| (dest, ArchiveKind::Zip))
     } else if lower.ends_with(".tar") {
         strip_ascii_suffix(".tar".len()).map(|dest| (dest, ArchiveKind::Tar))
+    } else if lower.ends_with(".7z") {
+        strip_ascii_suffix(".7z".len()).map(|dest| (dest, ArchiveKind::SevenZ))
     } else {
         None
     }
@@ -1032,8 +1035,8 @@ impl AppState {
         });
     }
 
-    /// Extracts a single selected `.zip`/`.tar`/`.tar.gz`/`.tgz` file into a
-    /// new sibling folder named after the archive (matching Nautilus/
+    /// Extracts a single selected `.zip`/`.tar`/`.tar.gz`/`.tgz`/`.7z` file
+    /// into a new sibling folder named after the archive (matching Nautilus/
     /// Thunar's "Extract Here" behavior - a dedicated subfolder, not a flat
     /// dump into the current directory, so extraction can never silently
     /// overwrite unrelated files already there). No-op if the selection
@@ -1054,6 +1057,7 @@ impl AppState {
                 ArchiveKind::Zip => crate::core::archive::extract_zip(archive_path, dest_dir).await,
                 ArchiveKind::Tar => crate::core::archive::extract_tar(archive_path, dest_dir, false).await,
                 ArchiveKind::TarGz => crate::core::archive::extract_tar(archive_path, dest_dir, true).await,
+                ArchiveKind::SevenZ => crate::core::archive::extract_7z(archive_path, dest_dir).await,
             };
             let _ = sender.send(result).await;
         });
@@ -1824,6 +1828,13 @@ mod archive_kind_tests {
         let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/photos.zip")).unwrap();
         assert_eq!(dest, PathBuf::from("/x/photos"));
         assert_eq!(kind, ArchiveKind::Zip);
+    }
+
+    #[test]
+    fn seven_z_strips_the_single_extension() {
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/backup.7z")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/backup"));
+        assert_eq!(kind, ArchiveKind::SevenZ);
     }
 
     #[test]

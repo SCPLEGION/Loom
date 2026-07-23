@@ -12,7 +12,7 @@ sell the project, it's meant to say plainly where it stands.
 | Built-in syntax-highlighted preview pane | Yes (`syntect`, any file up to 512 KB) | No - needs a separate preview plugin | No built-in code/text preview pane |
 | Scriptable plugin system | Yes - Lua today, architected for JS/Python later (event hooks, custom columns, menu actions, file API) | Custom Actions only (external commands bound to context-menu entries, no scripting API) | GNOME Shell extensions can touch Nautilus, but there's no first-party in-app scripting API |
 | Undo/redo with an inline "Undo" toast on delete | Yes | No undo/redo | Yes, Nautilus has had undo since GTK3-era GNOME Files (matches here, not an advantage) |
-| Decompression-bomb guard on archive extraction (declared-size + actual-bytes-written caps, zip and tar/tar.gz alike) | Yes, explicit and tested | Delegates to file-roller/xarchiver - whatever guards those have | Delegates to its own extraction backend - not something I can verify from outside |
+| Decompression-bomb guard on archive extraction (declared-size + actual-bytes-written caps, zip/tar/tar.gz/7z alike) | Yes, explicit and tested | Delegates to file-roller/xarchiver - whatever guards those have | Delegates to its own extraction backend - not something I can verify from outside |
 
 ## Roughly at parity
 
@@ -22,7 +22,7 @@ sell the project, it's meant to say plainly where it stands.
 | Bulk rename | Yes (find/replace, sequential numbering, undoable as one batch) | Yes - this is Thunar's signature feature, more mature (regex support, more patterns) | Basic (select multiple, rename with a numbered pattern) - less capable than Thunar's or this app's |
 | Real image thumbnails | Yes, built in (`gdk_pixbuf`, no daemon) | Yes, but requires `tumblerd` running separately | Yes, built in |
 | Grid/icon view | Yes | Yes | Yes |
-| Archive extract | Yes - `.zip`, `.tar`, `.tar.gz`/`.tgz` | Yes, broader via file-roller/xarchiver (zip, tar.*, 7z, rar, ...) | Yes, broader via libarchive (zip, tar.*, 7z, and more) |
+| Archive extract | Yes - `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.7z` | Yes, still broader via file-roller/xarchiver (adds rar, and more) | Yes, still broader via libarchive |
 | Archive compress | Yes, **.zip only** | Yes, format choice at compress time | Yes, format choice at compress time |
 | Trash (list/restore/purge/empty) | Yes | Yes | Yes |
 | Permissions editing | Yes (owner/group/other × read/write/execute checkboxes, plus a recursive "apply to enclosed files" option for directories) | Yes, similar checkbox grid with the same recursive option | Yes, similar |
@@ -33,7 +33,7 @@ sell the project, it's meant to say plainly where it stands.
 ## Gaps - things Thunar and/or Nautilus have that this app doesn't
 
 - **Network locations** (`smb://`, `sftp://`, `ftp://` via GVfs). The `url` crate is declared in `Cargo.toml` for this and has never been wired up. Neither browsing nor mounting network shares works here at all.
-- **Archive format breadth beyond .zip/.tar/.tar.gz** - `.tar.bz2`/`.7z` extraction, and any compress format other than `.zip`. The `sevenz-rust2` crate is declared, unused.
+- **Archive format breadth beyond .zip/.tar/.tar.gz/.7z** - `.tar.bz2`/`.rar` extraction, and any compress format other than `.zip`.
 - **Column customization** in list view (Thunar and Nautilus both let you add/remove/reorder columns like Owner, Group, Permissions, Type). This app's list view has a fixed three columns (Name/Size/Modified) plus whatever a plugin adds.
 - **Split-pane / dual-pane view** (present in some Thunar configurations and several Nautilus forks, not in stock Nautilus either - so this is a wash more than a gap, but noting it since it's a common file-manager capability).
 - **Recent files / Starred-favorites** as a first-class sidebar location - this app has Bookmarks (user-managed) and auto-detected Drives, but no "Recent" or "Starred" view.
