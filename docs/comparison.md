@@ -38,8 +38,48 @@ sell the project, it's meant to say plainly where it stands.
 - **Recent files / Starred-favorites** as a first-class sidebar location - this app has Bookmarks (user-managed) and auto-detected Drives, but no "Recent" or "Starred" view.
 - **Type-ahead search polish**: GTK's ColumnView/GridView give free type-ahead-to-select within the current folder, same as both competitors get from their own list widgets - this is parity, not a gap, but it's inherited behavior, not something this app built.
 
+## Measured: startup latency, same machine, same moment
+
+Time from process launch to the window becoming visible to the compositor
+(niri, via `niri msg windows` polling - a non-invasive signal, no synthetic
+input), 3 runs each, release build of this app vs. the distro-packaged
+Thunar and Nautilus binaries already installed on this machine:
+
+| | Run 1 | Run 2 | Run 3 | Average |
+|---|---|---|---|---|
+| This app (release) | 318ms | 396ms | 416ms | ~377ms |
+| Thunar | 339ms | 232ms | 248ms | ~273ms |
+| Nautilus | 362ms | 264ms | 249ms | ~292ms |
+
+**Honestly: this app is slower to first window, by roughly 30-40% on
+average.** Worth understanding *why* rather than leaving that number
+sitting there unexplained. A one-off internal trace (`Instant`-based
+timestamps through `main()`'s `connect_activate` handler and
+`window::build_tab`, added temporarily, run once, removed - not left in
+the codebase) showed this app's *own* code - building the menu, both file
+view factories, the sidebar (including the `lsblk` call), `AppState`,
+loading the plugin system, wiring every popover/gesture - completes in
+**~17ms**, and the whole `connect_activate` handler (config/db load
+through `window.present()` returning) finishes in **~84ms**. The
+remaining ~230-330ms between "the code finished calling `.present()`" and
+"niri reports a new window" happens *outside* this app's Rust code
+entirely: dynamic-linker/process startup and Wayland surface-mapping
+negotiation, both largely a function of what a GTK4 + libadwaita process
+costs to start on this system, not of anything implemented here. That's
+not a dodge - it's a real, if unglamorous, part of the answer: the
+measured gap versus Thunar/Nautilus is not (as far as this trace shows)
+this app's application logic being slow.
+
+What this doesn't establish: whether libadwaita's extra weight versus
+Thunar's toolkit, or cold-vs-warm page cache (Thunar/Nautilus are
+launched far more often on any real desktop and stay hot in disk cache;
+this app's release binary had just been built), explains the remainder.
+Distinguishing those would need repeated runs across a cold boot, which
+wasn't done here.
+
 ## Things that are genuinely hard to compare honestly
 
-- **Performance under real load.** This app's background indexer measures at ~685K paths/sec on a real 1.4M-file, 197 GB home directory on the machine it was developed on (see `src/core/indexer.rs`'s `bench_build_index_against_home`, run manually - not part of default `cargo test`). Thunar and Nautilus don't build a similar background fuzzy-search index by default, so there's no equivalent number to compare against directly; a fairer comparison would be startup time and directory-listing latency on the same hardware, which hasn't been measured here.
-- **Stability under real, varied use.** This app has 32 automated tests covering the file-operation/undo/archive/permissions logic in isolation, and every feature was smoke-tested by launching the real app and checking logs/screenshots for crashes. It has not been used as a daily driver by anyone. Thunar and Nautilus have had years of exactly that. This is the honest state of things and isn't closeable by writing more code - only by using the app.
+- **Directory-listing latency at scale** (opening a folder with 100K+ entries) - not measured for any of the three apps here, on this machine or elsewhere.
+- **Background indexer throughput** has a real number for this app - ~685K paths/sec on a real 1.4M-file, 197 GB home directory (see `src/core/indexer.rs`'s `bench_build_index_against_home`, run manually - not part of default `cargo test`) - but Thunar and Nautilus don't build an equivalent background fuzzy-search index by default, so there's no apples-to-apples number to set beside it.
+- **Stability under real, varied use.** This app has 34 automated tests covering the file-operation/undo/archive/permissions/indexer logic in isolation, and every feature was smoke-tested by launching the real app and checking logs/screenshots for crashes. It has not been used as a daily driver by anyone. Thunar and Nautilus have had years of exactly that. This is the honest state of things and isn't closeable by writing more code - only by using the app.
 - **Accessibility beyond the audit already done.** Tooltips on icon-only buttons and Escape-to-close on every dialog were checked and fixed this session (see git log). A full screen-reader pass (actually running Orca against it) has not been done.
