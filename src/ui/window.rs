@@ -671,10 +671,17 @@ fn build_tab(
     });
     action_group.add_action(&extract_archive_action);
 
-    let compress_action = gio::SimpleAction::new("compress", None);
+    // Parameterized like `group-by`/`view-mode` above, not two separate
+    // no-arg actions - one dispatch site, and the menu items below just
+    // supply a different target string each.
+    let compress_action = gio::SimpleAction::new("compress", Some(glib::VariantTy::STRING));
     let state_compress = state.clone();
-    compress_action.connect_activate(move |_, _| {
-        state_compress.compress_selected();
+    compress_action.connect_activate(move |_, parameter| {
+        let format = match parameter.and_then(|v| v.str()) {
+            Some("targz") => crate::core::app_state::CompressFormat::TarGz,
+            _ => crate::core::app_state::CompressFormat::Zip,
+        };
+        state_compress.compress_selected(format);
     });
     action_group.add_action(&compress_action);
 
@@ -749,7 +756,10 @@ fn build_tab(
 
     let archive_section = gio::Menu::new();
     archive_section.append(Some("Extract Here"), Some("win.extract-archive"));
-    archive_section.append(Some("Compress to Zip"), Some("win.compress"));
+    let compress_menu = gio::Menu::new();
+    compress_menu.append(Some("To Zip"), Some("win.compress::zip"));
+    compress_menu.append(Some("To tar.gz"), Some("win.compress::targz"));
+    archive_section.append_submenu(Some("Compress"), &compress_menu);
     context_menu.append_section(None, &archive_section);
 
     // Custom Actions (Settings -> Custom Actions): unlike the Plugins

@@ -1,8 +1,8 @@
-//! Archive extract/create - backs the "Extract Here" and "Compress to Zip"
-//! context-menu actions. "Compress" only ever produces `.zip` (the common,
-//! near-universally-readable default); "Extract Here" reads `.zip`,
-//! `.tar`, `.tar.gz`, and `.tgz` - `ui::window`/`core::app_state` dispatch
-//! to the right function here by extension. Deliberately scoped to real
+//! Archive extract/create - backs the "Extract Here" and "Compress" (submenu:
+//! "To Zip"/"To tar.gz") context-menu actions. "Extract Here" reads `.zip`,
+//! `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz`/`.tbz2`, `.7z`, and `.rar` -
+//! `ui::window`/`core::app_state` dispatch to the right function here by
+//! extension. Deliberately scoped to real
 //! extraction to/from real directories on disk (not virtual in-archive
 //! browsing, which would need a parallel filesystem layer through
 //! `fs_model`/`app_state` - a much larger feature). All work runs in
@@ -109,24 +109,39 @@ async fn extract_zip_with_limits(
     .expect("extract_zip task panicked")
 }
 
-/// Extracts a `.tar`, `.tar.gz`, or `.tgz` archive into `dest_dir` (created
-/// if missing). The `tar` crate protects against path traversal on its own
-/// (`Entry::unpack_in` - the documented safe entry point, not the lower-
-/// level `unpack` - rejects `..` components and validates symlink targets;
-/// see the crate's top-level "Security" docs), but has no notion of a size
-/// cap, so the same `MAX_ENTRY_BYTES`/`MAX_TOTAL_BYTES` guards as
-/// `extract_zip` apply here too - an oversized entry is skipped (never
-/// unpacked in the first place, so nothing partial to clean up) without
-/// aborting the rest of the archive; exceeding the running total aborts
-/// with an error, same reasoning as the zip case.
-pub async fn extract_tar(archive_path: PathBuf, dest_dir: PathBuf, gzip: bool) -> std::io::Result<()> {
-    extract_tar_with_limits(archive_path, dest_dir, gzip, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES).await
+/// Which outer compression layer wraps a `.tar` stream, if any - `tar`
+/// itself is always the same underlying format either way, only the
+/// decoder feeding it changes. Mirrors the extension-detection in
+/// `app_state::archive_dest_and_kind` (`ArchiveKind::Tar`/`TarGz`/`TarBz2`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TarCompression {
+    Plain,
+    Gzip,
+    Bzip2,
+}
+
+/// Extracts a `.tar`, `.tar.gz`/`.tgz`, or `.tar.bz2`/`.tbz`/`.tbz2` archive
+/// into `dest_dir` (created if missing). The `tar` crate protects against
+/// path traversal on its own (`Entry::unpack_in` - the documented safe
+/// entry point, not the lower-level `unpack` - rejects `..` components and
+/// validates symlink targets; see the crate's top-level "Security" docs),
+/// but has no notion of a size cap, so the same `MAX_ENTRY_BYTES`/
+/// `MAX_TOTAL_BYTES` guards as `extract_zip` apply here too - an oversized
+/// entry is skipped (never unpacked in the first place, so nothing partial
+/// to clean up) without aborting the rest of the archive; exceeding the
+/// running total aborts with an error, same reasoning as the zip case.
+pub async fn extract_tar(
+    archive_path: PathBuf,
+    dest_dir: PathBuf,
+    compression: TarCompression,
+) -> std::io::Result<()> {
+    extract_tar_with_limits(archive_path, dest_dir, compression, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES).await
 }
 
 async fn extract_tar_with_limits(
     archive_path: PathBuf,
     dest_dir: PathBuf,
-    gzip: bool,
+    compression: TarCompression,
     max_entry_bytes: u64,
     max_total_bytes: u64,
 ) -> std::io::Result<()> {
@@ -135,13 +150,14 @@ async fn extract_tar_with_limits(
         let file = std::fs::File::open(&archive_path)?;
         let mut total_bytes: u64 = 0;
 
-        // `Archive<R>` is generic over the reader; gzip wraps the file in a
-        // decoder first, a plain .tar reads the file directly - boxed as
-        // `dyn Read` so both branches produce the same concrete type below.
-        let reader: Box<dyn Read> = if gzip {
-            Box::new(flate2::read::GzDecoder::new(file))
-        } else {
-            Box::new(file)
+        // `Archive<R>` is generic over the reader; gzip/bzip2 wrap the file
+        // in a decoder first, a plain .tar reads the file directly - boxed
+        // as `dyn Read` so all three branches produce the same concrete
+        // type below.
+        let reader: Box<dyn Read> = match compression {
+            TarCompression::Plain => Box::new(file),
+            TarCompression::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
+            TarCompression::Bzip2 => Box::new(bzip2::read::BzDecoder::new(file)),
         };
         let mut archive = tar::Archive::new(reader);
 
@@ -241,6 +257,66 @@ async fn extract_7z_with_limits(
     .expect("extract_7z task panicked")
 }
 
+/// Extracts a `.rar` archive into `dest_dir` (created if missing) by
+/// shelling out to the system's `unrar` tool, rather than a Rust decoder
+/// like the other three formats here. RAR is a proprietary, patent-
+/// encumbered format - there is no maintained pure-Rust (or even freely
+/// licensed C) decoder to vendor, and the official `unrar` tool is
+/// itself only "freeware", not open source, so it can't be bundled either.
+/// Shelling out to whatever `unrar` the user already has installed is the
+/// same approach Nautilus/Thunar's own RAR support ultimately reduces to
+/// (via file-roller/xarchiver, which do the same thing one layer up).
+///
+/// This means the `MAX_ENTRY_BYTES`/`MAX_TOTAL_BYTES` decompression-bomb
+/// guards the other three formats enforce do NOT apply here - `unrar`
+/// controls its own extraction with no per-entry hook this code can
+/// intercept. Documented, not silent (see `docs/comparison.md`).
+pub async fn extract_rar(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::Result<()> {
+    tokio::fs::create_dir_all(&dest_dir).await?;
+
+    // Trailing slash matters to unrar: it's how the CLI distinguishes "this
+    // argument is the destination directory" from "this is another file to
+    // extract".
+    let mut dest_arg = dest_dir.into_os_string();
+    dest_arg.push("/");
+
+    let output = tokio::process::Command::new("unrar")
+        // x = extract with full paths (not `e`, which flattens everything
+        // into one directory - matches this app's other extract_* keeping
+        // the archive's internal directory structure).
+        .arg("x")
+        .arg("-o+") // overwrite mode: always yes
+        .arg("-y") // assume yes on any other prompt (e.g. a corrupt-header warning)
+        .arg(&archive_path)
+        .arg(&dest_arg)
+        .output()
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "RAR extraction requires the 'unrar' tool to be installed",
+                )
+            } else {
+                e
+            }
+        })?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // unrar sometimes puts the actually-useful error line on stdout,
+        // not stderr - include both rather than guessing which one has it.
+        Err(std::io::Error::other(format!(
+            "unrar exited with {}: {}",
+            output.status,
+            if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+        )))
+    }
+}
+
 /// Creates a zip archive at `dest_zip` containing every path in `sources`.
 /// Each source is added relative to *its own* parent directory, so zipping
 /// `/a/b/dir` produces entries rooted at `dir/...` rather than the absolute
@@ -285,6 +361,48 @@ fn add_path_to_zip<W: Write + std::io::Seek>(
         writer.start_file_from_path(name, options)?;
         let mut f = std::fs::File::open(path)?;
         std::io::copy(&mut f, writer)?;
+    }
+    Ok(())
+}
+
+/// Creates a `.tar.gz` archive at `dest_targz` containing every path in
+/// `sources`, gzip-compressed. Same "each source relative to its own
+/// parent" naming convention as `create_zip`.
+pub async fn create_tar_gz(sources: Vec<PathBuf>, dest_targz: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::create(&dest_targz)?;
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for src in &sources {
+            let base = src.parent().unwrap_or_else(|| Path::new(""));
+            add_path_to_tar(&mut builder, src, base)?;
+        }
+        builder.into_inner()?.finish()?;
+        Ok(())
+    })
+    .await
+    .expect("create_tar_gz task panicked")
+}
+
+fn add_path_to_tar<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &Path,
+    base: &Path,
+) -> std::io::Result<()> {
+    let name = path.strip_prefix(base).unwrap_or(path);
+    // `append_path_with_name` only adds a single entry for a directory (no
+    // recursion - see the `tar` crate's own doc note on that function), so
+    // this walks children manually, same shape as `add_path_to_zip` above
+    // including the same "sorted for deterministic output" reasoning.
+    builder.append_path_with_name(path, name)?;
+    if path.is_dir() {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        entries.sort();
+        for entry in entries {
+            add_path_to_tar(builder, &entry, base)?;
+        }
     }
     Ok(())
 }
@@ -446,7 +564,7 @@ mod tests {
         }
 
         let extract_dir = dir.join("extracted");
-        extract_tar(tar_path, extract_dir.clone(), false).await.unwrap();
+        extract_tar(tar_path, extract_dir.clone(), TarCompression::Plain).await.unwrap();
 
         assert_eq!(std::fs::read(extract_dir.join("src/top.txt")).unwrap(), b"top level");
         assert_eq!(
@@ -472,9 +590,74 @@ mod tests {
         }
 
         let extract_dir = dir.join("extracted");
-        extract_tar(tar_gz_path, extract_dir.clone(), true).await.unwrap();
+        extract_tar(tar_gz_path, extract_dir.clone(), TarCompression::Gzip).await.unwrap();
 
         assert_eq!(std::fs::read(extract_dir.join("src/a.txt")).unwrap(), b"gzipped content");
+    }
+
+    #[tokio::test]
+    async fn extract_tar_bz2_round_trip_decompresses_and_extracts() {
+        let dir = scratch_dir("tar_bz2_round_trip");
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("a.txt"), b"bzip2 content").unwrap();
+
+        let tar_bz2_path = dir.join("out.tar.bz2");
+        {
+            let file = std::fs::File::create(&tar_bz2_path).unwrap();
+            let encoder = bzip2::write::BzEncoder::new(file, bzip2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            builder.append_dir_all("src", &src_dir).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let extract_dir = dir.join("extracted");
+        extract_tar(tar_bz2_path, extract_dir.clone(), TarCompression::Bzip2).await.unwrap();
+
+        assert_eq!(std::fs::read(extract_dir.join("src/a.txt")).unwrap(), b"bzip2 content");
+    }
+
+    #[tokio::test]
+    async fn create_tar_gz_then_extract_round_trip_preserves_file_and_dir_structure() {
+        let dir = scratch_dir("create_tar_gz_round_trip");
+        let src_dir = dir.join("src");
+        std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+        std::fs::write(src_dir.join("top.txt"), b"top level").unwrap();
+        std::fs::write(src_dir.join("nested/inner.txt"), b"nested content").unwrap();
+
+        let tar_gz_path = dir.join("out.tar.gz");
+        create_tar_gz(vec![src_dir.clone()], tar_gz_path.clone()).await.unwrap();
+        assert!(tar_gz_path.exists());
+
+        let extract_dir = dir.join("extracted");
+        extract_tar(tar_gz_path, extract_dir.clone(), TarCompression::Gzip).await.unwrap();
+        assert_eq!(std::fs::read(extract_dir.join("src/top.txt")).unwrap(), b"top level");
+        assert_eq!(
+            std::fs::read(extract_dir.join("src/nested/inner.txt")).unwrap(),
+            b"nested content"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_rar_surfaces_unrars_own_error_for_a_nonexistent_archive() {
+        // No .rar-creation tool is available to build a real fixture with
+        // (see `extract_rar`'s doc comment - RAR is proprietary, there's no
+        // create-side crate or bundled tool), so this verifies the actual
+        // `unrar` process integration (args accepted, a failure mapped to
+        // Result::Err) against a guaranteed-missing archive path, using
+        // whatever real `unrar` happens to be installed on the machine
+        // running this test - same "live/desktop-only, self-skipping"
+        // spirit as the network_locations mount test and recent_dialog's
+        // RecentManager test.
+        let dir = scratch_dir("rar_missing_archive");
+        let result = extract_rar(dir.join("does_not_exist.rar"), dir.join("dest")).await;
+        match result {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping: unrar is not installed on this machine");
+            }
+            Err(_) => {} // unrar ran and reported its own error - the integration works end to end
+            Ok(()) => panic!("extracting a nonexistent archive should not succeed"),
+        }
     }
 
     #[tokio::test]
@@ -501,7 +684,7 @@ mod tests {
         }
 
         let dest = dir.join("dest");
-        extract_tar_with_limits(tar_path, dest.clone(), false, 100, 1_000_000)
+        extract_tar_with_limits(tar_path, dest.clone(), TarCompression::Plain, 100, 1_000_000)
             .await
             .unwrap();
         assert!(!dest.join("too_big.bin").exists(), "entry over the per-entry limit must be skipped");

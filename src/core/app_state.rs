@@ -29,7 +29,28 @@ enum ArchiveKind {
     Zip,
     Tar,
     TarGz,
+    TarBz2,
     SevenZ,
+    Rar,
+}
+
+/// Formats `AppState::compress_selected` can create - deliberately a small,
+/// closed set (unlike the six extraction formats `ArchiveKind` above
+/// recognizes): `.rar`/`.7z` compression aren't offered here at all, see
+/// `docs/comparison.md`'s Gaps section for why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressFormat {
+    Zip,
+    TarGz,
+}
+
+impl CompressFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            CompressFormat::Zip => ".zip",
+            CompressFormat::TarGz => ".tar.gz",
+        }
+    }
 }
 
 /// Recognizes `path` as an archive `extract_selected_archive` knows how to
@@ -59,12 +80,20 @@ fn archive_dest_and_kind(path: &Path) -> Option<(PathBuf, ArchiveKind)> {
         strip_ascii_suffix(".tar.gz".len()).map(|dest| (dest, ArchiveKind::TarGz))
     } else if lower.ends_with(".tgz") {
         strip_ascii_suffix(".tgz".len()).map(|dest| (dest, ArchiveKind::TarGz))
+    } else if lower.ends_with(".tar.bz2") {
+        strip_ascii_suffix(".tar.bz2".len()).map(|dest| (dest, ArchiveKind::TarBz2))
+    } else if lower.ends_with(".tbz2") {
+        strip_ascii_suffix(".tbz2".len()).map(|dest| (dest, ArchiveKind::TarBz2))
+    } else if lower.ends_with(".tbz") {
+        strip_ascii_suffix(".tbz".len()).map(|dest| (dest, ArchiveKind::TarBz2))
     } else if lower.ends_with(".zip") {
         strip_ascii_suffix(".zip".len()).map(|dest| (dest, ArchiveKind::Zip))
     } else if lower.ends_with(".tar") {
         strip_ascii_suffix(".tar".len()).map(|dest| (dest, ArchiveKind::Tar))
     } else if lower.ends_with(".7z") {
         strip_ascii_suffix(".7z".len()).map(|dest| (dest, ArchiveKind::SevenZ))
+    } else if lower.ends_with(".rar") {
+        strip_ascii_suffix(".rar".len()).map(|dest| (dest, ArchiveKind::Rar))
     } else {
         None
     }
@@ -1152,8 +1181,9 @@ impl AppState {
         });
     }
 
-    /// Extracts a single selected `.zip`/`.tar`/`.tar.gz`/`.tgz`/`.7z` file
-    /// into a new sibling folder named after the archive (matching Nautilus/
+    /// Extracts a single selected `.zip`/`.tar`/`.tar.gz`/`.tgz`/
+    /// `.tar.bz2`/`.tbz`/`.tbz2`/`.7z`/`.rar` file into a new sibling folder
+    /// named after the archive (matching Nautilus/
     /// Thunar's "Extract Here" behavior - a dedicated subfolder, not a flat
     /// dump into the current directory, so extraction can never silently
     /// overwrite unrelated files already there). No-op if the selection
@@ -1172,9 +1202,32 @@ impl AppState {
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = match kind {
                 ArchiveKind::Zip => crate::core::archive::extract_zip(archive_path, dest_dir).await,
-                ArchiveKind::Tar => crate::core::archive::extract_tar(archive_path, dest_dir, false).await,
-                ArchiveKind::TarGz => crate::core::archive::extract_tar(archive_path, dest_dir, true).await,
+                ArchiveKind::Tar => {
+                    crate::core::archive::extract_tar(
+                        archive_path,
+                        dest_dir,
+                        crate::core::archive::TarCompression::Plain,
+                    )
+                    .await
+                }
+                ArchiveKind::TarGz => {
+                    crate::core::archive::extract_tar(
+                        archive_path,
+                        dest_dir,
+                        crate::core::archive::TarCompression::Gzip,
+                    )
+                    .await
+                }
+                ArchiveKind::TarBz2 => {
+                    crate::core::archive::extract_tar(
+                        archive_path,
+                        dest_dir,
+                        crate::core::archive::TarCompression::Bzip2,
+                    )
+                    .await
+                }
                 ArchiveKind::SevenZ => crate::core::archive::extract_7z(archive_path, dest_dir).await,
+                ArchiveKind::Rar => crate::core::archive::extract_rar(archive_path, dest_dir).await,
             };
             let _ = sender.send(result).await;
         });
@@ -1195,25 +1248,32 @@ impl AppState {
     }
 
     /// Compresses every currently selected file/folder into a single
-    /// `Archive.zip` (or `Archive (2).zip` etc. if that name is already
-    /// taken) in the current directory. No-op if nothing is selected.
-    pub fn compress_selected(&self) {
+    /// `Archive.zip`/`Archive.tar.gz` (or `Archive (2).zip` etc. if that
+    /// name is already taken) in the current directory. No-op if nothing is
+    /// selected.
+    pub fn compress_selected(&self, format: CompressFormat) {
         let sources = self.selected_paths();
         if sources.is_empty() {
             return;
         }
         let dir = self.current_dir();
-        let mut dest_zip = dir.join("Archive.zip");
+        let extension = format.extension();
+        let mut dest = dir.join(format!("Archive{extension}"));
         let mut n = 2;
-        while dest_zip.exists() {
-            dest_zip = dir.join(format!("Archive ({n}).zip"));
+        while dest.exists() {
+            dest = dir.join(format!("Archive ({n}){extension}"));
             n += 1;
         }
 
         let (sender, receiver) = async_channel::unbounded::<std::io::Result<()>>();
-        let dest_for_task = dest_zip.clone();
+        let dest_for_task = dest.clone();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let result = crate::core::archive::create_zip(sources, dest_for_task).await;
+            let result = match format {
+                CompressFormat::Zip => crate::core::archive::create_zip(sources, dest_for_task).await,
+                CompressFormat::TarGz => {
+                    crate::core::archive::create_tar_gz(sources, dest_for_task).await
+                }
+            };
             let _ = sender.send(result).await;
         });
 
@@ -1986,6 +2046,31 @@ mod archive_kind_tests {
         let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/Archive.TAR.GZ")).unwrap();
         assert_eq!(dest, PathBuf::from("/x/Archive"));
         assert_eq!(kind, ArchiveKind::TarGz);
+    }
+
+    #[test]
+    fn tar_bz2_strips_the_compound_extension_not_just_the_last_one() {
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/archive.tar.bz2")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/archive"));
+        assert_eq!(kind, ArchiveKind::TarBz2);
+    }
+
+    #[test]
+    fn tbz2_and_tbz_short_forms_are_recognized_as_tar_bz2() {
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/archive.tbz2")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/archive"));
+        assert_eq!(kind, ArchiveKind::TarBz2);
+
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/archive.tbz")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/archive"));
+        assert_eq!(kind, ArchiveKind::TarBz2);
+    }
+
+    #[test]
+    fn rar_strips_the_single_extension() {
+        let (dest, kind) = archive_dest_and_kind(&PathBuf::from("/x/downloaded.rar")).unwrap();
+        assert_eq!(dest, PathBuf::from("/x/downloaded"));
+        assert_eq!(kind, ArchiveKind::Rar);
     }
 
     #[test]

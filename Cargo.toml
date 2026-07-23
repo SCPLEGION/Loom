@@ -70,6 +70,11 @@ tar = "0.4.46"            # .tar/.tar.gz extraction (see core/archive.rs) - buil
 # reasoning as zip's "deflate" (non-C) feature choice above.
 flate2 = "1.1.9"
 sevenz-rust2 = "0.21.3"   # maintained fork; upstream sevenz-rust is dead; .7z extraction
+# Default feature (libbz2-rs-sys) is a pure-Rust reimplementation, not a
+# binding to the C libbz2 - same "no C dependency" reasoning as flate2's
+# rust_backend and zip's "deflate"-only choice above. .tar.bz2's outer
+# bzip2 layer.
+bzip2 = "0.6.1"
 
 # --- XDG compliance ---
 trash = "5.2.6"          # XDG Trash spec instead of permanent delete
