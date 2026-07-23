@@ -71,9 +71,9 @@ fn build_permissions_editor(path: std::path::PathBuf, mode: u32) -> gtk::Widget 
         grid.attach(&label, 0, (row + 1) as i32, 1, 1);
 
         let mut row_checks = Vec::new();
-        for col in 0..3 {
+        for (col, bit) in PERMISSION_BITS[row].iter().enumerate() {
             let check = gtk::CheckButton::new();
-            check.set_active(mode & PERMISSION_BITS[row][col] != 0);
+            check.set_active(mode & bit != 0);
             grid.attach(&check, (col + 1) as i32, (row + 1) as i32, 1, 1);
             row_checks.push(check);
         }

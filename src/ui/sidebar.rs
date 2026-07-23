@@ -72,11 +72,10 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
     let state_places = state.clone();
     list_box.connect_row_activated(move |_, row| {
         let index = row.index();
-        if index >= 0 {
-            if let Some(path) = paths.get(index as usize) {
+        if index >= 0
+            && let Some(path) = paths.get(index as usize) {
                 state_places.navigate_to(path.clone());
             }
-        }
     });
 
     let container = gtk::Box::builder()
@@ -131,11 +130,10 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
         let state_drives = state.clone();
         drives_list_box.connect_row_activated(move |_, row| {
             let index = row.index();
-            if index >= 0 {
-                if let Some(path) = drive_paths.get(index as usize) {
+            if index >= 0
+                && let Some(path) = drive_paths.get(index as usize) {
                     state_drives.navigate_to(path.clone());
                 }
-            }
         });
 
         container.append(&drives_heading);

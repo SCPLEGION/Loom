@@ -85,8 +85,8 @@ pub fn edit_rule(
         target_entry.set_text(&rule.target_subfolder);
         enabled_switch.set_active(rule.enabled);
         auto_organize_switch.set_active(rule.auto_organize);
-        if let Some(color) = &rule.color {
-            if let Some((r, g, b)) = parse_hex(color) {
+        if let Some(color) = &rule.color
+            && let Some((r, g, b)) = parse_hex(color) {
                 color_button.set_rgba(&gtk::gdk::RGBA::new(
                     r as f32 / 255.0,
                     g as f32 / 255.0,
@@ -94,7 +94,6 @@ pub fn edit_rule(
                     1.0,
                 ));
             }
-        }
     }
 
     let form = gtk::Box::builder()

@@ -94,11 +94,10 @@ pub fn build_window(
     close_tab_action.connect_activate(move |_, _| {
         // Refuses to close the last tab rather than leaving the window
         // content-less (there's no "close window" fallback wired here).
-        if tab_view_for_close.n_pages() > 1 {
-            if let Some(page) = tab_view_for_close.selected_page() {
+        if tab_view_for_close.n_pages() > 1
+            && let Some(page) = tab_view_for_close.selected_page() {
                 tab_view_for_close.close_page(&page);
             }
-        }
     });
     app.add_action(&close_tab_action);
 
@@ -254,8 +253,8 @@ fn build_tab(
     let state_activate = state.clone();
     let selection_model_activate = selection_model.clone();
     column_view.connect_activate(move |_, position| {
-        if let Some(obj) = selection_model_activate.item(position) {
-            if let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
+        if let Some(obj) = selection_model_activate.item(position)
+            && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
                 let entry = boxed.borrow::<crate::core::fs_model::FileEntry>();
                 if entry.is_dir {
                     state_activate.navigate_to(entry.path.clone());
@@ -266,7 +265,6 @@ fn build_tab(
                     );
                 }
             }
-        }
     });
 
     let sidebar = crate::ui::sidebar::build_sidebar(state.clone());

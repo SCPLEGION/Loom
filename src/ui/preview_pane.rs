@@ -17,6 +17,9 @@ use gtk::prelude::*;
 // regardless of what the user selects.
 const PREVIEW_MAX_TEXT_BYTES: u64 = 512 * 1024;
 
+type Rgb = (u8, u8, u8);
+type TagCache = Rc<RefCell<HashMap<Rgb, gtk::TextTag>>>;
+
 struct SyntaxAssets {
     syntax_set: syntect::parsing::SyntaxSet,
     theme: syntect::highlighting::Theme,
@@ -42,7 +45,7 @@ fn syntax_assets() -> &'static SyntaxAssets {
 
 struct PreviewSpan {
     text: String,
-    color: (u8, u8, u8),
+    color: Rgb,
 }
 
 /// Highlights `content` (already read from `path`) into a flat list of
@@ -77,7 +80,7 @@ pub struct PreviewController {
     stack: gtk::Stack,
     text_view: gtk::TextView,
     picture: gtk::Picture,
-    tag_cache: Rc<RefCell<HashMap<(u8, u8, u8), gtk::TextTag>>>,
+    tag_cache: TagCache,
     // Bumped on every `show()` call; an in-flight async highlight result
     // checks it before applying itself, so rapid selection changes (e.g.
     // holding an arrow key through a long list) never let a slow, stale

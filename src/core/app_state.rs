@@ -102,6 +102,11 @@ struct AppStateInner {
 pub struct AppState(Rc<AppStateInner>);
 
 impl AppState {
+    // One call site (`ui::window::build_tab`), which already assembles every
+    // one of these from freshly-built widgets/config in a fixed order - a
+    // params struct would just move the same 15 fields one indirection
+    // away without reducing what the caller has to get right.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: gio::ListStore,
         selection_model: gtk::MultiSelection,
@@ -519,11 +524,10 @@ impl AppState {
         let state = self.clone();
         lb.connect_row_activated(move |_, row| {
             let index = row.index();
-            if index >= 0 {
-                if let Some(bookmark) = state.bookmarks().get(index as usize) {
+            if index >= 0
+                && let Some(bookmark) = state.bookmarks().get(index as usize) {
                     state.navigate_to(bookmark.path.clone());
                 }
-            }
         });
     }
 
@@ -767,14 +771,13 @@ impl AppState {
             let mut total_size = 0u64;
             for i in 0..selection.size() {
                 let pos = selection.nth(i as u32);
-                if let Some(obj) = model.item(pos) {
-                    if let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
+                if let Some(obj) = model.item(pos)
+                    && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
                         let entry = boxed.borrow::<FileEntry>();
                         if !entry.is_dir {
                             total_size += entry.size;
                         }
                     }
-                }
             }
             self.0.status_label.set_label(&format!(
                 "{} of {} selected ({})",
@@ -790,8 +793,8 @@ impl AppState {
         let mut paths = Vec::new();
         for i in 0..bitset.size() {
             let pos = bitset.nth(i as u32);
-            if let Some(obj) = self.0.selection_model.item(pos) {
-                if let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
+            if let Some(obj) = self.0.selection_model.item(pos)
+                && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
                     let entry = boxed.borrow::<FileEntry>();
                     // Synthetic "group by date" header rows are never real
                     // files - a header must never be treated as a "selected
@@ -802,7 +805,6 @@ impl AppState {
                     }
                     paths.push(entry.path.clone());
                 }
-            }
         }
         paths
     }

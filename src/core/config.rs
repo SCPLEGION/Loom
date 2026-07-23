@@ -147,11 +147,10 @@ impl ConfigStore {
                     }
                 };
 
-                if config.settings.index_roots.is_empty() {
-                    if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
+                if config.settings.index_roots.is_empty()
+                    && let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
                         config.settings.index_roots.push(home);
                     }
-                }
 
                 ConfigStore {
                     path,
@@ -199,7 +198,6 @@ impl ConfigStore {
 
         if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
             tracing::error!("Failed to rename temp config file to {:?}: {}", self.path, e);
-            return;
         }
     }
 }

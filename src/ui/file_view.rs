@@ -45,11 +45,10 @@ fn image_thumbnail(cache: &ThumbnailCache, entry: &FileEntry) -> Option<gtk::gdk
     if entry.size == 0 || entry.size > THUMBNAIL_MAX_BYTES {
         return None;
     }
-    if let Some((cached_size, cached_modified, texture)) = cache.borrow().get(&entry.path) {
-        if *cached_size == entry.size && *cached_modified == entry.modified {
+    if let Some((cached_size, cached_modified, texture)) = cache.borrow().get(&entry.path)
+        && *cached_size == entry.size && *cached_modified == entry.modified {
             return texture.clone();
         }
-    }
     let texture = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&entry.path, THUMBNAIL_PX, THUMBNAIL_PX, true)
         .ok()
         .map(|pixbuf| gtk::gdk::Texture::for_pixbuf(&pixbuf));
@@ -242,13 +241,11 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
         } else {
             let (mut content_type, uncertain) =
                 gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
-            if uncertain {
-                if let Ok(Some(kind)) = infer::get_from_path(&entry.path) {
-                    if let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type()) {
+            if uncertain
+                && let Ok(Some(kind)) = infer::get_from_path(&entry.path)
+                    && let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type()) {
                         content_type = sniffed;
                     }
-                }
-            }
             let is_image = gio::content_type_get_mime_type(&content_type)
                 .is_some_and(|mime| mime.starts_with("image/"));
             let thumbnail = if is_image {
@@ -293,11 +290,10 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
                 color_dot.set_label("");
             }
         }
-        if let Some(rule) = rule {
-            if let Some(icon_name) = &rule.icon_name {
+        if let Some(rule) = rule
+            && let Some(icon_name) = &rule.icon_name {
                 image.set_icon_name(Some(icon_name));
             }
-        }
     });
     factory
 }
