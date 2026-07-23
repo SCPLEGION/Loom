@@ -35,13 +35,19 @@ type ThumbnailCache = Rc<RefCell<HashMap<PathBuf, (u64, Option<SystemTime>, Opti
 // falls back to the symbolic icon instead of blocking the row bind.
 const THUMBNAIL_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const THUMBNAIL_PX: i32 = 48;
+// Grid view cells are much bigger than a list row, so their thumbnails
+// decode at a larger size - a separate `ThumbnailCache` instance per view
+// (see `grid_item_factory`) avoids the two sizes fighting over the same
+// cache entries.
+const GRID_THUMBNAIL_PX: i32 = 96;
 
-/// Returns a decoded-and-scaled thumbnail texture for `entry`, or `None` if
-/// it's not a small-enough recognized image or decoding failed. Synchronous
-/// and runs on the GTK main thread at bind time - safe specifically because
-/// `from_file_at_scale` decodes at reduced size (cheap) and the cache means
-/// each distinct file is only ever decoded once per view.
-fn image_thumbnail(cache: &ThumbnailCache, entry: &FileEntry) -> Option<gtk::gdk::Texture> {
+/// Returns a decoded-and-scaled (to `size_px` square, aspect-preserved)
+/// thumbnail texture for `entry`, or `None` if it's not a small-enough
+/// recognized image or decoding failed. Synchronous and runs on the GTK
+/// main thread at bind time - safe specifically because `from_file_at_scale`
+/// decodes at reduced size (cheap) and the cache means each distinct file
+/// is only ever decoded once per view.
+fn image_thumbnail(cache: &ThumbnailCache, entry: &FileEntry, size_px: i32) -> Option<gtk::gdk::Texture> {
     if entry.size == 0 || entry.size > THUMBNAIL_MAX_BYTES {
         return None;
     }
@@ -49,7 +55,7 @@ fn image_thumbnail(cache: &ThumbnailCache, entry: &FileEntry) -> Option<gtk::gdk
         && *cached_size == entry.size && *cached_modified == entry.modified {
             return texture.clone();
         }
-    let texture = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&entry.path, THUMBNAIL_PX, THUMBNAIL_PX, true)
+    let texture = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&entry.path, size_px, size_px, true)
         .ok()
         .map(|pixbuf| gtk::gdk::Texture::for_pixbuf(&pixbuf));
     cache
@@ -249,7 +255,7 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
             let is_image = gio::content_type_get_mime_type(&content_type)
                 .is_some_and(|mime| mime.starts_with("image/"));
             let thumbnail = if is_image {
-                image_thumbnail(&thumbnail_cache, &entry)
+                image_thumbnail(&thumbnail_cache, &entry, THUMBNAIL_PX)
             } else {
                 None
             };
@@ -294,6 +300,151 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
             && let Some(icon_name) = &rule.icon_name {
                 image.set_icon_name(Some(icon_name));
             }
+    });
+    factory
+}
+
+/// Grid/icon view cell: a vertical Box (big icon over a centered, wrapped
+/// name label) rather than list view's horizontal icon-then-name row. Same
+/// drag-out/drop-to-move design as `setup_name_item` - see its doc comment
+/// for why both read the row's entry lazily via the captured `ListItem`
+/// rather than at setup time (GTK recycles this container across many
+/// different rows as the user scrolls).
+fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
+    let list_item = item.downcast_ref::<gtk::ListItem>().unwrap();
+    let container = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(4)
+        .margin_top(8)
+        .margin_bottom(8)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    let image = gtk::Image::builder().pixel_size(GRID_THUMBNAIL_PX).build();
+    let label = gtk::Label::builder()
+        .halign(gtk::Align::Center)
+        .justify(gtk::Justification::Center)
+        .wrap(true)
+        .max_width_chars(14)
+        .lines(2)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .build();
+    container.append(&image);
+    container.append(&label);
+    list_item.set_child(Some(&container));
+
+    let drag_source = gtk::DragSource::new();
+    drag_source.set_actions(gtk::gdk::DragAction::COPY);
+    let list_item_for_drag = list_item.clone();
+    drag_source.connect_prepare(move |_, _, _| {
+        let boxed = list_item_for_drag.item().and_downcast::<glib::BoxedAnyObject>()?;
+        let entry = boxed.borrow::<FileEntry>();
+        if entry.is_group_header {
+            return None;
+        }
+        let file = gio::File::for_path(&entry.path);
+        let file_list = gtk::gdk::FileList::from_array(&[file]);
+        Some(gtk::gdk::ContentProvider::for_value(&file_list.to_value()))
+    });
+    container.add_controller(drag_source);
+
+    let drop_target = gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::all());
+    let list_item_for_drop = list_item.clone();
+    drop_target.connect_drop(move |_, value, _, _| {
+        let Some(state) = state_cell.borrow().clone() else {
+            return false;
+        };
+        let Ok(file_list) = value.get::<gtk::gdk::FileList>() else {
+            return false;
+        };
+        let sources: Vec<PathBuf> = file_list.files().iter().filter_map(|f| f.path()).collect();
+        if sources.is_empty() {
+            return false;
+        }
+        let dest_dir = list_item_for_drop
+            .item()
+            .and_downcast::<glib::BoxedAnyObject>()
+            .map(|boxed| {
+                let entry = boxed.borrow::<FileEntry>();
+                if !entry.is_group_header && entry.is_dir {
+                    entry.path.clone()
+                } else {
+                    state.current_dir()
+                }
+            })
+            .unwrap_or_else(|| state.current_dir());
+        state.move_paths_into(sources, dest_dir);
+        true
+    });
+    container.add_controller(drop_target);
+}
+
+fn bound_grid_item(item: &glib::Object) -> (glib::BoxedAnyObject, gtk::Image, gtk::Label) {
+    let list_item = item.downcast_ref::<gtk::ListItem>().unwrap();
+    let boxed = list_item
+        .item()
+        .and_downcast::<glib::BoxedAnyObject>()
+        .unwrap();
+    let container = list_item.child().and_downcast::<gtk::Box>().unwrap();
+    let image = container.first_child().and_downcast::<gtk::Image>().unwrap();
+    let label = image.next_sibling().and_downcast::<gtk::Label>().unwrap();
+    (boxed, image, label)
+}
+
+/// Grid view intentionally skips category-rule icon/color overrides (no
+/// room for a color dot in this layout) and uses full-color content-type
+/// icons rather than list view's flat symbolic ones - bigger, more visually
+/// distinct cells read better at grid-icon size, matching Nautilus's icon
+/// view. Grouping (`GroupBy::Date`) still works structurally (header rows
+/// render as a plain bold label, no icon) but isn't the primary use case
+/// this view is designed for.
+fn grid_factory(state_cell: StateCell) -> gtk::SignalListItemFactory {
+    let thumbnail_cache: ThumbnailCache = Rc::new(RefCell::new(HashMap::new()));
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(move |_, item| setup_grid_item(item, state_cell.clone()));
+    factory.connect_bind(move |_, item| {
+        let (boxed, image, label) = bound_grid_item(item);
+        let entry = boxed.borrow::<FileEntry>();
+
+        if entry.is_group_header {
+            image.set_icon_name(None);
+            label.set_label(&entry.name);
+            label.add_css_class("heading");
+            return;
+        }
+        label.remove_css_class("heading");
+
+        if entry.is_dir {
+            image.set_icon_name(Some("folder"));
+        } else {
+            let (mut content_type, uncertain) =
+                gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
+            if uncertain
+                && let Ok(Some(kind)) = infer::get_from_path(&entry.path)
+                    && let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type()) {
+                        content_type = sniffed;
+                    }
+            let is_image = gio::content_type_get_mime_type(&content_type)
+                .is_some_and(|mime| mime.starts_with("image/"));
+            let thumbnail = if is_image {
+                image_thumbnail(&thumbnail_cache, &entry, GRID_THUMBNAIL_PX)
+            } else {
+                None
+            };
+            match thumbnail {
+                Some(texture) => image.set_paintable(Some(&texture)),
+                None => {
+                    let icon = gio::content_type_get_icon(&content_type);
+                    image.set_from_gicon(&icon);
+                }
+            }
+        }
+        let name = if entry.is_dir {
+            format!("{}/", entry.name)
+        } else {
+            entry.name.clone()
+        };
+        label.set_label(&name);
     });
     factory
 }
@@ -452,7 +603,7 @@ pub(crate) fn append_plugin_column(
 }
 
 pub fn build_file_view(config: Rc<ConfigStore>) -> (
-    gtk::ScrolledWindow,
+    gtk::Widget,
     gio::ListStore,
     gtk::MultiSelection,
     gtk::ColumnView,
@@ -460,6 +611,8 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
     gtk::ColumnViewColumn,
     gtk::ColumnViewColumn,
     StateCell,
+    gtk::GridView,
+    gtk::Stack,
 ) {
     let state_cell: StateCell = Rc::new(RefCell::new(None));
 
@@ -532,8 +685,48 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
     });
     scrolled_window.add_controller(background_drop_target);
 
+    // Grid/icon view: an alternative presentation of the exact same
+    // `store`/`selection_model` (GtkGridView and GtkColumnView can both
+    // drive one shared `GtkSelectionModel` at once), toggled via
+    // `win.view-mode` in `window.rs`'s View menu - switching views
+    // preserves the current selection since it's the same model.
+    let grid_view = gtk::GridView::builder()
+        .model(&selection_model)
+        .factory(&grid_factory(state_cell.clone()))
+        .build();
+    let grid_scrolled = gtk::ScrolledWindow::builder()
+        .child(&grid_view)
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+
+    let grid_background_drop_target =
+        gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::all());
+    let state_cell_for_grid_background = state_cell.clone();
+    grid_background_drop_target.connect_drop(move |_, value, _, _| {
+        let Some(state) = state_cell_for_grid_background.borrow().clone() else {
+            return false;
+        };
+        let Ok(file_list) = value.get::<gtk::gdk::FileList>() else {
+            return false;
+        };
+        let sources: Vec<PathBuf> = file_list.files().iter().filter_map(|f| f.path()).collect();
+        if sources.is_empty() {
+            return false;
+        }
+        let dest_dir = state.current_dir();
+        state.move_paths_into(sources, dest_dir);
+        true
+    });
+    grid_scrolled.add_controller(grid_background_drop_target);
+
+    let view_stack = gtk::Stack::new();
+    view_stack.add_named(&scrolled_window, Some("list"));
+    view_stack.add_named(&grid_scrolled, Some("grid"));
+    view_stack.set_visible_child_name("list");
+
     (
-        scrolled_window,
+        view_stack.clone().upcast::<gtk::Widget>(),
         store,
         selection_model,
         column_view,
@@ -541,5 +734,7 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
         size_column,
         modified_column,
         state_cell,
+        grid_view,
+        view_stack,
     )
 }

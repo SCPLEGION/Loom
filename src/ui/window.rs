@@ -162,7 +162,7 @@ fn build_tab(
         .build();
     header_bar.pack_end(&menu_button);
 
-    let (scrolled_file_view, store, selection_model, column_view, name_column, size_column, modified_column, file_view_state_cell) =
+    let (scrolled_file_view, store, selection_model, column_view, name_column, size_column, modified_column, file_view_state_cell, grid_view, view_stack) =
         crate::ui::file_view::build_file_view(config.clone());
     let (nav_box, back_button, forward_button, up_button, address_entry) =
         crate::ui::toolbar::build_navigation_bar();
@@ -173,6 +173,10 @@ fn build_tab(
     // tuple, since nav_box is already a plain gtk::Box the caller can append
     // to.
     let view_menu = gio::Menu::new();
+    let view_mode_section = gio::Menu::new();
+    view_mode_section.append(Some("List View"), Some("win.view-mode::list"));
+    view_mode_section.append(Some("Grid View"), Some("win.view-mode::grid"));
+    view_menu.append_section(None, &view_mode_section);
     let group_by_section = gio::Menu::new();
     group_by_section.append(Some("No Grouping"), Some("win.group-by::none"));
     group_by_section.append(Some("Group by Date"), Some("win.group-by::date"));
@@ -258,6 +262,26 @@ fn build_tab(
                 let entry = boxed.borrow::<crate::core::fs_model::FileEntry>();
                 if entry.is_dir {
                     state_activate.navigate_to(entry.path.clone());
+                } else {
+                    let _ = gio::AppInfo::launch_default_for_uri(
+                        &gio::File::for_path(&entry.path).uri(),
+                        None::<&gio::AppLaunchContext>,
+                    );
+                }
+            }
+    });
+
+    // Same activate handling as `column_view` above - grid view is an
+    // alternative presentation of the same rows, not a different feature
+    // set, so double-click/Enter must behave identically in both.
+    let state_grid_activate = state.clone();
+    let selection_model_grid_activate = selection_model.clone();
+    grid_view.connect_activate(move |_, position| {
+        if let Some(obj) = selection_model_grid_activate.item(position)
+            && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
+                let entry = boxed.borrow::<crate::core::fs_model::FileEntry>();
+                if entry.is_dir {
+                    state_grid_activate.navigate_to(entry.path.clone());
                 } else {
                     let _ = gio::AppInfo::launch_default_for_uri(
                         &gio::File::for_path(&entry.path).uri(),
@@ -481,6 +505,26 @@ fn build_tab(
     });
     action_group.add_action(&group_by_action);
 
+    // Stateful "view-mode" action, same radio-target idiom as group-by:
+    // switches which child of `view_stack` (built in `build_file_view`) is
+    // visible. List and grid share one `selection_model`/`store`, so
+    // switching preserves the current selection and scroll position is the
+    // only thing that resets.
+    let view_mode_action = gio::SimpleAction::new_stateful(
+        "view-mode",
+        Some(glib::VariantTy::STRING),
+        &"list".to_variant(),
+    );
+    let view_stack_for_mode = view_stack.clone();
+    view_mode_action.connect_activate(move |action, parameter| {
+        let Some(value) = parameter.and_then(|v| v.str()) else {
+            return;
+        };
+        view_stack_for_mode.set_visible_child_name(value);
+        action.set_state(&value.to_variant());
+    });
+    action_group.add_action(&view_mode_action);
+
     // Stateful boolean "compact-view" action: a boolean-stateful action
     // renders as a checkable menu item automatically in a PopoverMenu, no
     // special menu-building needed beyond the plain `append` above.
@@ -642,6 +686,23 @@ fn build_tab(
         popover_click.popup();
     });
     column_view.add_controller(gesture);
+
+    // Grid view gets its own `PopoverMenu` instance (a `gio::MenuModel` can
+    // back more than one popover at once, but a `gtk::Widget` can't have
+    // two parents) driven by the exact same `context_menu` model, so every
+    // entry - including plugin-registered ones appended into
+    // `plugins_section` further down - shows identically in both views.
+    let grid_popover = gtk::PopoverMenu::from_model(Some(&context_menu));
+    grid_popover.set_parent(&grid_view);
+
+    let grid_popover_click = grid_popover.clone();
+    let grid_gesture = gtk::GestureClick::new();
+    grid_gesture.set_button(3);
+    grid_gesture.connect_pressed(move |_, _, x, y| {
+        grid_popover_click.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        grid_popover_click.popup();
+    });
+    grid_view.add_controller(grid_gesture);
 
     state.set_window(window);
     state.set_toast_overlay(&toast_overlay);
