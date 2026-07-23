@@ -121,6 +121,82 @@ fn refresh_rules(
     }
 }
 
+/// Rebuilds `actions_group`'s rows from `config`'s current custom actions.
+/// Same "plain fn, not a closure, so Edit/Delete callbacks can call it by
+/// name after mutating config" shape as `refresh_rules` above.
+fn refresh_custom_actions(
+    actions_group: &adw::PreferencesGroup,
+    rows: &Rc<RefCell<Vec<adw::ActionRow>>>,
+    config: &Rc<ConfigStore>,
+    parent_window: &adw::PreferencesWindow,
+) {
+    for row in rows.borrow_mut().drain(..) {
+        actions_group.remove(&row);
+    }
+
+    let mut actions = config.snapshot().custom_actions.clone();
+    actions.sort_by_key(|a| a.order);
+
+    for action in actions {
+        let subtitle = if action.enabled {
+            action.command.clone()
+        } else {
+            format!("Disabled \u{2014} {}", action.command)
+        };
+        let row = adw::ActionRow::builder()
+            .title(action.name.clone())
+            .subtitle(subtitle)
+            .build();
+
+        let edit_button = gtk::Button::from_icon_name("document-edit-symbolic");
+        edit_button.add_css_class("flat");
+        edit_button.set_tooltip_text(Some("Edit Action"));
+        {
+            let config = config.clone();
+            let actions_group = actions_group.clone();
+            let rows = rows.clone();
+            let parent_window = parent_window.clone();
+            let action = action.clone();
+            edit_button.connect_clicked(move |_| {
+                let config = config.clone();
+                let actions_group = actions_group.clone();
+                let rows = rows.clone();
+                let parent_window = parent_window.clone();
+                let action = action.clone();
+                crate::ui::custom_action_dialog::edit_action(
+                    Some(&parent_window.clone().upcast::<gtk::Window>()),
+                    config.clone(),
+                    Some(action),
+                    move || {
+                        refresh_custom_actions(&actions_group, &rows, &config, &parent_window);
+                    },
+                );
+            });
+        }
+
+        let delete_button = gtk::Button::from_icon_name("user-trash-symbolic");
+        delete_button.add_css_class("flat");
+        delete_button.set_tooltip_text(Some("Delete Action"));
+        {
+            let config = config.clone();
+            let actions_group = actions_group.clone();
+            let rows = rows.clone();
+            let parent_window = parent_window.clone();
+            let action_id = action.id;
+            delete_button.connect_clicked(move |_| {
+                config.update(|c| c.custom_actions.retain(|a| a.id != action_id));
+                refresh_custom_actions(&actions_group, &rows, &config, &parent_window);
+            });
+        }
+
+        row.add_suffix(&edit_button);
+        row.add_suffix(&delete_button);
+
+        actions_group.add(&row);
+        rows.borrow_mut().push(row);
+    }
+}
+
 /// Opens the app's `adw::PreferencesWindow` with a "Categorization" page
 /// (rule list + add/edit/delete) and a "General" page (watcher debounce,
 /// smart-default-sort toggle). Both pages write straight through to
@@ -187,6 +263,53 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
     }
 
     refresh_rules(&rules_group, &rows, &config, &state, &window);
+
+    // --- Custom Actions page ---
+    // Same "user-defined context-menu entries" idea as Thunar's Custom
+    // Actions (see docs/comparison.md) - a shell command with %f/%d
+    // placeholders, configured here rather than requiring a Lua plugin.
+    let custom_actions_page = adw::PreferencesPage::builder()
+        .title("Custom Actions")
+        .icon_name("utilities-terminal-symbolic")
+        .build();
+
+    let actions_group = adw::PreferencesGroup::builder()
+        .title("Actions")
+        .description("Shown in the file view's right-click menu")
+        .build();
+
+    let add_action_button = gtk::Button::from_icon_name("list-add-symbolic");
+    add_action_button.add_css_class("flat");
+    add_action_button.set_tooltip_text(Some("Add Custom Action"));
+    actions_group.set_header_suffix(Some(&add_action_button));
+
+    custom_actions_page.add(&actions_group);
+    window.add(&custom_actions_page);
+
+    let action_rows: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::new(RefCell::new(Vec::new()));
+
+    {
+        let actions_group = actions_group.clone();
+        let action_rows = action_rows.clone();
+        let config = config.clone();
+        let window = window.clone();
+        add_action_button.connect_clicked(move |_| {
+            let actions_group = actions_group.clone();
+            let action_rows = action_rows.clone();
+            let config = config.clone();
+            let window = window.clone();
+            crate::ui::custom_action_dialog::edit_action(
+                Some(&window.clone().upcast::<gtk::Window>()),
+                config.clone(),
+                None,
+                move || {
+                    refresh_custom_actions(&actions_group, &action_rows, &config, &window);
+                },
+            );
+        });
+    }
+
+    refresh_custom_actions(&actions_group, &action_rows, &config, &window);
 
     // --- General page ---
     let general_page = adw::PreferencesPage::builder()

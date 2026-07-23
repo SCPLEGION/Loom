@@ -2,6 +2,7 @@ pub mod app_state;
 pub mod archive;
 pub mod categorize;
 pub mod config;
+pub mod custom_actions;
 pub mod drives;
 pub mod file_ops;
 pub mod folder_db;

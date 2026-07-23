@@ -667,6 +667,48 @@ fn build_tab(
     archive_section.append(Some("Compress to Zip"), Some("win.compress"));
     context_menu.append_section(None, &archive_section);
 
+    // Custom Actions (Settings -> Custom Actions): unlike the Plugins
+    // section below, these aren't gated by `is_first_tab` - they're plain
+    // config data re-read fresh every dispatch, not bound to one `AppState`
+    // at load time the way the Lua plugin system is, so every tab can
+    // independently show and run them with zero extra bookkeeping.
+    let custom_actions_section = gio::Menu::new();
+    for action in state.config().snapshot().custom_actions.iter().filter(|a| a.enabled) {
+        let item = gio::MenuItem::new(Some(&action.name), None);
+        item.set_action_and_target_value(Some("win.custom-action"), Some(&action.id.to_variant()));
+        custom_actions_section.append_item(&item);
+    }
+    context_menu.append_section(None, &custom_actions_section);
+
+    let custom_action_dispatch = gio::SimpleAction::new("custom-action", Some(glib::VariantTy::UINT64));
+    let state_custom_action = state.clone();
+    custom_action_dispatch.connect_activate(move |_, parameter| {
+        let Some(action_id) = parameter.and_then(|v| v.get::<u64>()) else {
+            return;
+        };
+        let Some(action) = state_custom_action
+            .config()
+            .snapshot()
+            .custom_actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .cloned()
+        else {
+            return;
+        };
+        let command = crate::core::custom_actions::substitute(
+            &action.command,
+            &state_custom_action.selected_paths(),
+            &state_custom_action.current_dir(),
+        );
+        crate::core::runtime::RUNTIME.spawn(async move {
+            if let Err(e) = crate::core::custom_actions::run(command).await {
+                tracing::warn!("custom action failed to spawn: {e}");
+            }
+        });
+    });
+    action_group.add_action(&custom_action_dispatch);
+
     // Live, initially-empty section for plugin-registered context-menu
     // actions - appended now, before any plugin has loaded, so the
     // already-built `PopoverMenu` below picks up later mutations

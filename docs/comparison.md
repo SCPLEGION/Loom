@@ -27,12 +27,12 @@ sell the project, it's meant to say plainly where it stands.
 | Permissions editing | Yes (owner/group/other × read/write/execute checkboxes, plus a recursive "apply to enclosed files" option for directories) | Yes, similar checkbox grid with the same recursive option | Yes, similar |
 | Drag-and-drop | Yes (drag out to other apps, drop-to-move onto folders/background) | Yes, mature | Yes, mature |
 | Open With picker | Yes | Yes | Yes |
+| Custom Actions (shell command bound to a context-menu entry, no code) | Yes (`%f`/`%d` placeholders, shell-quoted safely - see `src/core/custom_actions.rs`) | Yes - the original; more configuration surface (per-file-type visibility conditions, custom icons) | No native equivalent |
 
 ## Gaps - things Thunar and/or Nautilus have that this app doesn't
 
 - **Network locations** (`smb://`, `sftp://`, `ftp://` via GVfs). The `url` crate is declared in `Cargo.toml` for this and has never been wired up. Neither browsing nor mounting network shares works here at all.
 - **Archive format breadth** - `.tar.gz`/`.tar.bz2`/`.7z` extraction. The `tar` and `sevenz-rust2` crates are declared, unused.
-- **Custom Actions / user-defined context-menu commands** without writing a plugin. Thunar's Custom Actions let a user bind an arbitrary shell command to a context-menu entry through a settings UI, no code required. This app's plugin system covers the same ground but requires writing Lua.
 - **Column customization** in list view (Thunar and Nautilus both let you add/remove/reorder columns like Owner, Group, Permissions, Type). This app's list view has a fixed three columns (Name/Size/Modified) plus whatever a plugin adds.
 - **Split-pane / dual-pane view** (present in some Thunar configurations and several Nautilus forks, not in stock Nautilus either - so this is a wash more than a gap, but noting it since it's a common file-manager capability).
 - **Recent files / Starred-favorites** as a first-class sidebar location - this app has Bookmarks (user-managed) and auto-detected Drives, but no "Recent" or "Starred" view.

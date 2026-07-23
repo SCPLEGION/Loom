@@ -1,5 +1,6 @@
 pub mod bulk_rename_dialog;
 pub mod category_rule_dialog;
+pub mod custom_action_dialog;
 pub mod dialogs;
 pub mod file_view;
 pub mod open_with_dialog;

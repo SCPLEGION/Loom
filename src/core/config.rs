@@ -31,6 +31,23 @@ pub struct CategoryRule {
     pub order: i32,
 }
 
+/// A user-defined context-menu entry that runs a shell command - the same
+/// capability as Thunar's "Custom Actions" (see `docs/comparison.md`),
+/// without needing to write a Lua plugin. Run via `sh -c` (supports pipes,
+/// `&&`, multiple commands - same as Thunar's own implementation), not a
+/// bare program+args list. `%f`/`%d` placeholders are substituted by
+/// `ui::window`'s dispatcher immediately before spawning - see its doc
+/// comment for why they're shell-quoted there, not here (this struct is
+/// just the stored template, quoting is a spawn-time concern).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomAction {
+    pub id: u64,
+    pub name: String,
+    pub command: String,
+    pub enabled: bool,
+    pub order: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub watcher_debounce_ms: u64,
@@ -90,6 +107,19 @@ pub struct Config {
     pub category_rules: Vec<CategoryRule>,
     pub settings: Settings,
     pub next_rule_id: u64,
+    // `#[serde(default)]` is load-bearing on both fields - same reasoning
+    // as `Settings::disabled_plugins`: these didn't exist before Custom
+    // Actions, so every config.json written before this change lacks them,
+    // and without `default` every one of those files would fail to parse
+    // and silently reset to `Config::default()` on next launch.
+    #[serde(default)]
+    pub custom_actions: Vec<CustomAction>,
+    #[serde(default = "default_next_custom_action_id")]
+    pub next_custom_action_id: u64,
+}
+
+fn default_next_custom_action_id() -> u64 {
+    1
 }
 
 impl Default for Config {
@@ -100,6 +130,8 @@ impl Default for Config {
             category_rules: Vec::new(),
             settings: Settings::default(),
             next_rule_id: 1,
+            custom_actions: Vec::new(),
+            next_custom_action_id: 1,
         }
     }
 }
