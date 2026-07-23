@@ -8,6 +8,7 @@ pub mod open_with_dialog;
 pub mod preview_pane;
 pub mod properties_dialog;
 pub mod quick_open;
+pub mod recent_dialog;
 pub mod settings_dialog;
 pub mod sidebar;
 pub mod toolbar;

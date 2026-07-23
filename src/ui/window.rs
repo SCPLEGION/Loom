@@ -511,6 +511,17 @@ fn build_tab(
     });
     action_group.add_action(&add_bookmark_action);
 
+    let toggle_starred_action = gio::SimpleAction::new("toggle-starred", None);
+    let state_toggle_starred = state.clone();
+    toggle_starred_action.connect_activate(move |_, _| {
+        let paths = state_toggle_starred.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        state_toggle_starred.toggle_starred(paths);
+    });
+    action_group.add_action(&toggle_starred_action);
+
     // Stateful "group-by" action backing the View menu's radio-style entries:
     // the activated target's string parameter ("none"/"date") both selects
     // the grouping and becomes the new state, so the menu's checkmark tracks
@@ -728,6 +739,7 @@ fn build_tab(
     context_menu.append_section(None, &new_section);
 
     let properties_section = gio::Menu::new();
+    properties_section.append(Some("Toggle Starred"), Some("win.toggle-starred"));
     properties_section.append(Some("Properties"), Some("win.properties"));
     context_menu.append_section(None, &properties_section);
 

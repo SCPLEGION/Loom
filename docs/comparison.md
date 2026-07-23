@@ -31,12 +31,13 @@ sell the project, it's meant to say plainly where it stands.
 | Custom Actions (shell command bound to a context-menu entry, no code) | Yes (`%f`/`%d` placeholders, shell-quoted safely - see `src/core/custom_actions.rs`) | Yes - the original; more configuration surface (per-file-type visibility conditions, custom icons) | No native equivalent |
 | Column customization in list view | Yes - optional Type/Permissions/Owner/Group columns (View > Columns), native drag-to-reorder on every column header | Yes | Yes |
 | Network locations (`smb://`, `sftp://`, `ftp://`, `dav://` via GVfs) | Yes - "Connect to Server" (hamburger menu or the sidebar's Network section), authentication handled by GTK's own native `GtkMountOperation` password dialog. Mounted shares appear in the sidebar and browse/copy/move/delete exactly like a local folder, since GVfs exposes every mount as a real path via `gvfsd-fuse` (`src/core/network_locations.rs`) - no separate URI-based code path needed anywhere else in the app. Also remembers the last 8 addresses connected to (`Settings.network_history`), one click to reconnect | Yes, the reference implementation | Yes, mature |
+| Recent files | Yes - a "Recent" sidebar row opens a dialog backed by `gtk::RecentManager`, the same freedesktop.org `recently-used.xbel` tracker every GTK/Qt app on the system shares (not a separate list this app maintains itself); click to open, per-item "Remove from Recent", "Clear All" | Yes | Yes |
+| Starred/favorite individual files | Yes - "Toggle Starred" in the file context menu, persisted to `Config.starred`, own sidebar section (right-click a starred row to remove); works on files as well as folders, unlike Bookmarks which is folders-only | No native "Starred" equivalent - Thunar's own Bookmarks/Shortcuts are folders-only too | Yes, Nautilus' own "Starred" feature (tags files via GVfs metadata rather than an app-local list) |
 
 ## Gaps - things Thunar and/or Nautilus have that this app doesn't
 
 - **Archive format breadth beyond .zip/.tar/.tar.gz/.7z** - `.tar.bz2`/`.rar` extraction, and any compress format other than `.zip`.
 - **Split-pane / dual-pane view** (present in some Thunar configurations and several Nautilus forks, not in stock Nautilus either - so this is a wash more than a gap, but noting it since it's a common file-manager capability).
-- **Recent files / Starred-favorites** as a first-class sidebar location - this app has Bookmarks (user-managed) and auto-detected Drives, but no "Recent" or "Starred" view.
 - **Type-ahead search polish**: GTK's ColumnView/GridView give free type-ahead-to-select within the current folder, same as both competitors get from their own list widgets - this is parity, not a gap, but it's inherited behavior, not something this app built.
 
 ## Measured: startup latency, same machine, same moment

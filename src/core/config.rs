@@ -133,6 +133,14 @@ pub struct Config {
     pub custom_actions: Vec<CustomAction>,
     #[serde(default = "default_next_custom_action_id")]
     pub next_custom_action_id: u64,
+    // Individually-starred files/folders (Thunar/Nautilus "Starred" parity,
+    // see `docs/comparison.md`) - deliberately a plain `Vec<PathBuf>`, not a
+    // `Bookmark`-style struct with a user-editable name/order: starring is a
+    // quick toggle on an existing file, not a curated, renamable, reorderable
+    // list the way Bookmarks (folder shortcuts) is. `#[serde(default)]` for
+    // the same reason as `custom_actions` above.
+    #[serde(default)]
+    pub starred: Vec<PathBuf>,
 }
 
 fn default_next_custom_action_id() -> u64 {
@@ -149,6 +157,7 @@ impl Default for Config {
             next_rule_id: 1,
             custom_actions: Vec::new(),
             next_custom_action_id: 1,
+            starred: Vec::new(),
         }
     }
 }

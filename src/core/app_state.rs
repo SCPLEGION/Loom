@@ -85,6 +85,7 @@ struct AppStateInner {
     window: RefCell<Option<gtk::Window>>,
     config: Rc<crate::core::config::ConfigStore>,
     bookmarks_list_box: RefCell<Option<gtk::ListBox>>,
+    starred_list_box: RefCell<Option<gtk::ListBox>>,
     column_view: gtk::ColumnView,
     name_column: gtk::ColumnViewColumn,
     size_column: gtk::ColumnViewColumn,
@@ -185,6 +186,7 @@ impl AppState {
             window: RefCell::new(None),
             config,
             bookmarks_list_box: RefCell::new(None),
+            starred_list_box: RefCell::new(None),
             column_view,
             name_column,
             size_column,
@@ -687,6 +689,121 @@ impl AppState {
                 remove_btn.connect_clicked(move |_| {
                     popover_remove.popdown();
                     state_remove.remove_bookmark(&path_remove);
+                });
+                menu_box.append(&remove_btn);
+
+                popover.set_child(Some(&menu_box));
+                popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                popover.popup();
+            });
+            row_box.add_controller(gesture);
+
+            list_box.append(&row_box);
+        }
+    }
+
+    pub fn set_starred_list_box(&self, lb: &gtk::ListBox) {
+        *self.0.starred_list_box.borrow_mut() = Some(lb.clone());
+        let state = self.clone();
+        lb.connect_row_activated(move |_, row| {
+            let index = row.index();
+            if index < 0 {
+                return;
+            }
+            let Some(path) = state.starred().get(index as usize).cloned() else { return; };
+            // Same dir-vs-file activation split `window.rs`'s file-view
+            // `connect_activate` and `ui::recent_dialog` use: a starred
+            // folder navigates in, a starred file opens with its default
+            // app - starring works on either, unlike Bookmarks (folders
+            // only).
+            if path.is_dir() {
+                state.navigate_to(path);
+            } else {
+                let _ = gio::AppInfo::launch_default_for_uri(
+                    &gio::File::for_path(&path).uri(),
+                    None::<&gio::AppLaunchContext>,
+                );
+            }
+        });
+    }
+
+    pub fn starred(&self) -> Vec<PathBuf> {
+        self.0.config.snapshot().starred.clone()
+    }
+
+    /// Toggles starred status for each of `paths` independently - a
+    /// multi-selection with a mix of starred/unstarred items ends up with
+    /// each one flipped, not forced to a single shared state. Simple and
+    /// predictable rather than clever: matches what "toggle" literally
+    /// means per item.
+    pub fn toggle_starred(&self, paths: Vec<PathBuf>) {
+        self.0.config.update(|c| {
+            for path in &paths {
+                if let Some(pos) = c.starred.iter().position(|p| p == path) {
+                    c.starred.remove(pos);
+                } else {
+                    c.starred.push(path.clone());
+                }
+            }
+        });
+        self.refresh_starred();
+    }
+
+    pub fn remove_starred(&self, path: &std::path::Path) {
+        self.0.config.update(|c| c.starred.retain(|p| p != path));
+        self.refresh_starred();
+    }
+
+    pub fn refresh_starred(&self) {
+        let list_box_opt = self.0.starred_list_box.borrow().clone();
+        let Some(list_box) = list_box_opt else { return; };
+
+        while let Some(child) = list_box.first_child() {
+            list_box.remove(&child);
+        }
+
+        for path in self.starred() {
+            let row_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .margin_start(8)
+                .margin_end(8)
+                .margin_top(4)
+                .margin_bottom(4)
+                .build();
+
+            let icon_name = if path.is_dir() { "folder-symbolic" } else { "text-x-generic-symbolic" };
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let icon = gtk::Image::from_icon_name(icon_name);
+            let label = gtk::Label::builder()
+                .label(&name)
+                .halign(gtk::Align::Start)
+                .hexpand(true)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .build();
+            row_box.append(&icon);
+            row_box.append(&label);
+
+            let gesture = gtk::GestureClick::new();
+            gesture.set_button(3);
+            let state_ctx = self.clone();
+            let path_ctx = path.clone();
+            let row_box_for_popover = row_box.clone();
+            gesture.connect_pressed(move |_, _, x, y| {
+                let popover = gtk::Popover::new();
+                popover.set_parent(&row_box_for_popover);
+                let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+
+                let remove_btn = gtk::Button::with_label("Remove from Starred");
+                let state_remove = state_ctx.clone();
+                let path_remove = path_ctx.clone();
+                let popover_remove = popover.clone();
+                remove_btn.connect_clicked(move |_| {
+                    popover_remove.popdown();
+                    state_remove.remove_starred(&path_remove);
                 });
                 menu_box.append(&remove_btn);
 

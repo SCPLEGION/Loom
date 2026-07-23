@@ -232,17 +232,56 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
         .build();
     trash_row_box.append(&gtk::Image::from_icon_name("user-trash-symbolic"));
     trash_row_box.append(&gtk::Label::builder().label("Trash").halign(gtk::Align::Start).build());
+
+    // Recent: same "opens a dialog, not a real directory" treatment as
+    // Trash above - shares Trash's list_box rather than getting its own
+    // heading, since both are single fixed rows.
+    let recent_row_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(4)
+        .margin_bottom(4)
+        .build();
+    recent_row_box.append(&gtk::Image::from_icon_name("document-open-recent-symbolic"));
+    recent_row_box.append(&gtk::Label::builder().label("Recent").halign(gtk::Align::Start).build());
+
     let trash_list_box = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
         .margin_top(4)
         .build();
     trash_list_box.append(&trash_row_box);
-    let state_trash = state.clone();
-    trash_list_box.connect_row_activated(move |_, _| {
-        let parent = state_trash.window();
-        crate::ui::trash_dialog::show_trash(parent.as_ref(), state_trash.clone());
+    trash_list_box.append(&recent_row_box);
+    let state_places = state.clone();
+    trash_list_box.connect_row_activated(move |_, row| {
+        let parent = state_places.window();
+        match row.index() {
+            0 => crate::ui::trash_dialog::show_trash(parent.as_ref(), state_places.clone()),
+            1 => crate::ui::recent_dialog::show_recent(parent.as_ref(), state_places.clone()),
+            _ => {}
+        }
     });
     container.append(&trash_list_box);
+
+    let starred_heading = gtk::Label::builder()
+        .label("Starred")
+        .halign(gtk::Align::Start)
+        .margin_start(8)
+        .margin_top(12)
+        .margin_bottom(4)
+        .build();
+    starred_heading.add_css_class("dim-label");
+
+    let starred_list_box = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+
+    container.append(&starred_heading);
+    container.append(&starred_list_box);
+
+    state.set_starred_list_box(&starred_list_box);
+    state.refresh_starred();
 
     let bookmarks_heading = gtk::Label::builder()
         .label("Bookmarks")
