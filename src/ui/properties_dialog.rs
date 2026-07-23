@@ -1,24 +1,7 @@
 use gtk::prelude::*;
 use libadwaita as adw;
 
-use crate::core::fs_model::{format_size, FileEntry};
-
-fn permissions_string(mode: u32) -> String {
-    let bits = [
-        (0o400, 'r'),
-        (0o200, 'w'),
-        (0o100, 'x'),
-        (0o040, 'r'),
-        (0o020, 'w'),
-        (0o010, 'x'),
-        (0o004, 'r'),
-        (0o002, 'w'),
-        (0o001, 'x'),
-    ];
-    bits.iter()
-        .map(|(mask, ch)| if mode & mask != 0 { *ch } else { '-' })
-        .collect()
-}
+use crate::core::fs_model::{format_size, permissions_string, FileEntry};
 
 fn add_row(grid: &gtk::Grid, row: i32, field: &str, value: &str) {
     let field_label = gtk::Label::builder()

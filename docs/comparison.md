@@ -29,12 +29,12 @@ sell the project, it's meant to say plainly where it stands.
 | Drag-and-drop | Yes (drag out to other apps, drop-to-move onto folders/background) | Yes, mature | Yes, mature |
 | Open With picker | Yes | Yes | Yes |
 | Custom Actions (shell command bound to a context-menu entry, no code) | Yes (`%f`/`%d` placeholders, shell-quoted safely - see `src/core/custom_actions.rs`) | Yes - the original; more configuration surface (per-file-type visibility conditions, custom icons) | No native equivalent |
+| Column customization in list view | Yes - optional Type/Permissions/Owner/Group columns (View > Columns), native drag-to-reorder on every column header | Yes | Yes |
 
 ## Gaps - things Thunar and/or Nautilus have that this app doesn't
 
 - **Network locations** (`smb://`, `sftp://`, `ftp://` via GVfs). The `url` crate is declared in `Cargo.toml` for this and has never been wired up. Neither browsing nor mounting network shares works here at all.
 - **Archive format breadth beyond .zip/.tar/.tar.gz/.7z** - `.tar.bz2`/`.rar` extraction, and any compress format other than `.zip`.
-- **Column customization** in list view (Thunar and Nautilus both let you add/remove/reorder columns like Owner, Group, Permissions, Type). This app's list view has a fixed three columns (Name/Size/Modified) plus whatever a plugin adds.
 - **Split-pane / dual-pane view** (present in some Thunar configurations and several Nautilus forks, not in stock Nautilus either - so this is a wash more than a gap, but noting it since it's a common file-manager capability).
 - **Recent files / Starred-favorites** as a first-class sidebar location - this app has Bookmarks (user-managed) and auto-detected Drives, but no "Recent" or "Starred" view.
 - **Type-ahead search polish**: GTK's ColumnView/GridView give free type-ahead-to-select within the current folder, same as both competitors get from their own list widgets - this is parity, not a gap, but it's inherited behavior, not something this app built.

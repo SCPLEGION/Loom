@@ -10,6 +10,17 @@ pub struct FileEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    // Unix permission bits (mode & 0o7777) and owner/group ids - all three
+    // come from the exact same `std::fs::Metadata` already fetched for
+    // `size`/`modified`/`is_dir`, so the optional Permissions/Owner/Group
+    // list-view columns (`ui::file_view`) cost zero extra syscalls beyond
+    // what every row already pays for its Size/Modified columns. 0 for a
+    // synthetic group-header row (see `is_group_header` below) - never
+    // displayed there, same as `size`/`modified` already being
+    // meaningless-but-present placeholders on header rows.
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
     // Synthetic rows inserted at display time (see core::folder_db::GroupBy /
     // the "group by date" feature) to mark a date-bucket header ("Today",
     // "This Week", ...) within the GTK store. Always `false` for every real,
@@ -27,6 +38,8 @@ pub async fn scan_directory(dir: PathBuf) -> std::io::Result<Vec<FileEntry>> {
 }
 
 fn scan_directory_blocking(dir: &Path) -> std::io::Result<Vec<FileEntry>> {
+    use std::os::unix::fs::MetadataExt;
+
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -37,6 +50,9 @@ fn scan_directory_blocking(dir: &Path) -> std::io::Result<Vec<FileEntry>> {
             is_dir: metadata.is_dir(),
             size: metadata.len(),
             modified: metadata.modified().ok(),
+            mode: metadata.mode() & 0o7777,
+            uid: metadata.uid(),
+            gid: metadata.gid(),
             is_group_header: false,
         });
     }
@@ -76,6 +92,27 @@ pub fn date_bucket_label(modified: Option<SystemTime>, now: SystemTime) -> &'sta
         7..=30 => "This Month",
         _ => "Older",
     }
+}
+
+/// Renders a Unix permission `mode` as the familiar `rwxrwxrwx`-style
+/// 9-character string (owner/group/other x read/write/execute). Shared by
+/// the Properties dialog and the optional "Permissions" list-view column
+/// (`ui::file_view`) so both always agree on the exact same formatting.
+pub fn permissions_string(mode: u32) -> String {
+    let bits = [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ];
+    bits.iter()
+        .map(|(mask, ch)| if mode & mask != 0 { *ch } else { '-' })
+        .collect()
 }
 
 pub fn format_size(bytes: u64) -> String {

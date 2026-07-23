@@ -163,7 +163,7 @@ fn build_tab(
         .build();
     header_bar.pack_end(&menu_button);
 
-    let (scrolled_file_view, store, selection_model, column_view, name_column, size_column, modified_column, file_view_state_cell, grid_view, view_stack) =
+    let (scrolled_file_view, store, selection_model, column_view, name_column, size_column, modified_column, file_view_state_cell, grid_view, view_stack, optional_columns) =
         crate::ui::file_view::build_file_view(config.clone());
     let (nav_box, back_button, forward_button, up_button, address_entry) =
         crate::ui::toolbar::build_navigation_bar();
@@ -186,6 +186,17 @@ fn build_tab(
     density_section.append(Some("Compact View"), Some("win.compact-view"));
     density_section.append(Some("Show Preview"), Some("win.show-preview"));
     view_menu.append_section(None, &density_section);
+    // Optional columns (Type/Permissions/Owner/Group), hidden by default -
+    // toggled from a submenu rather than the flat density_section above so
+    // the main View menu doesn't grow four extra rows most users never
+    // touch. Backing "win.col-*" actions are wired up further down, right
+    // after `optional_columns` (from `build_file_view`) is in scope.
+    let columns_menu = gio::Menu::new();
+    columns_menu.append(Some("Type"), Some("win.col-type"));
+    columns_menu.append(Some("Permissions"), Some("win.col-permissions"));
+    columns_menu.append(Some("Owner"), Some("win.col-owner"));
+    columns_menu.append(Some("Group"), Some("win.col-group"));
+    view_menu.append_submenu(Some("Columns"), &columns_menu);
     let view_menu_button = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .menu_model(&view_menu)
@@ -561,6 +572,38 @@ fn build_tab(
     });
     action_group.add_action(&show_preview_action);
 
+    // Stateful boolean "col-*" actions (Type/Permissions/Owner/Group), same
+    // idiom as compact-view/show-preview above. Persists to
+    // `Settings.visible_columns` (global, not per-folder, matching
+    // compact-view) so the chosen columns survive a restart.
+    for (id, column) in optional_columns {
+        let action = gio::SimpleAction::new_stateful(
+            &format!("col-{id}"),
+            None,
+            &column.is_visible().to_variant(),
+        );
+        let column_toggle = column.clone();
+        let state_columns = state.clone();
+        let id_owned = id.to_string();
+        action.connect_activate(move |action, _parameter| {
+            let current = action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+            let new_value = !current;
+            column_toggle.set_visible(new_value);
+            let id_for_update = id_owned.clone();
+            state_columns.config().update(move |cfg| {
+                if new_value {
+                    if !cfg.settings.visible_columns.iter().any(|v| v == &id_for_update) {
+                        cfg.settings.visible_columns.push(id_for_update);
+                    }
+                } else {
+                    cfg.settings.visible_columns.retain(|v| v != &id_for_update);
+                }
+            });
+            action.set_state(&new_value.to_variant());
+        });
+        action_group.add_action(&action);
+    }
+
     let open_settings_action = gio::SimpleAction::new("open-settings", None);
     let state_settings = state.clone();
     let window_settings = window.clone();
@@ -829,6 +872,8 @@ fn build_tab(
 }
 
 fn entry_from_path(path: &std::path::Path) -> Option<crate::core::fs_model::FileEntry> {
+    use std::os::unix::fs::MetadataExt;
+
     let metadata = std::fs::metadata(path).ok()?;
     Some(crate::core::fs_model::FileEntry {
         name: path
@@ -839,6 +884,9 @@ fn entry_from_path(path: &std::path::Path) -> Option<crate::core::fs_model::File
         is_dir: metadata.is_dir(),
         size: metadata.len(),
         modified: metadata.modified().ok(),
+        mode: metadata.mode() & 0o7777,
+        uid: metadata.uid(),
+        gid: metadata.gid(),
         is_group_header: false,
     })
 }

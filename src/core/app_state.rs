@@ -1760,6 +1760,9 @@ fn build_grouped_rows(entries: &[FileEntry]) -> Vec<FileEntry> {
                 is_dir: false,
                 size: 0,
                 modified: None,
+                mode: 0,
+                uid: 0,
+                gid: 0,
                 is_group_header: true,
             });
             prev_bucket = Some(bucket);

@@ -499,6 +499,98 @@ fn modified_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
     factory
 }
 
+/// Optional "Type" column (View > Columns), hidden by default. Same
+/// `gio::content_type_guess` lookup the Properties dialog already uses for
+/// its own Type row, so both agree on wording.
+fn type_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| setup_label(item, gtk::Align::Start));
+    factory.connect_bind(move |_, item| {
+        let (boxed, label) = bound_item_label(item);
+        let entry = boxed.borrow::<FileEntry>();
+        apply_row_density(&label, config.snapshot().settings.compact_view);
+
+        if entry.is_group_header {
+            label.set_label("");
+            return;
+        }
+
+        let text = if entry.is_dir {
+            "Folder".to_string()
+        } else {
+            let (content_type, _uncertain) = gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
+            let description = gio::content_type_get_description(&content_type);
+            if description.is_empty() {
+                content_type.to_string()
+            } else {
+                description.to_string()
+            }
+        };
+        label.set_label(&text);
+    });
+    factory
+}
+
+/// Optional "Permissions" column, hidden by default. `entry.mode` is
+/// already populated for free from the same `std::fs::Metadata` fetched
+/// during directory scanning - see `FileEntry::mode`'s doc comment.
+fn permissions_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| setup_label(item, gtk::Align::Start));
+    factory.connect_bind(move |_, item| {
+        let (boxed, label) = bound_item_label(item);
+        let entry = boxed.borrow::<FileEntry>();
+        apply_row_density(&label, config.snapshot().settings.compact_view);
+
+        if entry.is_group_header {
+            label.set_label("");
+            return;
+        }
+        label.set_label(&crate::core::fs_model::permissions_string(entry.mode));
+    });
+    factory
+}
+
+/// Optional "Owner" column, hidden by default. Resolves `entry.uid` via
+/// `core::unix_users` (falls back to the raw numeric id if `/etc/passwd`
+/// has no matching entry).
+fn owner_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| setup_label(item, gtk::Align::Start));
+    factory.connect_bind(move |_, item| {
+        let (boxed, label) = bound_item_label(item);
+        let entry = boxed.borrow::<FileEntry>();
+        apply_row_density(&label, config.snapshot().settings.compact_view);
+
+        if entry.is_group_header {
+            label.set_label("");
+            return;
+        }
+        label.set_label(&crate::core::unix_users::user_name(entry.uid));
+    });
+    factory
+}
+
+/// Optional "Group" column, hidden by default. Resolves `entry.gid` via
+/// `core::unix_users` (falls back to the raw numeric id if `/etc/group`
+/// has no matching entry).
+fn group_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| setup_label(item, gtk::Align::Start));
+    factory.connect_bind(move |_, item| {
+        let (boxed, label) = bound_item_label(item);
+        let entry = boxed.borrow::<FileEntry>();
+        apply_row_density(&label, config.snapshot().settings.compact_view);
+
+        if entry.is_group_header {
+            label.set_label("");
+            return;
+        }
+        label.set_label(&crate::core::unix_users::group_name(entry.gid));
+    });
+    factory
+}
+
 fn to_gtk_ordering(ordering: std::cmp::Ordering) -> gtk::Ordering {
     match ordering {
         std::cmp::Ordering::Less => gtk::Ordering::Smaller,
@@ -613,6 +705,7 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
     StateCell,
     gtk::GridView,
     gtk::Stack,
+    Vec<(&'static str, gtk::ColumnViewColumn)>,
 ) {
     let state_cell: StateCell = Rc::new(RefCell::new(None));
 
@@ -641,7 +734,7 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
 
     let modified_column = gtk::ColumnViewColumn::builder()
         .title("Modified")
-        .factory(&modified_factory(config))
+        .factory(&modified_factory(config.clone()))
         .build();
     modified_column.set_id(Some("modified"));
     modified_column.set_sorter(Some(&modified_sorter()));
@@ -649,6 +742,35 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
     column_view.append_column(&name_column);
     column_view.append_column(&size_column);
     column_view.append_column(&modified_column);
+
+    // Optional Type/Permissions/Owner/Group columns (View > Columns), hidden
+    // unless the id is in `Settings.visible_columns` - global, not
+    // per-folder, matching `compact_view`. Deliberately no `.set_sorter(...)`
+    // (v1 scope, same as the plugin columns above): only the three built-in
+    // columns are wired into `default_sorter`/`size_sorter`/`modified_sorter`
+    // and `AppState::handle_sort_change`.
+    let visible_columns = config.snapshot().settings.visible_columns.clone();
+    let optional_column_specs: [(&'static str, &str, gtk::SignalListItemFactory); 4] = [
+        ("type", "Type", type_factory(config.clone())),
+        ("permissions", "Permissions", permissions_factory(config.clone())),
+        ("owner", "Owner", owner_factory(config.clone())),
+        ("group", "Group", group_factory(config.clone())),
+    ];
+    let mut optional_columns = Vec::new();
+    for (id, title, factory) in optional_column_specs {
+        let column = gtk::ColumnViewColumn::builder()
+            .title(title)
+            .factory(&factory)
+            .visible(visible_columns.iter().any(|v| v == id))
+            .build();
+        column.set_id(Some(id));
+        column_view.append_column(&column);
+        optional_columns.push((id, column));
+    }
+
+    // Native drag-to-reorder column headers - no custom code needed beyond
+    // this one property.
+    column_view.set_reorderable(true);
 
     sort_model.set_sorter(column_view.sorter().as_ref());
 
@@ -736,5 +858,6 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
         state_cell,
         grid_view,
         view_stack,
+        optional_columns,
     )
 }

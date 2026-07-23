@@ -70,6 +70,14 @@ pub struct Settings {
     // category rules on their very next launch.
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
+    // Ids ("type"/"permissions"/"owner"/"group") of optional list-view
+    // columns currently shown, beyond the always-visible Name/Size/
+    // Modified - global, not per-folder, matching `compact_view` above.
+    // `#[serde(default)]` for the same reason as `disabled_plugins`: this
+    // field is newer than the config format, so every config.json written
+    // before it lacks it entirely.
+    #[serde(default)]
+    pub visible_columns: Vec<String>,
 }
 
 impl Default for Settings {
@@ -96,6 +104,7 @@ impl Default for Settings {
             index_max_config_bytes: 131_072,
             compact_view: false,
             disabled_plugins: Vec::new(),
+            visible_columns: Vec::new(),
         }
     }
 }
