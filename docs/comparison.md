@@ -18,7 +18,7 @@ sell the project, it's meant to say plainly where it stands.
 
 | Feature | This app | Thunar | Nautilus |
 |---|---|---|---|
-| Tabs | Yes (v1 limitation: new tab opens at Home, not the current tab's directory; see `src/ui/window.rs`) | Yes, mature | Yes, mature |
+| Tabs | Yes (new tab opens at the currently-selected tab's directory) | Yes, mature | Yes, mature |
 | Bulk rename | Yes (find/replace, sequential numbering, undoable as one batch) | Yes - this is Thunar's signature feature, more mature (regex support, more patterns) | Basic (select multiple, rename with a numbered pattern) - less capable than Thunar's or this app's |
 | Real image thumbnails | Yes, built in (`gdk_pixbuf`, no daemon) | Yes, but requires `tumblerd` running separately | Yes, built in |
 | Grid/icon view | Yes | Yes | Yes |

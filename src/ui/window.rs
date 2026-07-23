@@ -41,7 +41,7 @@ pub fn build_window(
         glib::Propagation::Stop
     });
 
-    let (first_tab_content, _first_tab_state) = build_tab(
+    let (first_tab_content, first_tab_state) = build_tab(
         app,
         &window,
         config.clone(),
@@ -53,16 +53,24 @@ pub fn build_window(
     let first_page = tab_view.append(&first_tab_content);
     first_page.set_title(&tab_title(&start_dir));
     tab_view.set_selected_page(&first_page);
+    // SAFETY: `AppState` is `Rc`-based, single-threaded like the rest of
+    // this app - qdata is GTK's own supported way to attach arbitrary Rust
+    // data to a GObject's lifetime, freed automatically when the `TabPage`
+    // is destroyed. This is what lets `new-tab` below read back "whichever
+    // tab is currently selected"'s directory without a separate
+    // `TabPage` <-> `AppState` map to keep in sync by hand.
+    unsafe {
+        first_page.set_data("app-state", first_tab_state);
+    }
 
-    // Known v1 limitation: a new tab always starts at the user's home
-    // directory rather than "wherever the current tab is" - reading the
-    // active tab's directory back out would need `TabPage` <-> `AppState`
-    // bookkeeping this pass deliberately skips to keep the tabs feature's
-    // blast radius small. Same reasoning for plugins: `is_first_tab` means
-    // only the very first tab loads/binds `~/.config/filemanager/plugins`
-    // - the Lua API's `navigate`/`current_dir`/etc. calls act on that one
-    // tab's `AppState` regardless of which tab is focused when a plugin
-    // hook fires. Both are documented, not silent.
+    // `new-tab` opens at the currently *selected* tab's directory (reading
+    // its `AppState` back via the qdata attached above), falling back to
+    // home only if no page is selected - shouldn't happen since there's
+    // always at least one tab, but a file manager with no menu to show is
+    // worse than one that guesses wrong. Plugins remain first-tab-only
+    // (`is_first_tab` below): they bind to one `AppState` at load time, so
+    // the Lua API's `navigate`/`current_dir`/etc. calls always act on that
+    // one tab's state regardless of which tab is focused when a hook fires.
     let new_tab_action = gio::SimpleAction::new("new-tab", None);
     let app_for_new_tab = app.clone();
     let window_for_new_tab = window.clone();
@@ -71,20 +79,28 @@ pub fn build_window(
     let folder_db_for_new_tab = folder_db.clone();
     let index_db_for_new_tab = index_db.clone();
     new_tab_action.connect_activate(move |_, _| {
-        let home = directories::BaseDirs::new()
-            .map(|b| b.home_dir().to_path_buf())
+        let start_dir = tab_view_for_new_tab
+            .selected_page()
+            .and_then(|page| unsafe {
+                page.data::<crate::core::app_state::AppState>("app-state")
+                    .map(|ptr| ptr.as_ref().current_dir())
+            })
+            .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
             .unwrap_or_else(|| std::path::PathBuf::from("/"));
-        let (content, _state) = build_tab(
+        let (content, state) = build_tab(
             &app_for_new_tab,
             &window_for_new_tab,
             config_for_new_tab.clone(),
             folder_db_for_new_tab.clone(),
             index_db_for_new_tab.clone(),
-            home.clone(),
+            start_dir.clone(),
             false,
         );
         let page = tab_view_for_new_tab.append(&content);
-        page.set_title(&tab_title(&home));
+        page.set_title(&tab_title(&start_dir));
+        unsafe {
+            page.set_data("app-state", state);
+        }
         tab_view_for_new_tab.set_selected_page(&page);
     });
     app.add_action(&new_tab_action);
