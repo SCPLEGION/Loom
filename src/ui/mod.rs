@@ -9,4 +9,5 @@ pub mod quick_open;
 pub mod settings_dialog;
 pub mod sidebar;
 pub mod toolbar;
+pub mod trash_dialog;
 pub mod window;

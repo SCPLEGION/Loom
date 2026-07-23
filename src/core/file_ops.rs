@@ -74,6 +74,35 @@ pub async fn restore_from_trash(items: Vec<trash::TrashItem>) -> Result<(), tras
         .expect("restore_from_trash task panicked")
 }
 
+/// Lists everything currently in the trash - backs the Trash dialog.
+pub async fn list_trash() -> Result<Vec<trash::TrashItem>, trash::Error> {
+    tokio::task::spawn_blocking(trash::os_limited::list)
+        .await
+        .expect("list_trash task panicked")
+}
+
+/// Permanently deletes the given trash items (not a restore - this is
+/// irreversible, same as "Delete Permanently" elsewhere in this app).
+pub async fn purge_trash_items(items: Vec<trash::TrashItem>) -> Result<(), trash::Error> {
+    tokio::task::spawn_blocking(move || trash::os_limited::purge_all(items))
+        .await
+        .expect("purge_trash_items task panicked")
+}
+
+/// Empties the trash entirely - lists then purges, so the caller gets an
+/// accurate count of what was removed without needing a separate list call
+/// first.
+pub async fn empty_trash() -> Result<usize, trash::Error> {
+    tokio::task::spawn_blocking(|| {
+        let items = trash::os_limited::list()?;
+        let count = items.len();
+        trash::os_limited::purge_all(items)?;
+        Ok(count)
+    })
+    .await
+    .expect("empty_trash task panicked")
+}
+
 /// Like `rename`, but takes the exact destination path instead of computing
 /// `parent.join(new_name)` - used by undo/redo, which already knows both
 /// exact endpoints of a rename.
@@ -206,5 +235,45 @@ mod tests {
         set_permissions(file.clone(), 0o600).await.unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    // `#[ignore]`d deliberately: this is the only test in the suite that
+    // touches the REAL system trash (~/.local/share/Trash on Linux), not a
+    // throwaway temp dir. Never run by default `cargo test` / CI, where a
+    // sandboxed or trash-less environment could make it flaky or where it
+    // has no business modifying the runner's real trash can. Run it
+    // explicitly and deliberately with:
+    //   cargo test --bin filemanager -- --ignored trash_round_trip
+    #[tokio::test]
+    #[ignore]
+    async fn trash_round_trip_list_restore_and_purge() {
+        let dir = scratch_dir("trash_round_trip");
+        let file = dir.join("trash_me.txt");
+        std::fs::write(&file, b"content").unwrap();
+
+        let trashed = delete_to_trash(vec![file.clone()]).await.unwrap();
+        assert_eq!(trashed.len(), 1, "delete_to_trash should report exactly the one item it just trashed");
+        assert!(!file.exists(), "file must be gone from its original location after trashing");
+
+        let listed = list_trash().await.unwrap();
+        assert!(
+            listed.iter().any(|i| i.id == trashed[0].id),
+            "list_trash must include the item we just trashed"
+        );
+
+        restore_from_trash(trashed.clone()).await.unwrap();
+        assert!(file.exists(), "file must be back after restore_from_trash");
+        assert_eq!(std::fs::read(&file).unwrap(), b"content");
+
+        // Re-trash to test purge (permanent deletion) - restore invalidated
+        // the original TrashItem ids, so this must be a fresh delete.
+        let trashed_again = delete_to_trash(vec![file.clone()]).await.unwrap();
+        purge_trash_items(trashed_again.clone()).await.unwrap();
+        let listed_after_purge = list_trash().await.unwrap();
+        assert!(
+            !listed_after_purge.iter().any(|i| i.id == trashed_again[0].id),
+            "purge_trash_items must actually remove the item from the trash, not just restore-then-reappear"
+        );
+        assert!(!file.exists(), "purged file must not exist anywhere");
     }
 }

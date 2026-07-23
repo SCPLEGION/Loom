@@ -142,6 +142,32 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
         container.append(&drives_list_box);
     }
 
+    // Trash: a single static row, not part of `places` above - clicking it
+    // opens the Trash dialog (`ui::trash_dialog`) rather than navigating
+    // there, since trash contents aren't a real directory this app's
+    // `fs_model::scan_directory` can list.
+    let trash_row_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(4)
+        .margin_bottom(4)
+        .build();
+    trash_row_box.append(&gtk::Image::from_icon_name("user-trash-symbolic"));
+    trash_row_box.append(&gtk::Label::builder().label("Trash").halign(gtk::Align::Start).build());
+    let trash_list_box = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .margin_top(4)
+        .build();
+    trash_list_box.append(&trash_row_box);
+    let state_trash = state.clone();
+    trash_list_box.connect_row_activated(move |_, _| {
+        let parent = state_trash.window();
+        crate::ui::trash_dialog::show_trash(parent.as_ref(), state_trash.clone());
+    });
+    container.append(&trash_list_box);
+
     let bookmarks_heading = gtk::Label::builder()
         .label("Bookmarks")
         .halign(gtk::Align::Start)
