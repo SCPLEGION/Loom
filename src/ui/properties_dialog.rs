@@ -50,7 +50,7 @@ const PERMISSION_BITS: [[u32; 3]; 3] = [
 /// part of the undo/redo system this session added for move/copy/rename/
 /// delete, so feedback is just an inline status label in the dialog
 /// itself rather than a toast.
-fn build_permissions_editor(path: std::path::PathBuf, mode: u32) -> gtk::Widget {
+fn build_permissions_editor(path: std::path::PathBuf, mode: u32, is_dir: bool) -> gtk::Widget {
     let grid = gtk::Grid::builder().row_spacing(6).column_spacing(16).build();
 
     for (col, header) in ["Owner", "Group", "Other"].iter().enumerate() {
@@ -80,6 +80,16 @@ fn build_permissions_editor(path: std::path::PathBuf, mode: u32) -> gtk::Widget 
         checkboxes.push(row_checks);
     }
 
+    // Only meaningful (and only shown) for a directory - matches Thunar's
+    // and Nautilus's own "apply to enclosed files" option. Unchecked by
+    // default: recursively rewriting every descendant's permissions is a
+    // much bigger, harder-to-undo action than the single-item default, so
+    // it should never be an accidental click.
+    let recursive_check = gtk::CheckButton::builder()
+        .label("Apply permissions to enclosed files")
+        .visible(is_dir)
+        .build();
+
     let status_label = gtk::Label::builder()
         .halign(gtk::Align::Start)
         .visible(false)
@@ -94,6 +104,7 @@ fn build_permissions_editor(path: std::path::PathBuf, mode: u32) -> gtk::Widget 
     {
         let checkboxes = checkboxes.clone();
         let status_label = status_label.clone();
+        let recursive_check = recursive_check.clone();
         apply_button.connect_clicked(move |_| {
             let mut new_mode = 0u32;
             for (row, row_checks) in checkboxes.iter().enumerate() {
@@ -103,11 +114,16 @@ fn build_permissions_editor(path: std::path::PathBuf, mode: u32) -> gtk::Widget 
                     }
                 }
             }
+            let recursive = is_dir && recursive_check.is_active();
 
             let (sender, receiver) = async_channel::unbounded::<std::io::Result<()>>();
             let path_for_task = path.clone();
             crate::core::runtime::RUNTIME.spawn(async move {
-                let result = crate::core::file_ops::set_permissions(path_for_task, new_mode).await;
+                let result = if recursive {
+                    crate::core::file_ops::set_permissions_recursive(path_for_task, new_mode).await
+                } else {
+                    crate::core::file_ops::set_permissions(path_for_task, new_mode).await
+                };
                 let _ = sender.send(result).await;
             });
 
@@ -117,7 +133,11 @@ fn build_permissions_editor(path: std::path::PathBuf, mode: u32) -> gtk::Widget 
                     match result {
                         Ok(()) => {
                             status_label.remove_css_class("error");
-                            status_label.set_label("Permissions updated");
+                            status_label.set_label(if recursive {
+                                "Permissions updated for this folder and everything in it"
+                            } else {
+                                "Permissions updated"
+                            });
                         }
                         Err(err) => {
                             status_label.add_css_class("error");
@@ -138,6 +158,9 @@ fn build_permissions_editor(path: std::path::PathBuf, mode: u32) -> gtk::Widget 
         .margin_bottom(16)
         .build();
     container.append(&grid);
+    if is_dir {
+        container.append(&recursive_check);
+    }
     container.append(&apply_button);
     container.append(&status_label);
     container.upcast::<gtk::Widget>()
@@ -218,7 +241,7 @@ pub fn show_properties(parent: Option<&gtk::Window>, entry: &FileEntry) {
             .css_classes(vec!["heading".to_string()])
             .build();
         content_box.append(&permissions_heading);
-        content_box.append(&build_permissions_editor(path.clone(), mode));
+        content_box.append(&build_permissions_editor(path.clone(), mode, is_dir));
     }
     let scrolled = gtk::ScrolledWindow::builder()
         .child(&content_box)

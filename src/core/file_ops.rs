@@ -45,6 +45,50 @@ pub async fn set_permissions(path: PathBuf, mode: u32) -> std::io::Result<()> {
     .expect("set_permissions task panicked")
 }
 
+/// Recursively applies `mode` to `root` and everything under it - backs the
+/// Properties dialog's "Apply to enclosed files" option (Thunar/Nautilus
+/// both offer this; the plain `set_permissions` above only ever touches the
+/// one selected path).
+///
+/// Directories always get `mode` with the owner/group/other execute bits
+/// forced on (`mode | 0o111`), regardless of what the caller requested:
+/// applying a no-execute `mode` (e.g. `0o644`, a common "read/write, no
+/// execute" choice for files) straight to every directory in the tree would
+/// strip the traversal bit a directory needs to remain enterable at all,
+/// silently locking the user out of their own subfolders. Files get exactly
+/// `mode`, unmodified - the caller's choice, including "no execute", is
+/// respected there since it's not self-defeating for a file the way it is
+/// for a directory.
+pub async fn set_permissions_recursive(root: PathBuf, mode: u32) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::PermissionsExt;
+        // Iterative work-stack walk (not recursion) so a deep tree can't
+        // blow the stack - same discipline as indexer.rs's background walk.
+        let mut work_stack: Vec<PathBuf> = vec![root];
+        while let Some(path) = work_stack.pop() {
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.is_symlink() {
+                // Never follow symlinks into a chmod walk - both to avoid
+                // cyclic-symlink loops and because chmod-ing whatever a
+                // symlink happens to point at (possibly outside the tree
+                // the user selected) would be surprising and unwanted.
+                continue;
+            }
+            let is_dir = metadata.is_dir();
+            let entry_mode = if is_dir { mode | 0o111 } else { mode };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(entry_mode))?;
+            if is_dir {
+                for entry in std::fs::read_dir(&path)? {
+                    work_stack.push(entry?.path());
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .expect("set_permissions_recursive task panicked")
+}
+
 /// Returns the `TrashItem`s that were just created, so the caller can build
 /// an undo entry (`trash::os_limited::restore_all` needs them to reverse
 /// this exact deletion). Diffs the trash listing before/after rather than
@@ -235,6 +279,47 @@ mod tests {
         set_permissions(file.clone(), 0o600).await.unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[tokio::test]
+    async fn set_permissions_recursive_applies_to_every_descendant() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_dir("set_permissions_recursive");
+        let root = dir.join("root");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("top.txt"), b"a").unwrap();
+        std::fs::write(root.join("nested/inner.txt"), b"b").unwrap();
+
+        set_permissions_recursive(root.clone(), 0o600).await.unwrap();
+
+        let file_mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode(&root.join("top.txt")), 0o600, "files get exactly the requested mode");
+        assert_eq!(file_mode(&root.join("nested/inner.txt")), 0o600);
+        assert_eq!(
+            file_mode(&root),
+            0o711,
+            "directories always keep execute (0o600 | 0o111) so the tree stays traversable"
+        );
+        assert_eq!(file_mode(&root.join("nested")), 0o711);
+    }
+
+    #[tokio::test]
+    async fn set_permissions_recursive_does_not_follow_symlinks() {
+        let dir = scratch_dir("set_permissions_recursive_symlink");
+        let root = dir.join("root");
+        let outside = dir.join("outside.txt");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&outside, b"should be untouched").unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("link_to_outside")).unwrap();
+
+        set_permissions_recursive(root, 0o600).await.unwrap();
+
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "a symlinked-to file outside the selected tree must never be chmod-ed");
     }
 
     // `#[ignore]`d deliberately: this is the only test in the suite that
