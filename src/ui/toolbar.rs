@@ -10,11 +10,20 @@ pub fn build_navigation_bar() -> (gtk::Box, gtk::Button, gtk::Button, gtk::Butto
         .margin_bottom(6)
         .build();
 
+    // Icon-only buttons need an explicit tooltip - it's the only accessible
+    // label a screen reader (or a sighted user just hovering) gets, since
+    // there's no visible text alongside the icon.
     let back_button = gtk::Button::from_icon_name("go-previous-symbolic");
+    back_button.set_tooltip_text(Some("Back"));
     let forward_button = gtk::Button::from_icon_name("go-next-symbolic");
+    forward_button.set_tooltip_text(Some("Forward"));
     let up_button = gtk::Button::from_icon_name("go-up-symbolic");
+    up_button.set_tooltip_text(Some("Up to Parent Folder"));
 
-    let address_entry = gtk::Entry::builder().hexpand(true).build();
+    let address_entry = gtk::Entry::builder()
+        .hexpand(true)
+        .tooltip_text("Type a path and press Enter to navigate there")
+        .build();
 
     nav_box.append(&back_button);
     nav_box.append(&forward_button);

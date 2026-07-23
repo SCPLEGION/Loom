@@ -71,6 +71,7 @@ fn refresh_rules(
 
         let edit_button = gtk::Button::from_icon_name("document-edit-symbolic");
         edit_button.add_css_class("flat");
+        edit_button.set_tooltip_text(Some("Edit Rule"));
         {
             let config = config.clone();
             let state = state.clone();
@@ -98,6 +99,7 @@ fn refresh_rules(
 
         let delete_button = gtk::Button::from_icon_name("user-trash-symbolic");
         delete_button.add_css_class("flat");
+        delete_button.set_tooltip_text(Some("Delete Rule"));
         {
             let config = config.clone();
             let state = state.clone();
@@ -131,6 +133,18 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
         .build();
     window.set_transient_for(parent);
 
+    let key_controller = gtk::EventControllerKey::new();
+    let window_esc = window.clone();
+    key_controller.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk::gdk::Key::Escape {
+            window_esc.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(key_controller);
+
     // --- Categorization page ---
     let categorization_page = adw::PreferencesPage::builder()
         .title("Categorization")
@@ -141,6 +155,7 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
 
     let add_button = gtk::Button::from_icon_name("list-add-symbolic");
     add_button.add_css_class("flat");
+    add_button.set_tooltip_text(Some("Add Rule"));
     rules_group.set_header_suffix(Some(&add_button));
 
     categorization_page.add(&rules_group);

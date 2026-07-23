@@ -241,5 +241,17 @@ pub fn show_properties(parent: Option<&gtk::Window>, entry: &FileEntry) {
         .build();
     window.set_transient_for(parent);
 
+    let key_controller = gtk::EventControllerKey::new();
+    let window_esc = window.clone();
+    key_controller.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk::gdk::Key::Escape {
+            window_esc.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(key_controller);
+
     window.present();
 }

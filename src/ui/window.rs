@@ -159,6 +159,7 @@ fn build_tab(
     let menu_button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&main_menu)
+        .tooltip_text("Main Menu")
         .build();
     header_bar.pack_end(&menu_button);
 
@@ -188,6 +189,7 @@ fn build_tab(
     let view_menu_button = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .menu_model(&view_menu)
+        .tooltip_text("View Options")
         .build();
     nav_box.append(&view_menu_button);
 

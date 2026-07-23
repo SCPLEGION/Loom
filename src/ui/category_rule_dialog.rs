@@ -184,6 +184,18 @@ pub fn edit_rule(
         .build();
     window.set_transient_for(parent);
 
+    let key_controller = gtk::EventControllerKey::new();
+    let window_esc = window.clone();
+    key_controller.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk::gdk::Key::Escape {
+            window_esc.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(key_controller);
+
     let window_save = window.clone();
     let existing_id_order = existing.as_ref().map(|r| (r.id, r.order));
     save_button.connect_clicked(move |_| {
