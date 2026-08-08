@@ -21,7 +21,11 @@ const RECENT_ITEMS_LIMIT: usize = 100;
 
 fn format_modified(item: &gtk::RecentInfo) -> String {
     chrono::DateTime::from_timestamp(item.modified().to_unix(), 0)
-        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -60,14 +64,22 @@ fn refresh_recent(
     let items = local_recent_items();
     header_bar.set_title_widget(Some(&adw::WindowTitle::new(
         "Recent",
-        &format!("{} item{}", items.len(), if items.len() == 1 { "" } else { "s" }),
+        &format!(
+            "{} item{}",
+            items.len(),
+            if items.len() == 1 { "" } else { "s" }
+        ),
     )));
     empty_label.set_visible(items.is_empty());
 
     for (item, path) in items {
         let row = adw::ActionRow::builder()
             .title(item.display_name().to_string())
-            .subtitle(format!("{}  \u{2022}  {}", path.display(), format_modified(&item)))
+            .subtitle(format!(
+                "{}  \u{2022}  {}",
+                path.display(),
+                format_modified(&item)
+            ))
             .activatable(true)
             .build();
 
@@ -131,7 +143,9 @@ pub fn show_recent(parent: Option<&gtk::Window>, state: AppState) {
         .visible(false)
         .build();
 
-    let list_container = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
+    let list_container = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
     list_container.append(&list_box);
     list_container.append(&empty_label);
     let scrolled = gtk::ScrolledWindow::builder()
@@ -148,7 +162,9 @@ pub fn show_recent(parent: Option<&gtk::Window>, state: AppState) {
         .margin_top(6)
         .build();
 
-    let content_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
+    let content_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
     content_box.append(&scrolled);
     content_box.append(&clear_all_button);
 
@@ -179,7 +195,13 @@ pub fn show_recent(parent: Option<&gtk::Window>, state: AppState) {
     });
     window.add_controller(key_controller);
 
-    refresh_recent(list_box.clone(), empty_label.clone(), header_bar.clone(), state.clone(), window.clone());
+    refresh_recent(
+        list_box.clone(),
+        empty_label.clone(),
+        header_bar.clone(),
+        state.clone(),
+        window.clone(),
+    );
 
     let list_box_for_clear = list_box.clone();
     let empty_label_for_clear = empty_label.clone();
@@ -222,20 +244,33 @@ mod tests {
     // opt-in spirit as the network_locations mount test, though this one
     // doesn't touch the network so it isn't `#[ignore]`d, just naturally
     // skipped wherever there's no display.
+    //
+    // Routed through `run_on_gtk_test_thread` rather than calling
+    // `gtk::init()` directly: gtk4-rs hard-panics ("Attempted to initialize
+    // GTK from two different threads") if any *other* OS thread in this
+    // process - e.g. one of `plugins::lua_backend`'s own GTK-touching
+    // tests, running via `cargo test`'s parallel harness - already
+    // initialized GTK first. Funneling every GTK-touching test in the crate
+    // through the same single shared worker thread avoids that race
+    // entirely instead of just hoping it doesn't happen.
     #[test]
     fn local_recent_items_only_returns_existing_local_paths_with_resolvable_paths() {
-        if gtk::init().is_err() {
+        let ran = crate::plugins::registry::run_on_gtk_test_thread(|| {
+            let items = local_recent_items();
+            assert!(items.len() <= RECENT_ITEMS_LIMIT);
+            for (_, path) in &items {
+                assert!(
+                    path.exists(),
+                    "{path:?} should exist - local_recent_items filters on RecentInfo::exists()"
+                );
+            }
+            // Sorted most-recently-modified first.
+            for window in items.windows(2) {
+                assert!(window[0].0.modified().to_unix() >= window[1].0.modified().to_unix());
+            }
+        });
+        if ran.is_none() {
             eprintln!("skipping: no display available to initialize GTK");
-            return;
-        }
-        let items = local_recent_items();
-        assert!(items.len() <= RECENT_ITEMS_LIMIT);
-        for (_, path) in &items {
-            assert!(path.exists(), "{path:?} should exist - local_recent_items filters on RecentInfo::exists()");
-        }
-        // Sorted most-recently-modified first.
-        for window in items.windows(2) {
-            assert!(window[0].0.modified().to_unix() >= window[1].0.modified().to_unix());
         }
     }
 }

@@ -86,14 +86,15 @@ pub fn edit_rule(
         enabled_switch.set_active(rule.enabled);
         auto_organize_switch.set_active(rule.auto_organize);
         if let Some(color) = &rule.color
-            && let Some((r, g, b)) = parse_hex(color) {
-                color_button.set_rgba(&gtk::gdk::RGBA::new(
-                    r as f32 / 255.0,
-                    g as f32 / 255.0,
-                    b as f32 / 255.0,
-                    1.0,
-                ));
-            }
+            && let Some((r, g, b)) = parse_hex(color)
+        {
+            color_button.set_rgba(&gtk::gdk::RGBA::new(
+                r as f32 / 255.0,
+                g as f32 / 255.0,
+                b as f32 / 255.0,
+                1.0,
+            ));
+        }
     }
 
     let form = gtk::Box::builder()

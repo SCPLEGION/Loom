@@ -30,7 +30,9 @@ pub fn substitute(command: &str, selected: &[PathBuf], current_dir: &Path) -> St
         .collect::<Vec<_>>()
         .join(" ");
     let quoted_dir = shell_quote(&current_dir.to_string_lossy());
-    command.replace("%f", &quoted_files).replace("%d", &quoted_dir)
+    command
+        .replace("%f", &quoted_files)
+        .replace("%d", &quoted_dir)
 }
 
 /// Runs `command` (already-substituted, see `substitute`) via `sh -c` -
@@ -56,10 +58,16 @@ mod tests {
 
     #[test]
     fn substitutes_and_quotes_current_dir_and_selection() {
-        let selected = vec![PathBuf::from("/home/user/a.txt"), PathBuf::from("/home/user/b.txt")];
+        let selected = vec![
+            PathBuf::from("/home/user/a.txt"),
+            PathBuf::from("/home/user/b.txt"),
+        ];
         let dir = PathBuf::from("/home/user");
         let result = substitute("echo %f in %d", &selected, &dir);
-        assert_eq!(result, "echo '/home/user/a.txt' '/home/user/b.txt' in '/home/user'");
+        assert_eq!(
+            result,
+            "echo '/home/user/a.txt' '/home/user/b.txt' in '/home/user'"
+        );
     }
 
     #[test]
@@ -77,7 +85,10 @@ mod tests {
         let evil = PathBuf::from("/tmp/'; rm -rf ~ #.txt");
         let result = substitute("echo %f", std::slice::from_ref(&evil), Path::new("/tmp"));
         assert_eq!(result, r"echo '/tmp/'\''; rm -rf ~ #.txt'");
-        assert!(!result.contains("rm -rf ~ #';"), "the injection must not appear as a bare, executable command");
+        assert!(
+            !result.contains("rm -rf ~ #';"),
+            "the injection must not appear as a bare, executable command"
+        );
     }
 
     #[test]
@@ -89,16 +100,22 @@ mod tests {
 
     #[tokio::test]
     async fn run_executes_the_substituted_shell_command() {
-        let dir = std::env::temp_dir().join(format!("filemanager_custom_action_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "filemanager_custom_action_test_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("ran.txt");
 
-        let command = substitute("touch %f", &[marker.clone()], &dir);
+        let command = substitute("touch %f", std::slice::from_ref(&marker), &dir);
         let status = run(command).await.unwrap();
 
         assert!(status.success());
-        assert!(marker.exists(), "the substituted command must actually have run");
+        assert!(
+            marker.exists(),
+            "the substituted command must actually have run"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

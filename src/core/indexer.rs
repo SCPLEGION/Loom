@@ -65,10 +65,8 @@ fn build_index_blocking(
     config_extensions: Vec<String>,
     max_config_bytes: u64,
 ) -> BuildResult {
-    let config_extensions: Vec<String> = config_extensions
-        .iter()
-        .map(|e| e.to_lowercase())
-        .collect();
+    let config_extensions: Vec<String> =
+        config_extensions.iter().map(|e| e.to_lowercase()).collect();
 
     let mut result = BuildResult::default();
     // Iterative work-stack walk (not recursion) so a deep home directory
@@ -190,7 +188,12 @@ mod tests {
         // hang or grow the work stack unboundedly) and must still find the
         // one real file.
         let result = build_index_blocking(vec![dir.clone()], vec![], 0);
-        assert!(result.paths.iter().any(|p| p.path == dir.join("real/file.txt")));
+        assert!(
+            result
+                .paths
+                .iter()
+                .any(|p| p.path == dir.join("real/file.txt"))
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -212,7 +215,11 @@ mod tests {
         eprintln!("indexing {home:?} ...");
 
         let start = std::time::Instant::now();
-        let result = build_index_blocking(vec![home], vec!["toml".to_string(), "json".to_string()], 262_144);
+        let result = build_index_blocking(
+            vec![home],
+            vec!["toml".to_string(), "json".to_string()],
+            262_144,
+        );
         let elapsed = start.elapsed();
 
         let paths_per_sec = result.paths.len() as f64 / elapsed.as_secs_f64();

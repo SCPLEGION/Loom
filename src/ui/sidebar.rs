@@ -73,9 +73,10 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
     list_box.connect_row_activated(move |_, row| {
         let index = row.index();
         if index >= 0
-            && let Some(path) = paths.get(index as usize) {
-                state_places.navigate_to(path.clone());
-            }
+            && let Some(path) = paths.get(index as usize)
+        {
+            state_places.navigate_to(path.clone());
+        }
     });
 
     let container = gtk::Box::builder()
@@ -131,9 +132,10 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
         drives_list_box.connect_row_activated(move |_, row| {
             let index = row.index();
             if index >= 0
-                && let Some(path) = drive_paths.get(index as usize) {
-                    state_drives.navigate_to(path.clone());
-                }
+                && let Some(path) = drive_paths.get(index as usize)
+            {
+                state_drives.navigate_to(path.clone());
+            }
         });
 
         container.append(&drives_heading);
@@ -191,7 +193,10 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
         .build();
     connect_row_box.append(&gtk::Image::from_icon_name("list-add-symbolic"));
     connect_row_box.append(
-        &gtk::Label::builder().label("Connect to Server\u{2026}").halign(gtk::Align::Start).build(),
+        &gtk::Label::builder()
+            .label("Connect to Server\u{2026}")
+            .halign(gtk::Align::Start)
+            .build(),
     );
     network_list_box.append(&connect_row_box);
     // Always the last row - index == network_paths.len() once every mounted
@@ -231,7 +236,12 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
         .margin_bottom(4)
         .build();
     trash_row_box.append(&gtk::Image::from_icon_name("user-trash-symbolic"));
-    trash_row_box.append(&gtk::Label::builder().label("Trash").halign(gtk::Align::Start).build());
+    trash_row_box.append(
+        &gtk::Label::builder()
+            .label("Trash")
+            .halign(gtk::Align::Start)
+            .build(),
+    );
 
     // Recent: same "opens a dialog, not a real directory" treatment as
     // Trash above - shares Trash's list_box rather than getting its own
@@ -245,7 +255,12 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
         .margin_bottom(4)
         .build();
     recent_row_box.append(&gtk::Image::from_icon_name("document-open-recent-symbolic"));
-    recent_row_box.append(&gtk::Label::builder().label("Recent").halign(gtk::Align::Start).build());
+    recent_row_box.append(
+        &gtk::Label::builder()
+            .label("Recent")
+            .halign(gtk::Align::Start)
+            .build(),
+    );
 
     let trash_list_box = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)

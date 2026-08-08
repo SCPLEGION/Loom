@@ -103,7 +103,9 @@ pub async fn delete_to_trash(paths: Vec<PathBuf>) -> Result<Vec<trash::TrashItem
         let after = trash::os_limited::list().unwrap_or_default();
         Ok(after
             .into_iter()
-            .filter(|item| !before.contains(&item.id) && target_paths.contains(&item.original_path()))
+            .filter(|item| {
+                !before.contains(&item.id) && target_paths.contains(&item.original_path())
+            })
             .collect())
     })
     .await
@@ -253,7 +255,10 @@ mod tests {
     use super::*;
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("filemanager_file_ops_test_{name}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "filemanager_file_ops_test_{name}_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -291,10 +296,17 @@ mod tests {
         std::fs::write(root.join("top.txt"), b"a").unwrap();
         std::fs::write(root.join("nested/inner.txt"), b"b").unwrap();
 
-        set_permissions_recursive(root.clone(), 0o600).await.unwrap();
+        set_permissions_recursive(root.clone(), 0o600)
+            .await
+            .unwrap();
 
-        let file_mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(file_mode(&root.join("top.txt")), 0o600, "files get exactly the requested mode");
+        let file_mode =
+            |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            file_mode(&root.join("top.txt")),
+            0o600,
+            "files get exactly the requested mode"
+        );
         assert_eq!(file_mode(&root.join("nested/inner.txt")), 0o600);
         assert_eq!(
             file_mode(&root),
@@ -319,7 +331,10 @@ mod tests {
 
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644, "a symlinked-to file outside the selected tree must never be chmod-ed");
+        assert_eq!(
+            mode, 0o644,
+            "a symlinked-to file outside the selected tree must never be chmod-ed"
+        );
     }
 
     // `#[ignore]`d deliberately: this is the only test in the suite that
@@ -337,8 +352,15 @@ mod tests {
         std::fs::write(&file, b"content").unwrap();
 
         let trashed = delete_to_trash(vec![file.clone()]).await.unwrap();
-        assert_eq!(trashed.len(), 1, "delete_to_trash should report exactly the one item it just trashed");
-        assert!(!file.exists(), "file must be gone from its original location after trashing");
+        assert_eq!(
+            trashed.len(),
+            1,
+            "delete_to_trash should report exactly the one item it just trashed"
+        );
+        assert!(
+            !file.exists(),
+            "file must be gone from its original location after trashing"
+        );
 
         let listed = list_trash().await.unwrap();
         assert!(
@@ -356,7 +378,9 @@ mod tests {
         purge_trash_items(trashed_again.clone()).await.unwrap();
         let listed_after_purge = list_trash().await.unwrap();
         assert!(
-            !listed_after_purge.iter().any(|i| i.id == trashed_again[0].id),
+            !listed_after_purge
+                .iter()
+                .any(|i| i.id == trashed_again[0].id),
             "purge_trash_items must actually remove the item from the trash, not just restore-then-reappear"
         );
         assert!(!file.exists(), "purged file must not exist anywhere");

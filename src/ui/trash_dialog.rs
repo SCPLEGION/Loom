@@ -17,8 +17,11 @@ fn format_deleted_time(item: &trash::TrashItem) -> Option<String> {
     if item.time_deleted <= 0 {
         return None;
     }
-    chrono::DateTime::from_timestamp(item.time_deleted, 0)
-        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+    chrono::DateTime::from_timestamp(item.time_deleted, 0).map(|dt| {
+        dt.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    })
 }
 
 /// (Re)loads the trash listing into `list_box` and updates `header_bar`'s
@@ -30,7 +33,9 @@ fn format_deleted_time(item: &trash::TrashItem) -> Option<String> {
 fn refresh_trash(list_box: gtk::ListBox, empty_label: gtk::Label, header_bar: adw::HeaderBar) {
     let (sender, receiver) = async_channel::unbounded::<Result<Vec<trash::TrashItem>, String>>();
     crate::core::runtime::RUNTIME.spawn(async move {
-        let result = crate::core::file_ops::list_trash().await.map_err(|e| e.to_string());
+        let result = crate::core::file_ops::list_trash()
+            .await
+            .map_err(|e| e.to_string());
         let _ = sender.send(result).await;
     });
 
@@ -52,7 +57,11 @@ fn refresh_trash(list_box: gtk::ListBox, empty_label: gtk::Label, header_bar: ad
 
         header_bar.set_title_widget(Some(&adw::WindowTitle::new(
             "Trash",
-            &format!("{} item{}", items.len(), if items.len() == 1 { "" } else { "s" }),
+            &format!(
+                "{} item{}",
+                items.len(),
+                if items.len() == 1 { "" } else { "s" }
+            ),
         )));
         empty_label.set_label("Trash is empty");
         empty_label.set_visible(items.is_empty());
@@ -60,7 +69,11 @@ fn refresh_trash(list_box: gtk::ListBox, empty_label: gtk::Label, header_bar: ad
         for item in items {
             let subtitle = match format_deleted_time(&item) {
                 Some(deleted) => {
-                    format!("{}  \u{2022}  deleted {}", item.original_path().display(), deleted)
+                    format!(
+                        "{}  \u{2022}  deleted {}",
+                        item.original_path().display(),
+                        deleted
+                    )
                 }
                 None => item.original_path().display().to_string(),
             };
@@ -156,7 +169,9 @@ pub fn show_trash(parent: Option<&gtk::Window>, state: AppState) {
         .visible(false)
         .build();
 
-    let list_container = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
+    let list_container = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
     list_container.append(&list_box);
     list_container.append(&empty_label);
     let scrolled = gtk::ScrolledWindow::builder()
@@ -173,7 +188,9 @@ pub fn show_trash(parent: Option<&gtk::Window>, state: AppState) {
         .margin_top(6)
         .build();
 
-    let content_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
+    let content_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
     content_box.append(&scrolled);
     content_box.append(&empty_trash_button);
 
@@ -220,7 +237,9 @@ pub fn show_trash(parent: Option<&gtk::Window>, state: AppState) {
             move || {
                 let (sender, receiver) = async_channel::unbounded::<Result<usize, String>>();
                 crate::core::runtime::RUNTIME.spawn(async move {
-                    let result = crate::core::file_ops::empty_trash().await.map_err(|e| e.to_string());
+                    let result = crate::core::file_ops::empty_trash()
+                        .await
+                        .map_err(|e| e.to_string());
                     let _ = sender.send(result).await;
                 });
                 let list_box = list_box.clone();

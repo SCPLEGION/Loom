@@ -35,7 +35,9 @@ pub fn edit_action(
 ) {
     let is_new = existing.is_none();
 
-    let name_entry = gtk::Entry::builder().placeholder_text("Action name").build();
+    let name_entry = gtk::Entry::builder()
+        .placeholder_text("Action name")
+        .build();
     let command_entry = gtk::Entry::builder()
         .placeholder_text("e.g. code %f")
         .build();
@@ -94,7 +96,11 @@ pub fn edit_action(
 
     let header_bar = adw::HeaderBar::builder()
         .title_widget(&adw::WindowTitle::new(
-            if is_new { "New Custom Action" } else { "Edit Custom Action" },
+            if is_new {
+                "New Custom Action"
+            } else {
+                "Edit Custom Action"
+            },
             "",
         ))
         .build();
@@ -132,7 +138,11 @@ pub fn edit_action(
     let existing_id_order = existing.as_ref().map(|a| (a.id, a.order));
     save_button.connect_clicked(move |_| {
         let name = name_entry.text().to_string();
-        let name = if name.trim().is_empty() { "Unnamed Action".to_string() } else { name };
+        let name = if name.trim().is_empty() {
+            "Unnamed Action".to_string()
+        } else {
+            name
+        };
         let command = command_entry.text().to_string();
         let enabled = enabled_switch.is_active();
 

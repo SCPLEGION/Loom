@@ -186,7 +186,11 @@ impl FolderDb {
                 updated_at,
             ],
         ) {
-            tracing::warn!("Failed to persist folder sort state for {:?}: {}", folder, e);
+            tracing::warn!(
+                "Failed to persist folder sort state for {:?}: {}",
+                folder,
+                e
+            );
         }
     }
 

@@ -39,17 +39,18 @@ fn is_user_mount(mount_point: &str) -> bool {
 fn collect_mounted(devices: &[BlockDevice], out: &mut Vec<Drive>) {
     for dev in devices {
         if let Some(mp) = &dev.mountpoint
-            && is_user_mount(mp) {
-                let label = dev
-                    .label
-                    .clone()
-                    .filter(|l| !l.is_empty())
-                    .unwrap_or_else(|| dev.name.clone());
-                out.push(Drive {
-                    label,
-                    mount_point: PathBuf::from(mp),
-                });
-            }
+            && is_user_mount(mp)
+        {
+            let label = dev
+                .label
+                .clone()
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| dev.name.clone());
+            out.push(Drive {
+                label,
+                mount_point: PathBuf::from(mp),
+            });
+        }
         if !dev.children.is_empty() {
             collect_mounted(&dev.children, out);
         }

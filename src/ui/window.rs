@@ -111,9 +111,10 @@ pub fn build_window(
         // Refuses to close the last tab rather than leaving the window
         // content-less (there's no "close window" fallback wired here).
         if tab_view_for_close.n_pages() > 1
-            && let Some(page) = tab_view_for_close.selected_page() {
-                tab_view_for_close.close_page(&page);
-            }
+            && let Some(page) = tab_view_for_close.selected_page()
+        {
+            tab_view_for_close.close_page(&page);
+        }
     });
     app.add_action(&close_tab_action);
 
@@ -170,7 +171,10 @@ fn build_tab(
     quick_open_section.append(Some("Quick Open"), Some("win.quick-open"));
     main_menu.append_section(None, &quick_open_section);
     let network_section = gio::Menu::new();
-    network_section.append(Some("Connect to Server\u{2026}"), Some("win.connect-to-server"));
+    network_section.append(
+        Some("Connect to Server\u{2026}"),
+        Some("win.connect-to-server"),
+    );
     main_menu.append_section(None, &network_section);
     let settings_section = gio::Menu::new();
     settings_section.append(Some("Settings"), Some("win.open-settings"));
@@ -182,8 +186,19 @@ fn build_tab(
         .build();
     header_bar.pack_end(&menu_button);
 
-    let (scrolled_file_view, store, selection_model, column_view, name_column, size_column, modified_column, file_view_state_cell, grid_view, view_stack, optional_columns) =
-        crate::ui::file_view::build_file_view(config.clone());
+    let (
+        scrolled_file_view,
+        store,
+        selection_model,
+        column_view,
+        name_column,
+        size_column,
+        modified_column,
+        file_view_state_cell,
+        grid_view,
+        view_stack,
+        optional_columns,
+    ) = crate::ui::file_view::build_file_view(config.clone());
     let (nav_box, back_button, forward_button, up_button, address_entry) =
         crate::ui::toolbar::build_navigation_bar();
 
@@ -282,7 +297,11 @@ fn build_tab(
     selection_model.connect_selection_changed(move |_, _, _| {
         state_selection.update_status();
         let paths = state_selection.selected_paths();
-        let single = if paths.len() == 1 { paths.into_iter().next() } else { None };
+        let single = if paths.len() == 1 {
+            paths.into_iter().next()
+        } else {
+            None
+        };
         preview_controller_selection.show(single);
     });
 
@@ -290,17 +309,18 @@ fn build_tab(
     let selection_model_activate = selection_model.clone();
     column_view.connect_activate(move |_, position| {
         if let Some(obj) = selection_model_activate.item(position)
-            && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
-                let entry = boxed.borrow::<crate::core::fs_model::FileEntry>();
-                if entry.is_dir {
-                    state_activate.navigate_to(entry.path.clone());
-                } else {
-                    let _ = gio::AppInfo::launch_default_for_uri(
-                        &gio::File::for_path(&entry.path).uri(),
-                        None::<&gio::AppLaunchContext>,
-                    );
-                }
+            && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
+        {
+            let entry = boxed.borrow::<crate::core::fs_model::FileEntry>();
+            if entry.is_dir {
+                state_activate.navigate_to(entry.path.clone());
+            } else {
+                let _ = gio::AppInfo::launch_default_for_uri(
+                    &gio::File::for_path(&entry.path).uri(),
+                    None::<&gio::AppLaunchContext>,
+                );
             }
+        }
     });
 
     // Same activate handling as `column_view` above - grid view is an
@@ -310,17 +330,18 @@ fn build_tab(
     let selection_model_grid_activate = selection_model.clone();
     grid_view.connect_activate(move |_, position| {
         if let Some(obj) = selection_model_grid_activate.item(position)
-            && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
-                let entry = boxed.borrow::<crate::core::fs_model::FileEntry>();
-                if entry.is_dir {
-                    state_grid_activate.navigate_to(entry.path.clone());
-                } else {
-                    let _ = gio::AppInfo::launch_default_for_uri(
-                        &gio::File::for_path(&entry.path).uri(),
-                        None::<&gio::AppLaunchContext>,
-                    );
-                }
+            && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
+        {
+            let entry = boxed.borrow::<crate::core::fs_model::FileEntry>();
+            if entry.is_dir {
+                state_grid_activate.navigate_to(entry.path.clone());
+            } else {
+                let _ = gio::AppInfo::launch_default_for_uri(
+                    &gio::File::for_path(&entry.path).uri(),
+                    None::<&gio::AppLaunchContext>,
+                );
             }
+        }
     });
 
     let sidebar = crate::ui::sidebar::build_sidebar(state.clone());
@@ -506,7 +527,10 @@ fn build_tab(
     let state_add_bookmark = state.clone();
     add_bookmark_action.connect_activate(move |_, _| {
         let dir = state_add_bookmark.current_dir();
-        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| dir.display().to_string());
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string());
         state_add_bookmark.add_bookmark(name, dir);
     });
     action_group.add_action(&add_bookmark_action);
@@ -571,10 +595,14 @@ fn build_tab(
     // Stateful boolean "compact-view" action: a boolean-stateful action
     // renders as a checkable menu item automatically in a PopoverMenu, no
     // special menu-building needed beyond the plain `append` above.
-    let compact_view_action = gio::SimpleAction::new_stateful("compact-view", None, &false.to_variant());
+    let compact_view_action =
+        gio::SimpleAction::new_stateful("compact-view", None, &false.to_variant());
     let state_compact_view = state.clone();
     compact_view_action.connect_activate(move |action, _parameter| {
-        let current = action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+        let current = action
+            .state()
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or(false);
         let new_value = !current;
         state_compact_view.set_compact_view(new_value);
         action.set_state(&new_value.to_variant());
@@ -585,17 +613,25 @@ fn build_tab(
     // Toggling just flips the preview widget's visibility - GtkPaned
     // collapses the separator/space for a hidden child on its own, no
     // extra layout bookkeeping needed.
-    let show_preview_action = gio::SimpleAction::new_stateful("show-preview", None, &false.to_variant());
+    let show_preview_action =
+        gio::SimpleAction::new_stateful("show-preview", None, &false.to_variant());
     let preview_widget_toggle = preview_widget.clone();
     let preview_controller_toggle = preview_controller.clone();
     let state_show_preview = state.clone();
     show_preview_action.connect_activate(move |action, _parameter| {
-        let current = action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+        let current = action
+            .state()
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or(false);
         let new_value = !current;
         preview_widget_toggle.set_visible(new_value);
         if new_value {
             let paths = state_show_preview.selected_paths();
-            let single = if paths.len() == 1 { paths.into_iter().next() } else { None };
+            let single = if paths.len() == 1 {
+                paths.into_iter().next()
+            } else {
+                None
+            };
             preview_controller_toggle.show(single);
         }
         action.set_state(&new_value.to_variant());
@@ -616,13 +652,21 @@ fn build_tab(
         let state_columns = state.clone();
         let id_owned = id.to_string();
         action.connect_activate(move |action, _parameter| {
-            let current = action.state().and_then(|v| v.get::<bool>()).unwrap_or(false);
+            let current = action
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
             let new_value = !current;
             column_toggle.set_visible(new_value);
             let id_for_update = id_owned.clone();
             state_columns.config().update(move |cfg| {
                 if new_value {
-                    if !cfg.settings.visible_columns.iter().any(|v| v == &id_for_update) {
+                    if !cfg
+                        .settings
+                        .visible_columns
+                        .iter()
+                        .any(|v| v == &id_for_update)
+                    {
                         cfg.settings.visible_columns.push(id_for_update);
                     }
                 } else {
@@ -770,14 +814,21 @@ fn build_tab(
     // at load time the way the Lua plugin system is, so every tab can
     // independently show and run them with zero extra bookkeeping.
     let custom_actions_section = gio::Menu::new();
-    for action in state.config().snapshot().custom_actions.iter().filter(|a| a.enabled) {
+    for action in state
+        .config()
+        .snapshot()
+        .custom_actions
+        .iter()
+        .filter(|a| a.enabled)
+    {
         let item = gio::MenuItem::new(Some(&action.name), None);
         item.set_action_and_target_value(Some("win.custom-action"), Some(&action.id.to_variant()));
         custom_actions_section.append_item(&item);
     }
     context_menu.append_section(None, &custom_actions_section);
 
-    let custom_action_dispatch = gio::SimpleAction::new("custom-action", Some(glib::VariantTy::UINT64));
+    let custom_action_dispatch =
+        gio::SimpleAction::new("custom-action", Some(glib::VariantTy::UINT64));
     let state_custom_action = state.clone();
     custom_action_dispatch.connect_activate(move |_, parameter| {
         let Some(action_id) = parameter.and_then(|v| v.get::<u64>()) else {
@@ -840,7 +891,8 @@ fn build_tab(
     let grid_gesture = gtk::GestureClick::new();
     grid_gesture.set_button(3);
     grid_gesture.connect_pressed(move |_, _, x, y| {
-        grid_popover_click.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        grid_popover_click
+            .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         grid_popover_click.popup();
     });
     grid_view.add_controller(grid_gesture);
@@ -893,7 +945,10 @@ fn build_tab(
         // arbitrary characters.
         for (action_id, label) in plugin_manager.registry().menu_snapshot() {
             let item = gio::MenuItem::new(Some(&label), None);
-            item.set_action_and_target_value(Some("win.plugin-action"), Some(&action_id.to_variant()));
+            item.set_action_and_target_value(
+                Some("win.plugin-action"),
+                Some(&action_id.to_variant()),
+            );
             plugins_section.append_item(&item);
         }
 

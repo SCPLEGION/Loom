@@ -10,7 +10,7 @@ sell the project, it's meant to say plainly where it stands.
 | Feature | This app | Thunar | Nautilus (GNOME Files) |
 |---|---|---|---|
 | Built-in syntax-highlighted preview pane | Yes (`syntect`, any file up to 512 KB) | No - needs a separate preview plugin | No built-in code/text preview pane |
-| Scriptable plugin system | Yes - Lua today, architected for JS/Python later (event hooks, custom columns, menu actions, file API) | Custom Actions only (external commands bound to context-menu entries, no scripting API) | GNOME Shell extensions can touch Nautilus, but there's no first-party in-app scripting API |
+| Scriptable plugin system | Yes - Lua today, architected for JS/Python later (event hooks, custom columns, menu actions, file API), with a deny-by-default permission model gating file-write and process-spawn capabilities per plugin (see `docs/plugin-api.md`'s "Permissions" section) | Custom Actions only (external commands bound to context-menu entries, no scripting API) | GNOME Shell extensions can touch Nautilus, but there's no first-party in-app scripting API |
 | Undo/redo with an inline "Undo" toast on delete | Yes | No undo/redo | Yes, Nautilus has had undo since GTK3-era GNOME Files (matches here, not an advantage) |
 | Decompression-bomb guard on archive extraction (declared-size + actual-bytes-written caps, zip/tar/tar.gz/7z alike) | Yes, explicit and tested | Delegates to file-roller/xarchiver - whatever guards those have | Delegates to its own extraction backend - not something I can verify from outside |
 

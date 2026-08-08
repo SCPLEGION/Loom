@@ -1,7 +1,7 @@
 use gtk::prelude::*;
 use libadwaita as adw;
 
-use crate::core::fs_model::{format_size, permissions_string, FileEntry};
+use crate::core::fs_model::{FileEntry, format_size, permissions_string};
 
 fn add_row(grid: &gtk::Grid, row: i32, field: &str, value: &str) {
     let field_label = gtk::Label::builder()
@@ -34,7 +34,10 @@ const PERMISSION_BITS: [[u32; 3]; 3] = [
 /// delete, so feedback is just an inline status label in the dialog
 /// itself rather than a toast.
 fn build_permissions_editor(path: std::path::PathBuf, mode: u32, is_dir: bool) -> gtk::Widget {
-    let grid = gtk::Grid::builder().row_spacing(6).column_spacing(16).build();
+    let grid = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(16)
+        .build();
 
     for (col, header) in ["Owner", "Group", "Other"].iter().enumerate() {
         let label = gtk::Label::builder()
@@ -191,7 +194,10 @@ pub fn show_properties(parent: Option<&gtk::Window>, entry: &FileEntry) {
         .unwrap_or_else(|| "\u{2014}".to_string());
 
     let metadata = std::fs::metadata(&path).ok();
-    let mode = metadata.as_ref().map(|m| m.permissions().mode()).unwrap_or(0);
+    let mode = metadata
+        .as_ref()
+        .map(|m| m.permissions().mode())
+        .unwrap_or(0);
     let permissions_text = metadata
         .as_ref()
         .map(|m| permissions_string(m.permissions().mode()))
@@ -213,7 +219,9 @@ pub fn show_properties(parent: Option<&gtk::Window>, entry: &FileEntry) {
     add_row(&grid, 4, "Modified", &modified_text);
     add_row(&grid, 5, "Permissions", &permissions_text);
 
-    let content_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
+    let content_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
     content_box.append(&grid);
     if metadata.is_some() {
         let permissions_heading = gtk::Label::builder()

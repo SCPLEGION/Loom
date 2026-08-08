@@ -63,7 +63,10 @@ fn highlight_text(path: &Path, content: &str) -> Vec<PreviewSpan> {
     let mut spans = Vec::new();
     for line in syntect::util::LinesWithEndings::from(content) {
         let Ok(ranges) = highlighter.highlight_line(line, &assets.syntax_set) else {
-            spans.push(PreviewSpan { text: line.to_string(), color: (200, 200, 200) });
+            spans.push(PreviewSpan {
+                text: line.to_string(),
+                color: (200, 200, 200),
+            });
             continue;
         };
         for (style, text) in ranges {

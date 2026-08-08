@@ -5,7 +5,7 @@
 //! a whole crate (`uzers`, `nix`, ...) for two lookup tables. Falls back to
 //! the raw numeric id (never fails/panics) for anything not in those files
 //! - most commonly accounts that come from LDAP/sssd/systemd-homed rather
-//! than local `/etc/passwd`, which is expected and not an error.
+//!   than local `/etc/passwd`, which is expected and not an error.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -20,8 +20,12 @@ fn parse_id_name_map(path: &str) -> HashMap<u32, String> {
         // has fewer - only the first three are ever needed here).
         let mut fields = line.splitn(4, ':');
         let Some(name) = fields.next() else { continue };
-        let Some(_password) = fields.next() else { continue };
-        let Some(id_str) = fields.next() else { continue };
+        let Some(_password) = fields.next() else {
+            continue;
+        };
+        let Some(id_str) = fields.next() else {
+            continue;
+        };
         if let Ok(id) = id_str.parse::<u32>() {
             map.insert(id, name.to_string());
         }
@@ -41,12 +45,18 @@ fn groups() -> &'static HashMap<u32, String> {
 
 /// Username for `uid`, or its decimal string if not found in `/etc/passwd`.
 pub fn user_name(uid: u32) -> String {
-    users().get(&uid).cloned().unwrap_or_else(|| uid.to_string())
+    users()
+        .get(&uid)
+        .cloned()
+        .unwrap_or_else(|| uid.to_string())
 }
 
 /// Group name for `gid`, or its decimal string if not found in `/etc/group`.
 pub fn group_name(gid: u32) -> String {
-    groups().get(&gid).cloned().unwrap_or_else(|| gid.to_string())
+    groups()
+        .get(&gid)
+        .cloned()
+        .unwrap_or_else(|| gid.to_string())
 }
 
 #[cfg(test)]
@@ -55,10 +65,17 @@ mod tests {
 
     #[test]
     fn parse_id_name_map_reads_name_and_id_from_well_formed_lines() {
-        let dir = std::env::temp_dir().join(format!("filemanager_unix_users_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "filemanager_unix_users_test_{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fake_passwd");
-        std::fs::write(&path, "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/zsh\n").unwrap();
+        std::fs::write(
+            &path,
+            "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/zsh\n",
+        )
+        .unwrap();
 
         let map = parse_id_name_map(path.to_str().unwrap());
         assert_eq!(map.get(&0), Some(&"root".to_string()));
@@ -69,10 +86,17 @@ mod tests {
 
     #[test]
     fn parse_id_name_map_skips_malformed_lines_without_panicking() {
-        let dir = std::env::temp_dir().join(format!("filemanager_unix_users_test_malformed_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "filemanager_unix_users_test_malformed_{}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fake_passwd");
-        std::fs::write(&path, "not-enough-fields\n\nroot:x:0:0:root:/root:/bin/bash\n").unwrap();
+        std::fs::write(
+            &path,
+            "not-enough-fields\n\nroot:x:0:0:root:/root:/bin/bash\n",
+        )
+        .unwrap();
 
         let map = parse_id_name_map(path.to_str().unwrap());
         assert_eq!(map.get(&0), Some(&"root".to_string()));

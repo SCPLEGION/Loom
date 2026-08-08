@@ -6,7 +6,7 @@ use gio::prelude::*;
 use gtk::prelude::*;
 use libadwaita as adw;
 
-use crate::core::fs_model::{format_size, FileEntry};
+use crate::core::fs_model::{FileEntry, format_size};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardMode {
@@ -281,8 +281,7 @@ impl AppState {
     /// write it straight back to the database.
     fn apply_sort_for_current_dir(&self) {
         let dir = self.current_dir();
-        let (column, direction) = match self.0.folder_db.as_ref().and_then(|db| db.get_sort(&dir))
-        {
+        let (column, direction) = match self.0.folder_db.as_ref().and_then(|db| db.get_sort(&dir)) {
             Some(state) => (
                 self.column_for(state.column),
                 if state.ascending {
@@ -489,10 +488,16 @@ impl AppState {
         else {
             return;
         };
-        if let Some(undo_action) = action_map.lookup_action("undo").and_downcast::<gio::SimpleAction>() {
+        if let Some(undo_action) = action_map
+            .lookup_action("undo")
+            .and_downcast::<gio::SimpleAction>()
+        {
             undo_action.set_enabled(self.0.undo_stack.can_undo());
         }
-        if let Some(redo_action) = action_map.lookup_action("redo").and_downcast::<gio::SimpleAction>() {
+        if let Some(redo_action) = action_map
+            .lookup_action("redo")
+            .and_downcast::<gio::SimpleAction>()
+        {
             redo_action.set_enabled(self.0.undo_stack.can_redo());
         }
     }
@@ -504,7 +509,8 @@ impl AppState {
             return;
         };
         let description = op.description();
-        let (sender, receiver) = async_channel::unbounded::<Result<crate::core::undo::UndoOp, String>>();
+        let (sender, receiver) =
+            async_channel::unbounded::<Result<crate::core::undo::UndoOp, String>>();
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = crate::core::undo::perform_undo(op).await;
             let _ = sender.send(result).await;
@@ -536,7 +542,8 @@ impl AppState {
             return;
         };
         let description = op.description();
-        let (sender, receiver) = async_channel::unbounded::<Result<crate::core::undo::UndoOp, String>>();
+        let (sender, receiver) =
+            async_channel::unbounded::<Result<crate::core::undo::UndoOp, String>>();
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = crate::core::undo::perform_redo(op).await;
             let _ = sender.send(result).await;
@@ -577,8 +584,15 @@ impl AppState {
     /// but not yet visible to plugins; `reload()`'s `spawn_local`
     /// continuation drains and forwards this buffer as its very last step,
     /// once the store is consistent again.
-    fn queue_plugin_event(&self, kind: crate::plugins::EventKind, payload: crate::plugins::EventPayload) {
-        self.0.pending_plugin_events.borrow_mut().push((kind, payload));
+    fn queue_plugin_event(
+        &self,
+        kind: crate::plugins::EventKind,
+        payload: crate::plugins::EventPayload,
+    ) {
+        self.0
+            .pending_plugin_events
+            .borrow_mut()
+            .push((kind, payload));
     }
 
     /// Drains `pending_plugin_events` and forwards each queued event to
@@ -591,7 +605,12 @@ impl AppState {
     /// enqueues + idle-schedules a drain, so this never invokes a hook
     /// synchronously either.
     fn drain_plugin_events(&self) {
-        let events: Vec<_> = self.0.pending_plugin_events.borrow_mut().drain(..).collect();
+        let events: Vec<_> = self
+            .0
+            .pending_plugin_events
+            .borrow_mut()
+            .drain(..)
+            .collect();
         let Some(manager) = self.plugin_manager() else {
             return;
         };
@@ -606,9 +625,10 @@ impl AppState {
         lb.connect_row_activated(move |_, row| {
             let index = row.index();
             if index >= 0
-                && let Some(bookmark) = state.bookmarks().get(index as usize) {
-                    state.navigate_to(bookmark.path.clone());
-                }
+                && let Some(bookmark) = state.bookmarks().get(index as usize)
+            {
+                state.navigate_to(bookmark.path.clone());
+            }
         });
     }
 
@@ -623,21 +643,32 @@ impl AppState {
             if c.bookmarks.iter().any(|b| b.path == path) {
                 return;
             }
-            let order = c.bookmarks.iter().map(|b| b.order).max().map(|m| m + 1).unwrap_or(0);
-            c.bookmarks.push(crate::core::config::Bookmark { name, path, order });
+            let order = c
+                .bookmarks
+                .iter()
+                .map(|b| b.order)
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0);
+            c.bookmarks
+                .push(crate::core::config::Bookmark { name, path, order });
         });
         self.refresh_bookmarks();
     }
 
     pub fn remove_bookmark(&self, path: &std::path::Path) {
-        self.0.config.update(|c| c.bookmarks.retain(|b| b.path != path));
+        self.0
+            .config
+            .update(|c| c.bookmarks.retain(|b| b.path != path));
         self.refresh_bookmarks();
     }
 
     pub fn move_bookmark(&self, path: &std::path::Path, delta: i32) {
         let sorted = self.bookmarks();
         let len = sorted.len() as i32;
-        let Some(index) = sorted.iter().position(|b| b.path == path) else { return; };
+        let Some(index) = sorted.iter().position(|b| b.path == path) else {
+            return;
+        };
         let target_index = index as i32 + delta;
         if target_index < 0 || target_index >= len {
             return;
@@ -660,7 +691,9 @@ impl AppState {
 
     pub fn refresh_bookmarks(&self) {
         let list_box_opt = self.0.bookmarks_list_box.borrow().clone();
-        let Some(list_box) = list_box_opt else { return; };
+        let Some(list_box) = list_box_opt else {
+            return;
+        };
 
         while let Some(child) = list_box.first_child() {
             list_box.remove(&child);
@@ -743,7 +776,9 @@ impl AppState {
             if index < 0 {
                 return;
             }
-            let Some(path) = state.starred().get(index as usize).cloned() else { return; };
+            let Some(path) = state.starred().get(index as usize).cloned() else {
+                return;
+            };
             // Same dir-vs-file activation split `window.rs`'s file-view
             // `connect_activate` and `ui::recent_dialog` use: a starred
             // folder navigates in, a starred file opens with its default
@@ -789,7 +824,9 @@ impl AppState {
 
     pub fn refresh_starred(&self) {
         let list_box_opt = self.0.starred_list_box.borrow().clone();
-        let Some(list_box) = list_box_opt else { return; };
+        let Some(list_box) = list_box_opt else {
+            return;
+        };
 
         while let Some(child) = list_box.first_child() {
             list_box.remove(&child);
@@ -805,7 +842,11 @@ impl AppState {
                 .margin_bottom(4)
                 .build();
 
-            let icon_name = if path.is_dir() { "folder-symbolic" } else { "text-x-generic-symbolic" };
+            let icon_name = if path.is_dir() {
+                "folder-symbolic"
+            } else {
+                "text-x-generic-symbolic"
+            };
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -860,10 +901,13 @@ impl AppState {
             return;
         }
         if !path.is_dir() {
+            self.0.status_label.set_label(&format!(
+                "Cannot open \"{}\": not a valid directory",
+                path.display()
+            ));
             self.0
-                .status_label
-                .set_label(&format!("Cannot open \"{}\": not a valid directory", path.display()));
-            self.0.address_entry.set_text(&current.display().to_string());
+                .address_entry
+                .set_text(&current.display().to_string());
             return;
         }
         self.0.back_stack.borrow_mut().push(current);
@@ -914,7 +958,9 @@ impl AppState {
         let n = model.n_items();
         for i in 0..n {
             let Some(obj) = model.item(i) else { continue };
-            let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() else { continue };
+            let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() else {
+                continue;
+            };
             let matches = boxed.borrow::<FileEntry>().path == target;
             if matches {
                 model.select_item(i, true);
@@ -968,12 +1014,13 @@ impl AppState {
             for i in 0..selection.size() {
                 let pos = selection.nth(i as u32);
                 if let Some(obj) = model.item(pos)
-                    && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
-                        let entry = boxed.borrow::<FileEntry>();
-                        if !entry.is_dir {
-                            total_size += entry.size;
-                        }
+                    && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
+                {
+                    let entry = boxed.borrow::<FileEntry>();
+                    if !entry.is_dir {
+                        total_size += entry.size;
                     }
+                }
             }
             self.0.status_label.set_label(&format!(
                 "{} of {} selected ({})",
@@ -990,17 +1037,18 @@ impl AppState {
         for i in 0..bitset.size() {
             let pos = bitset.nth(i as u32);
             if let Some(obj) = self.0.selection_model.item(pos)
-                && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>() {
-                    let entry = boxed.borrow::<FileEntry>();
-                    // Synthetic "group by date" header rows are never real
-                    // files - a header must never be treated as a "selected
-                    // path" for delete/rename/copy/properties/etc, even if a
-                    // user somehow manages to click-select one.
-                    if entry.is_group_header {
-                        continue;
-                    }
-                    paths.push(entry.path.clone());
+                && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
+            {
+                let entry = boxed.borrow::<FileEntry>();
+                // Synthetic "group by date" header rows are never real
+                // files - a header must never be treated as a "selected
+                // path" for delete/rename/copy/properties/etc, even if a
+                // user somehow manages to click-select one.
+                if entry.is_group_header {
+                    continue;
                 }
+                paths.push(entry.path.clone());
+            }
         }
         paths
     }
@@ -1137,7 +1185,10 @@ impl AppState {
                     Ok(()) => {
                         let count = undo_targets.len();
                         let pairs = undo_sources.into_iter().zip(undo_targets).collect();
-                        state.0.undo_stack.push(crate::core::undo::UndoOp::Move { pairs });
+                        state
+                            .0
+                            .undo_stack
+                            .push(crate::core::undo::UndoOp::Move { pairs });
                         state.sync_undo_actions();
                         state.show_toast(&format!(
                             "Moved {} item{}",
@@ -1230,7 +1281,9 @@ impl AppState {
                     )
                     .await
                 }
-                ArchiveKind::SevenZ => crate::core::archive::extract_7z(archive_path, dest_dir).await,
+                ArchiveKind::SevenZ => {
+                    crate::core::archive::extract_7z(archive_path, dest_dir).await
+                }
                 ArchiveKind::Rar => crate::core::archive::extract_rar(archive_path, dest_dir).await,
             };
             let _ = sender.send(result).await;
@@ -1273,7 +1326,9 @@ impl AppState {
         let dest_for_task = dest.clone();
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = match format {
-                CompressFormat::Zip => crate::core::archive::create_zip(sources, dest_for_task).await,
+                CompressFormat::Zip => {
+                    crate::core::archive::create_zip(sources, dest_for_task).await
+                }
                 CompressFormat::TarGz => {
                     crate::core::archive::create_tar_gz(sources, dest_for_task).await
                 }
@@ -1305,7 +1360,11 @@ impl AppState {
             return;
         }
         let count = paths.len();
-        let heading = format!("Delete {} item{}?", count, if count == 1 { "" } else { "s" });
+        let heading = format!(
+            "Delete {} item{}?",
+            count,
+            if count == 1 { "" } else { "s" }
+        );
         let body = if permanent {
             "This will permanently delete the selected items. This action cannot be undone."
         } else {
@@ -1314,68 +1373,61 @@ impl AppState {
 
         let state = self.clone();
         let window = self.0.window.borrow().clone();
-        crate::ui::dialogs::confirm(
-            window.as_ref(),
-            &heading,
-            body,
-            "Delete",
-            true,
-            move || {
-                let paths = paths.clone();
-                // Cloned before `RUNTIME.spawn` below moves `paths` - same
-                // reasoning as `paste()`'s `event_sources`: the plugin event
-                // needs its own copy of exactly what was requested, queued
-                // only once the operation actually succeeds.
-                let event_paths = paths.clone();
-                let (sender, receiver) =
-                    async_channel::unbounded::<Result<Option<Vec<trash::TrashItem>>, String>>();
-                crate::core::runtime::RUNTIME.spawn(async move {
-                    let result = if permanent {
-                        crate::core::file_ops::delete_permanently(paths)
-                            .await
-                            .map(|_| None)
-                            .map_err(|e| e.to_string())
-                    } else {
-                        crate::core::file_ops::delete_to_trash(paths)
-                            .await
-                            .map(Some)
-                            .map_err(|e| e.to_string())
-                    };
-                    let _ = sender.send(result).await;
-                });
+        crate::ui::dialogs::confirm(window.as_ref(), &heading, body, "Delete", true, move || {
+            let paths = paths.clone();
+            // Cloned before `RUNTIME.spawn` below moves `paths` - same
+            // reasoning as `paste()`'s `event_sources`: the plugin event
+            // needs its own copy of exactly what was requested, queued
+            // only once the operation actually succeeds.
+            let event_paths = paths.clone();
+            let (sender, receiver) =
+                async_channel::unbounded::<Result<Option<Vec<trash::TrashItem>>, String>>();
+            crate::core::runtime::RUNTIME.spawn(async move {
+                let result = if permanent {
+                    crate::core::file_ops::delete_permanently(paths)
+                        .await
+                        .map(|_| None)
+                        .map_err(|e| e.to_string())
+                } else {
+                    crate::core::file_ops::delete_to_trash(paths)
+                        .await
+                        .map(Some)
+                        .map_err(|e| e.to_string())
+                };
+                let _ = sender.send(result).await;
+            });
 
-                let state = state.clone();
-                glib::MainContext::default().spawn_local(async move {
-                    if let Ok(result) = receiver.recv().await {
-                        match result {
-                            Ok(trashed) => {
-                                state.queue_plugin_event(
-                                    crate::plugins::EventKind::FilesDeleted,
-                                    crate::plugins::EventPayload::Paths(event_paths),
-                                );
-                                if let Some(items) = trashed {
-                                    let count = items.len();
-                                    state
-                                        .0
-                                        .undo_stack
-                                        .push(crate::core::undo::UndoOp::Trash { items });
-                                    state.sync_undo_actions();
-                                    state.show_toast_with_undo(&format!(
-                                        "{} item{} moved to Trash",
-                                        count,
-                                        if count == 1 { "" } else { "s" }
-                                    ));
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("delete failed: {err}");
+            let state = state.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok(result) = receiver.recv().await {
+                    match result {
+                        Ok(trashed) => {
+                            state.queue_plugin_event(
+                                crate::plugins::EventKind::FilesDeleted,
+                                crate::plugins::EventPayload::Paths(event_paths),
+                            );
+                            if let Some(items) = trashed {
+                                let count = items.len();
+                                state
+                                    .0
+                                    .undo_stack
+                                    .push(crate::core::undo::UndoOp::Trash { items });
+                                state.sync_undo_actions();
+                                state.show_toast_with_undo(&format!(
+                                    "{} item{} moved to Trash",
+                                    count,
+                                    if count == 1 { "" } else { "s" }
+                                ));
                             }
                         }
-                        state.reload();
+                        Err(err) => {
+                            eprintln!("delete failed: {err}");
+                        }
                     }
-                });
-            },
-        );
+                    state.reload();
+                }
+            });
+        });
     }
 
     pub fn rename_selected(&self) {
@@ -1553,12 +1605,10 @@ impl AppState {
         let config_extensions = settings.index_config_extensions.clone();
         let max_config_bytes = settings.index_max_config_bytes;
 
-        let (sender, receiver) =
-            async_channel::unbounded::<crate::core::indexer::BuildResult>();
+        let (sender, receiver) = async_channel::unbounded::<crate::core::indexer::BuildResult>();
         crate::core::runtime::RUNTIME.spawn(async move {
             let result =
-                crate::core::indexer::build_index(roots, config_extensions, max_config_bytes)
-                    .await;
+                crate::core::indexer::build_index(roots, config_extensions, max_config_bytes).await;
             let _ = sender.send(result).await;
         });
 
@@ -1605,7 +1655,8 @@ impl AppState {
             })
             .collect();
 
-        let (sender, receiver) = async_channel::unbounded::<Vec<crate::core::indexer::IndexedPath>>();
+        let (sender, receiver) =
+            async_channel::unbounded::<Vec<crate::core::indexer::IndexedPath>>();
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let mut rebuilt: Vec<crate::core::indexer::IndexedPath> = current
@@ -1641,7 +1692,12 @@ impl AppState {
     /// `tokio::task::spawn_blocking` via `RUNTIME`, never directly on the GTK
     /// main thread) and invokes `on_results` with up to `limit` best-scoring
     /// paths once matching completes.
-    pub fn search_quick_open(&self, query: String, limit: usize, on_results: impl Fn(Vec<PathBuf>) + 'static) {
+    pub fn search_quick_open(
+        &self,
+        query: String,
+        limit: usize,
+        on_results: impl Fn(Vec<PathBuf>) + 'static,
+    ) {
         let snapshot = self.0.index.borrow().clone();
 
         let (sender, receiver) = async_channel::unbounded::<Vec<PathBuf>>();
@@ -1684,7 +1740,11 @@ impl AppState {
     /// `IndexDb` queries must stay on the main thread per its own documented
     /// constraint, and small-config-file row counts keep this fast enough to
     /// call directly from a debounced UI callback.
-    pub fn search_config_content(&self, query: &str, limit: usize) -> Vec<crate::core::index_db::ConfigMatch> {
+    pub fn search_config_content(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Vec<crate::core::index_db::ConfigMatch> {
         self.0
             .index_db
             .as_ref()
@@ -1714,10 +1774,9 @@ impl AppState {
         glib::MainContext::default().spawn_local(async move {
             if let Ok(Ok(plan)) = receiver.recv().await {
                 if plan.is_empty() {
-                    state
-                        .0
-                        .status_label
-                        .set_label("Nothing to organize \u{2014} no files match an auto-organize rule.");
+                    state.0.status_label.set_label(
+                        "Nothing to organize \u{2014} no files match an auto-organize rule.",
+                    );
                     return;
                 }
                 let subfolders: std::collections::BTreeSet<String> = plan
@@ -1747,7 +1806,8 @@ impl AppState {
                     move || {
                         let plan = plan.clone();
                         let state_execute = state_confirm.clone();
-                        let (sender2, receiver2) = async_channel::unbounded::<std::io::Result<()>>();
+                        let (sender2, receiver2) =
+                            async_channel::unbounded::<std::io::Result<()>>();
                         crate::core::runtime::RUNTIME.spawn(async move {
                             let result = crate::core::organize::execute_organize(plan).await;
                             let _ = sender2.send(result).await;
@@ -1859,7 +1919,11 @@ impl AppState {
                                 .map(glib::BoxedAnyObject::new)
                                 .collect()
                         } else {
-                            entries.iter().cloned().map(glib::BoxedAnyObject::new).collect()
+                            entries
+                                .iter()
+                                .cloned()
+                                .map(glib::BoxedAnyObject::new)
+                                .collect()
                         };
                     state.0.store.remove_all();
                     state.0.store.extend_from_slice(&objects);
@@ -1927,10 +1991,12 @@ fn build_grouped_rows(entries: &[FileEntry]) -> Vec<FileEntry> {
     rows.sort_by(|a, b| {
         let rank_a = group_bucket_rank(crate::core::fs_model::date_bucket_label(a.modified, now));
         let rank_b = group_bucket_rank(crate::core::fs_model::date_bucket_label(b.modified, now));
-        rank_a.cmp(&rank_b).then_with(|| match b.is_dir.cmp(&a.is_dir) {
-            std::cmp::Ordering::Equal => natord::compare_ignore_case(&a.name, &b.name),
-            other => other,
-        })
+        rank_a
+            .cmp(&rank_b)
+            .then_with(|| match b.is_dir.cmp(&a.is_dir) {
+                std::cmp::Ordering::Equal => natord::compare_ignore_case(&a.name, &b.name),
+                other => other,
+            })
     });
 
     let mut result = Vec::with_capacity(rows.len() + 6);
@@ -2007,7 +2073,7 @@ mod move_guard_tests {
 
 #[cfg(test)]
 mod archive_kind_tests {
-    use super::{archive_dest_and_kind, ArchiveKind};
+    use super::{ArchiveKind, archive_dest_and_kind};
     use std::path::PathBuf;
 
     #[test]

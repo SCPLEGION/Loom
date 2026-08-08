@@ -30,5 +30,11 @@ pub fn build_navigation_bar() -> (gtk::Box, gtk::Button, gtk::Button, gtk::Butto
     nav_box.append(&up_button);
     nav_box.append(&address_entry);
 
-    (nav_box, back_button, forward_button, up_button, address_entry)
+    (
+        nav_box,
+        back_button,
+        forward_button,
+        up_button,
+        address_entry,
+    )
 }

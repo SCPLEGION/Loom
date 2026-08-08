@@ -1,0 +1,786 @@
+# PROJECT_OVERVIEW.md
+
+Szczegółowy, oparty wyłącznie na faktycznej treści kodu (nie na domysłach) opis
+projektu **thunar-ultimate-plugin** — natywnego menedżera plików dla Linuksa.
+Dokument wygenerowany przez przeczytanie `Cargo.toml`, wszystkich 34 plików
+źródłowych `src/**/*.rs`, `docs/comparison.md`, `docs/plugin-api.md`,
+`examples/plugins/demo.lua`, historii commitów oraz uruchomienie `cargo test`.
+Projekt **nie ma pliku README** — ten dokument częściowo wypełnia tę lukę.
+
+---
+
+## 1. Czym jest projekt
+
+To natywny (Rust, skompilowany do binarki, nie Electron/webowy) **menedżer
+plików dla środowisk GTK4/libadwaita na Linuksie**, celowany przede wszystkim
+w Wayland (testy startowe w `docs/comparison.md` wykonywane pod kompozytorem
+`niri`). Application ID: `io.github.scplegion.FileManager`
+(`src/main.rs:20`).
+
+Projekt jawnie pozycjonuje się względem dwóch referencyjnych menedżerów
+plików z ekosystemu GTK — **Thunar** i **Nautilus (GNOME Files)** — i cały
+dokument `docs/comparison.md` jest uczciwym, punkt-po-punkcie porównaniem
+("Ahead of both" / "Roughly at parity" / "Gaps"), łącznie z realnie
+zmierzonym opóźnieniem startu (~377 ms vs ~273 ms Thunar / ~292 ms Nautilus).
+
+**Problem, który rozwiązuje / propozycja wartości:**
+- Thunar nie ma API do skryptowania — tylko zewnętrzne "Custom Actions"
+  (komendy powłoki). Ten projekt dodaje pełny **system pluginów Lua**
+  (`src/plugins/`) z hookami zdarzeń, własnymi kolumnami, wpisami w menu
+  kontekstowym i API plikowym/procesowym — architektura celowo
+  language-agnostic, żeby w przyszłości dołożyć backend JS/Python bez
+  przepisywania reszty aplikacji.
+- Nautilus nie ma wbudowanego podglądu kodu z podświetlaniem składni — ten
+  projekt ma go wbudowanego (`syntect`, do 512 KB, `src/ui/preview_pane.rs`).
+- Thunar wymaga osobnego demona `tumblerd` do miniatur — tu miniatury
+  działają "in-process" przez `gdk_pixbuf` bez dodatkowego procesu.
+- Obydwa konkurenci nie mają jawnie przetestowanej, udokumentowanej ochrony
+  przed "zip bombami" przy rozpakowywaniu archiwów — tu jest to explicite
+  zaimplementowane i przetestowane (`src/core/archive.rs`).
+
+**Target user:** użytkownik desktopowego Linuksa na GTK4/libadwaita
+(zwłaszcza GNOME/Wayland), który chce menedżera plików bardziej
+rozszerzalnego niż Thunar i z wbudowanymi możliwościami (podgląd, indeks,
+sieć) bez doinstalowywania osobnych demonów, jak w Nautilusie.
+
+**Uczciwie udokumentowane ograniczenia** (z `docs/comparison.md`, sekcja
+"Stability under real, varied use"): projekt ma testy automatyczne i był
+"smoke-testowany" przez uruchomienie realnej aplikacji, ale **nie był
+używany jako codzienny driver przez nikogo** — w przeciwieństwie do
+Thunara/Nautilusa, które mają za sobą lata takiego użycia.
+
+---
+
+## 2. Stack technologiczny
+
+Źródło: `Cargo.toml` (edycja Rust 2024). Pełna lista zależności z wersjami
+i uzasadnieniem wyboru (komentarze w `Cargo.toml` są nietypowo szczegółowe —
+każda zależność ma wyjaśnione *dlaczego* akurat ta, a nie inna):
+
+### Język i toolkit UI
+| Zależność | Wersja | Rola |
+|---|---|---|
+| Rust (edition) | 2024 | język |
+| `gtk4` (jako `gtk`) | 0.11.4, feature `v4_22` | toolkit UI, przypięty pod GTK 4.22.4 zainstalowane na maszynie deweloperskiej |
+| `libadwaita` | 0.9.1, feature `v1_9` | widżety adaptacyjne GNOME (`ToolbarView`, `StatusPage`, `AlertDialog`, `PreferencesWindow`), pod libadwaita 1.9.2 |
+| `gio` / `glib` | 0.22.8 | GObject/GIO — akcje, `MainContext`, `VolumeMonitor`, `RecentManager`, `MountOperation` |
+
+### Async runtime
+| Zależność | Wersja | Rola |
+|---|---|---|
+| `tokio` | 1.52.3, features `rt-multi-thread, fs, macros, sync, time, process` | jeden globalny multi-threaded `Runtime` (`src/core/runtime.rs`) dla całego I/O |
+| `futures` | 0.3.32 | pomocnicze combinatory async |
+| `async-channel` | 2.5.0 | most między wynikiem taska tokio a `glib::MainContext` (GTK main loop nie jest Send-friendly) |
+
+### D-Bus / obserwacja systemu plików
+| Zależność | Wersja | Rola |
+|---|---|---|
+| `zbus` | 5.16.0, `default-features = false`, feature `tokio` | D-Bus (UDisks2/NetworkManager — zadeklarowane, ale bezpośrednie użycie D-Bus nie zostało odnalezione w `src/core` poza deklaracją; dyski listowane są przez `lsblk`, nie D-Bus) |
+| `notify` | 8.2.0 | inotify/fs-events |
+| `notify-debouncer-full` | 0.7.0 | dławienie serii zdarzeń (np. w trakcie kopiowania) do jednego odświeżenia UI |
+
+### Trwałość danych
+| Zależność | Wersja | Rola |
+|---|---|---|
+| `rusqlite` | 0.40.1, feature `bundled` (statycznie linkowany SQLite) | dwie osobne bazy: `folder_state.db` (`src/core/folder_db.rs`) i `index.db` (`src/core/index_db.rs`) |
+
+### Wykrywanie typu pliku, sortowanie, fuzzy search
+| Zależność | Wersja | Rola |
+|---|---|---|
+| `infer` | 0.19.0 | sniffing po magic-bytes dla plików bez rozszerzenia |
+| `mime_guess` | 2.0.5 | rozszerzenie → MIME |
+| `natord` | 1.0.9 | sortowanie naturalne ("file2" przed "file10") |
+| `nucleo-matcher` | 0.3.1 | ten sam silnik fuzzy co helix/telescope-fzf-native — napędza Quick Open |
+
+### Podgląd
+| Zależność | Wersja | Rola |
+|---|---|---|
+| `syntect` | 5.3.0 | podświetlanie składni w panelu podglądu |
+| *(brak crate `image`)* | — | dekodowanie miniatur idzie przez `gtk::gdk_pixbuf`/`gdk::Texture` — reużywa systemowe loadery gdk-pixbuf (szersze wsparcie formatów: SVG/WebP/HEIF przez pluginy systemowe) |
+
+### Archiwa (extract + create)
+| Zależność | Wersja | Formaty |
+|---|---|---|
+| `zip` | 8.6.0, `default-features = false`, feature `deflate` | `.zip` (tylko DEFLATE — świadomie bez AES/bzip2/lzma/ppmd/xz/zstd) |
+| `tar` | 0.4.46 | `.tar` (wbudowana ochrona przed path traversal) |
+| `flate2` | 1.1.9 (backend `rust_backend`/miniz_oxide, czysto Rust) | warstwa gzip dla `.tar.gz` |
+| `bzip2` | 0.6.1 (domyślny feature `libbz2-rs-sys`, czysto Rust) | warstwa bzip2 dla `.tar.bz2` |
+| `sevenz-rust2` | 0.21.3 (utrzymywany fork, oryginalny `sevenz-rust` porzucony) | `.7z` |
+| *(brak crate)* | — | `.rar` — obsłużone przez shell-out do systemowego binarnego `unrar` (RAR jest własnościowy/opatentowany, brak wolnej implementacji w Rust) |
+
+### Zgodność z XDG i narzędzia pomocnicze
+| Zależność | Wersja | Rola |
+|---|---|---|
+| `trash` | 5.2.6 | zgodność z XDG Trash spec zamiast trwałego usuwania |
+| `directories` | 6.0.0 | XDG base dirs (config/cache/data) |
+| `chrono` | 0.4.45 | formatowanie/grupowanie dat |
+| `percent-encoding` | 2.3.2 | — |
+| `serde` / `serde_json` | 1.0.228 / 1.0.150 | (de)serializacja configu |
+| `thiserror` | 2.0.18 | typowane błędy w modułach `core/` |
+| `anyhow` | 1.0.103 | propagacja błędów w kleju `ui/`/`main.rs` |
+| `once_cell` | 1.21.4 | leniwe statyki (m.in. `RUNTIME`) |
+| `tracing` / `tracing-subscriber` | 0.1.44 / 0.3.23 | logowanie (`RUST_LOG`) |
+| `mlua` | 0.12.0, features `lua54, vendored` | interpreter Lua 5.4 (vendored — brak zależności od systemowego Lua) dla systemu pluginów |
+
+### Baza danych / infrastruktura
+Brak zewnętrznej bazy danych czy backendu sieciowego — to aplikacja
+desktopowa typu "single binary". Dwie **lokalne, wbudowane** bazy SQLite
+(przez `rusqlite` z `bundled`), żadnego serwera, żadnego Dockera/CI (patrz
+sekcja 9).
+
+### Profil release
+```toml
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+```
+
+---
+
+## 3. Architektura
+
+### 3.1 Trzy warstwy modułów
+
+```
+src/
+├── core/     — logika domenowa. Prawie żaden plik nie importuje GTK
+│              (wyjątek: app_state.rs, który jest z definicji "GTK-aware"
+│              łącznikiem między czystą logiką a UI)
+├── plugins/  — system pluginów, sam podzielony na 2 podwarstwy
+└── ui/       — GTK4/libadwaita: budowanie widżetów, akcje, dialogi
+```
+
+Reguła warstwowania jest **konsekwentnie udokumentowana w komentarzach**
+niemal w każdym pliku `core/`: moduły takie jak `file_ops.rs`, `archive.rs`,
+`fs_model.rs`, `indexer.rs`, `organize.rs`, `custom_actions.rs` to czyste,
+asynchroniczne funkcje Rust bez świadomości GTK — mogłyby teoretycznie
+zasilać dowolny inny UI. Jedynym miejscem, gdzie logika domenowa spotyka się
+z GTK, jest `src/core/app_state.rs`.
+
+### 3.2 `AppState` — centralny obiekt stanu (`src/core/app_state.rs`)
+
+`AppState` to `#[derive(Clone)] struct AppState(Rc<AppStateInner>)` —
+standardowy dla GTK/glib idiom: jeden-wątkowy, klonowalny uchwyt do stanu
+z wewnętrzną mutowalnością przez `RefCell`/`Cell`. `AppStateInner` (~25 pól)
+przechowuje m.in.:
+- historię nawigacji (`back_stack`/`forward_stack`),
+- `gio::ListStore` i `gtk::MultiSelection` widoku plików,
+- schowek (`clipboard: RefCell<Option<(Vec<PathBuf>, ClipboardMode)>>`),
+- stos undo/redo (`UndoStack`),
+- watcher katalogu, indeks fuzzy-search, referencje do dwóch baz SQLite,
+- `plugin_manager: RefCell<Option<Rc<PluginManager>>>`,
+- kolejkę zdarzeń dla pluginów (`pending_plugin_events`).
+
+**Ważne:** każda karta (tab) ma **własną, niezależną instancję `AppState`**
+(patrz 3.4) — nie ma jednego globalnego stanu aplikacji.
+
+### 3.3 Wzorzec mostkowania async → GTK main loop
+
+Powtarzany identycznie w dosłownie każdym miejscu, gdzie trzeba wykonać I/O
+bez blokowania wątku UI (`src/core/runtime.rs` + wzorzec użyty ~12 razy w
+`app_state.rs` i kilkukrotnie w `ui/`):
+
+```rust
+// core/runtime.rs — jeden globalny, leniwie inicjalizowany multi-thread Runtime
+pub static RUNTIME: Lazy<Runtime> = Lazy::new(|| Runtime::new().expect(...));
+
+// wzorzec użycia:
+let (sender, receiver) = async_channel::unbounded::<T>();
+RUNTIME.spawn(async move {
+    let result = some_async_core_fn(...).await;   // np. file_ops::copy_paths
+    let _ = sender.send(result).await;
+});
+glib::MainContext::default().spawn_local(async move {
+    if let Ok(result) = receiver.recv().await {
+        // bezpieczna mutacja widżetów GTK tutaj, na wątku głównym
+    }
+});
+```
+
+Świadome wyjątki od tego wzorca: `FolderDb` i `IndexDb` (SQLite) — operacje
+lokalnej bazy trwają submilisekundowo, więc wołane są **synchronicznie na
+wątku głównym**, nigdy nie przenoszone do `RUNTIME.spawn` (udokumentowane
+wprost jako reguła w komentarzach obu plików). Podobnie `drives.rs`
+(`lsblk -J`, jednorazowe wywołanie przy budowie sidebara) i
+`network_locations.rs` (listowanie już zamontowanych GVfs mounts).
+
+### 3.4 Architektura kart (tabs)
+
+Jedno `adw::ApplicationWindow` zawiera `adw::TabView`. Każda karta ma
+**w pełni niezależny `AppState`** budowany przez `build_tab()`
+(`src/ui/window.rs`) — własną historię, zaznaczenie, watcher. Akcje `win.*`
+są rejestrowane w `gio::SimpleActionGroup` osadzonej na korzeniu widżetu
+danej karty (nie na współdzielonym oknie), więc która karta ma fokus,
+decyduje które `win.*` odpali. Wyjątek: `app.new-tab`/`app.close-tab` są
+zarejestrowane na `adw::Application`, bo muszą działać niezależnie od
+fokusu.
+
+Do powiązania `AppState` z konkretną `adw::TabPage` (żeby np. "nowa karta"
+wiedziała, w jakim katalogu jest *aktualnie wybrana* karta) użyto GObject
+qdata: `unsafe { page.set_data("app-state", state) }` /
+`page.data::<AppState>("app-state")` — zamiast osobnej mapy `TabPage → AppState`.
+
+**Znane ograniczenie v1** (udokumentowane w kodzie): system pluginów,
+kolumny wtyczek i event `Startup` są ładowane tylko dla `is_first_tab ==
+true` — plugin działa efektywnie tylko w pierwszej karcie okna.
+
+### 3.5 System pluginów — trzy podwarstwy
+
+```
+AppState  <-->  PluginApi (fasada Rust)  <-->  PluginRegistry (co plugin MOŻE zrobić)
+                                                    ^
+                                     LuaBackend (most mlua: JAK Lua to woła)
+```
+
+- **`src/plugins/registry.rs`** — warstwa *language-agnostic*. Definiuje
+  `PluginRegistry`, `PluginApi`, `PluginInfo`, `EventKind`/`EventPayload`,
+  `HookReg`, `MenuActionReg`, `MenuContext`, `ColumnReg`. Callbacki to
+  `Box<dyn Fn(...)>` — zero wiedzy o mlua.
+- **`src/plugins/lua_backend.rs`** — **jedyny plik importujący `mlua`**.
+  Ładuje plik `.lua`, buduje tabelę `api` (funkcje domknięte nad klonem
+  `PluginApi`), opakowuje Lua `Function` w `Box<dyn Fn>`.
+- **`src/plugins/mod.rs`** — trait `ScriptBackend` (szew, w który wpięłoby
+  się przyszłe zaplecze JS/Python) + `PluginManager` (właściciel rejestru
+  i listy backendów, steruje discovery/loadingiem `*.lua` przy starcie).
+
+**Bezpieczeństwo reentrancji (kluczowy mechanizm):** `PluginRegistry::emit()`
+**nigdy** nie wywołuje hooka bezpośrednio — tylko wrzuca `(EventKind,
+EventPayload)` do kolejki i planuje odtworzenie (`drain`) przez
+`glib::source::idle_add_local_once`. Hooki więc uruchamiają się dopiero na
+kolejnym obrocie pętli głównej GTK, z zerem otwartych pożyczek `RefCell`.
+Limit `MAX_EVENTS_PER_DRAIN = 64` na jeden przebieg (chroni przed
+nieskończonym ping-pongiem nawigacji A→B→A między dwoma hookami — po
+przekroczeniu limitu planowany jest kolejny drain zamiast zapętlenia wątku
+głównego). Każdy hook ma własny licznik błędów (`error_count`) i po
+`MAX_CONSECUTIVE_HOOK_ERRORS = 5` błędach z rzędu jest automatycznie
+wyłączany — inne hooki/pluginy działają dalej bez przerwy.
+
+Pełny opis eventów, API Lua i systemu kolumn/menu — patrz sekcja 6.2.
+
+### 3.6 Inne istotne wzorce projektowe
+
+- **Zapobieganie migotaniu (flicker-fix) w `reload()`:** `AppState`
+  porównuje posortowany snapshot poprzednich wpisów (`last_entries`) +
+  `last_group_by`/`last_compact_view` z nowym stanem katalogu — jeśli nic
+  się nie zmieniło (typowo: odświeżenie wywołane przez watcher, a nie realną
+  zmianę), `gio::ListStore` **nie jest niszczony i odbudowywany**
+  (`store.remove_all()`), tylko pomijany.
+- **"Group by date" jako czysta transformacja wyświetlania**
+  (`build_grouped_rows`): wstawia syntetyczne wiersze-nagłówki
+  (`FileEntry.is_group_header = true`) tylko do widoku, nie dotykając
+  `last_entries` ani indeksu.
+- **Ochrona przed zip-bombami** w `archive.rs`: `MAX_ENTRY_BYTES = 4 GiB`,
+  `MAX_TOTAL_BYTES = 16 GiB`. Trójwarstwowa obrona: (1) sprawdzenie
+  zadeklarowanego rozmiaru wpisu z góry, (2) twardy limit `Read::take` na
+  faktycznie zapisane bajty (obrona przed skłamanym zadeklarowanym
+  rozmiarem — częściowy plik jest kasowany, wpis pomijany), (3) narastający
+  licznik całkowitych bajtów w całym archiwum — jego przekroczenie
+  **przerywa całą ekstrakcję z błędem** (w przeciwieństwie do pojedynczego
+  zbyt dużego wpisu, który jest tylko pomijany). Dotyczy zip/tar/7z —
+  **nie** `.rar` (proces `unrar` sam kontroluje ekstrakcję, brak hooka
+  per-wpis — udokumentowana, świadoma luka).
+- **Bezpieczne budowanie komend powłoki** (`custom_actions.rs`):
+  podstawianie `%f`/`%d` z cytowaniem POSIX (`'` → `'\''`) — jawnie
+  przetestowana odporność na wstrzyknięcie powłoki przez złośliwą nazwę
+  pliku.
+- **Skanowanie iteracyjne, nie rekurencyjne:** `indexer.rs` i
+  `file_ops::set_permissions_recursive` używają jawnego stosu roboczego
+  zamiast rekurencji, żeby uniknąć przepełnienia stosu na głębokich
+  drzewach katalogów; symlinki są wykrywane przez `entry.file_type()` (bez
+  dodatkowego syscalla) i pomijane, żeby uniknąć nieskończonej pętli na
+  cyklu symlinków.
+- **Optymalizacja wydajności indeksera** (`indexer.rs`, opisana wprost w
+  komentarzu wraz z benchmarkiem): odłożenie wywołania `entry.metadata()`
+  tylko do tych <4% wpisów, które pasują rozszerzeniem do listy plików
+  config-podobnych, dało **3.5× przyspieszenie** (7.13 s → 2.04 s,
+  195 754 → 684 566 ścieżek/s) na realnym katalogu domowym z ~1.4 mln
+  plików.
+
+---
+
+## 4. Struktura katalogów
+
+```
+thunar-ultimate-plugin/
+├── Cargo.toml, Cargo.lock       — manifest i lockfile
+├── CLAUDE.md                    — pusty plik (brak instrukcji projektowych)
+├── docs/
+│   ├── comparison.md            — szczere porównanie funkcji vs Thunar/Nautilus,
+│   │                               zmierzone opóźnienie startu, sekcja "Gaps"
+│   └── plugin-api.md            — dokumentacja API dla autorów pluginów Lua
+├── examples/
+│   └── plugins/
+│       └── demo.lua             — przykładowy plugin (34 linie)
+└── src/
+    ├── main.rs                  — punkt wejścia: adw::Application, parsowanie argv
+    │
+    ├── core/                    — logika domenowa (prawie bez GTK)
+    │   ├── mod.rs                    — deklaracje 17 podmodułów
+    │   ├── app_state.rs   (2099 linii) — centralny AppState, cały klej UI↔logika
+    │   ├── archive.rs      (852 linie) — extract/create: zip/tar(.gz/.bz2)/7z/rar
+    │   ├── file_ops.rs     (364 linie) — prymitywy fs: create/rename/chmod/trash/cp/mv
+    │   ├── undo.rs         (377 linii) — stos undo/redo i wykonywanie operacji odwrotnych
+    │   ├── config.rs       (261 linii) — Settings/Config + ConfigStore (JSON na dysku)
+    │   ├── folder_db.rs    (245 linii) — SQLite: zapamiętany sort/group per folder
+    │   ├── indexer.rs      (227 linii) — budowa indeksu quick-open + treści configów
+    │   ├── index_db.rs     (170 linii) — SQLite: treść plików config-podobnych
+    │   ├── fs_model.rs     (134 linie) — FileEntry + skanowanie katalogu
+    │   ├── custom_actions.rs(105 linii)— Custom Actions (%f/%d, bezpieczne cytowanie)
+    │   ├── drives.rs        (98 linii) — lista zamontowanych dysków (lsblk -J)
+    │   ├── network_locations.rs(93)    — listowanie zamontowań GVfs (smb/sftp/ftp/dav)
+    │   ├── unix_users.rs    (97 linii) — uid/gid → nazwa (parsowanie /etc/passwd,/group)
+    │   ├── organize.rs      (84 linie) — "Organize now": plan + wykonanie wg reguł
+    │   ├── categorize.rs    (43 linie) — dopasowanie pliku do CategoryRule
+    │   ├── watcher.rs       (38 linii) — wrapper notify_debouncer_full
+    │   └── runtime.rs        (8 linii) — globalny tokio::Runtime (RUNTIME)
+    │
+    ├── plugins/                 — system pluginów Lua
+    │   ├── mod.rs          (136 linii) — trait ScriptBackend, PluginManager (discovery/load)
+    │   ├── registry.rs     (640 linii) — warstwa language-agnostic: rejestr + PluginApi
+    │   └── lua_backend.rs  (436 linii) — jedyny plik importujący mlua; tabela `api`
+    │
+    └── ui/                      — GTK4/libadwaita
+        ├── mod.rs                    — deklaracje 15 podmodułów
+        ├── window.rs       (946 linii) — główne okno, taby, WSZYSTKIE akcje win.*/app.*
+        ├── file_view.rs    (863 linie) — ColumnView/GridView, kolumny, DnD, miniatury
+        ├── settings_dialog.rs(529)     — adw::PreferencesWindow (4 strony ustawień)
+        ├── bulk_rename_dialog.rs(443)  — masowa zmiana nazw (find/replace, numeracja)
+        ├── sidebar.rs      (310 linii) — Places/Drives/Network/Trash/Recent/Starred/Bookmarks
+        ├── quick_open.rs   (283 linie) — Ctrl+K: fuzzy search ścieżek + treści configów
+        ├── category_rule_dialog.rs(272)— formularz edycji jednej CategoryRule
+        ├── preview_pane.rs (268 linii) — panel podglądu (syntect / obraz / pusty)
+        ├── properties_dialog.rs(263)   — właściwości pliku + edytor chmod
+        ├── connect_server_dialog.rs(251)— "Connect to Server" (GVfs mount)
+        ├── recent_dialog.rs(241 linii) — dialog "Recent" (gtk::RecentManager)
+        ├── trash_dialog.rs (239 linii) — dialog kosza (restore/delete/empty)
+        ├── custom_action_dialog.rs(174)— formularz edycji jednej CustomAction
+        ├── open_with_dialog.rs(104)    — picker "Otwórz za pomocą"
+        ├── dialogs.rs       (73 linie) — generyczne prompt_text/confirm (adw::AlertDialog)
+        └── toolbar.rs       (34 linie) — pasek nawigacji (wstecz/dalej/góra + adres)
+```
+
+Razem: **11 882 linie Rust** w `src/` (34 pliki), zliczone `wc -l`.
+Katalog `graphify-out/` obecny w repo to artefakt narzędzia do budowy grafu
+wiedzy (`/graphify`) użytego do analizy tego repo — **nie jest częścią
+aplikacji**.
+
+---
+
+## 5. Lista featurów
+
+Pogrupowane funkcjonalnie, z odniesieniem do plików implementujących.
+Źródło: bezpośrednia lektura kodu + `docs/comparison.md` (które samo jest
+wynikiem realnego audytu funkcji, nie marketingu).
+
+### 5.1 Nawigacja i karty
+- Wiele kart (`adw::TabView`/`adw::TabBar`), każda z niezależnym stanem;
+  nowa karta otwiera się w katalogu *aktualnie wybranej* karty, nie zawsze
+  w Home — `src/ui/window.rs` (`build_window`, `build_tab`), `app.new-tab`.
+- Historia wstecz/dalej/w górę, pasek adresu — `src/ui/toolbar.rs`,
+  `AppState::go_back/go_forward/go_up/navigate_to`.
+- Zakładki (Bookmarks) — folder-only, z porządkiem i przenoszeniem —
+  `AppState::add_bookmark/remove_bookmark/move_bookmark`, `core/config.rs`
+  (`Bookmark`).
+
+### 5.2 Widok plików
+- Widok listy (`gtk::ColumnView`) i siatki/ikon (`gtk::GridView`)
+  współdzielące jeden `gio::ListStore`/`gtk::MultiSelection` —
+  `src/ui/file_view.rs::build_file_view`.
+- Opcjonalne kolumny Type/Permissions/Owner/Group (View → Columns),
+  natywne przeciąganie nagłówków do zmiany kolejności
+  (`column_view.set_reorderable(true)`) — `file_view.rs`, `window.rs`.
+- Sortowanie po Name/Size/Modified z pamięcią per-folder w SQLite
+  (`folder_db.rs`), grupowanie "wg daty" jako czysta transformacja
+  wyświetlania.
+- Widok kompaktowy (globalny toggle wysokości wiersza/ikon) —
+  `Settings.compact_view`.
+- Rzeczywiste miniatury obrazów bez osobnego demona (`gdk_pixbuf`,
+  cache po ścieżce+rozmiarze+mtime) — `file_view.rs::image_thumbnail`.
+- Drag-and-drop: wyciąganie plików do innych aplikacji, upuszczanie na
+  folder/tło jako przenoszenie — `gtk::DragSource`/`gtk::DropTarget` w
+  `file_view.rs`, `AppState::move_paths_into`.
+
+### 5.3 Operacje na plikach + undo/redo
+- Kopiuj/wytnij/wklej, nowy folder, zmiana nazwy, usuń do kosza / usuń
+  trwale — `core/file_ops.rs`, `AppState` (metody `paste`, `rename_selected`,
+  `delete_selected`, `create_new_folder`).
+- **Undo/redo** z inline toastem "Undo" po skasowaniu, stos operacji
+  odwrotnych z limitem 50 wpisów, operacje złożone (`UndoOp::Batch`)
+  cofane/ponawiane jako jeden krok — `core/undo.rs`, `AppState::undo/redo`.
+- Masowa zmiana nazw (Find & Replace lub numeracja sekwencyjna z podglądem
+  na żywo), wykonywana jako jeden undoable batch —
+  `src/ui/bulk_rename_dialog.rs`, `AppState::bulk_rename`.
+- Edycja uprawnień (właściciel/grupa/inni × read/write/execute) z opcją
+  rekursywnego zastosowania dla katalogów (chmod **bez** wsparcia undo,
+  świadoma decyzja) — `src/ui/properties_dialog.rs`,
+  `file_ops::set_permissions_recursive` (iteracyjnie, nigdy nie podąża za
+  symlinkami).
+
+### 5.4 Archiwa
+- **Rozpakowanie**: `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz`/
+  `.tbz2`, `.7z`, `.rar` (przez systemowy `unrar`) —
+  `core/archive.rs::extract_zip/extract_tar/extract_7z/extract_rar`.
+- **Kompresja**: `.zip`, `.tar.gz`, `.7z` (wybór formatu przy kompresji w
+  menu) — `core/archive.rs::create_zip/create_tar_gz/create_7z`,
+  `AppState::compress_selected(format: CompressFormat)`. Brak kompresji do
+  `.rar` — brak wolnego kodera, trwała, udokumentowana luka.
+- Ochrona przed zip-bombami (limity per-wpis i całościowe) dla
+  zip/tar/7z — patrz sekcja 3.6.
+
+### 5.5 Wyszukiwanie i indeksowanie
+- **Quick Open** (Ctrl+K): fuzzy search ścieżek (`nucleo-matcher`) +
+  wyszukiwanie treści w plikach config-podobnych (SQLite `LIKE`), z
+  debounce 150 ms — `src/ui/quick_open.rs`, `AppState::search_quick_open`,
+  `core/index_db.rs::search_content`.
+- Indeks budowany w tle, iteracyjnie (nie rekurencyjnie), pomijający
+  symlinki — `core/indexer.rs::build_index`. Zmierzona przepustowość:
+  **~685 tys. ścieżek/s** na realnym katalogu domowym 1.4 mln plików /
+  197 GB (`bench_build_index_against_home`, uruchamiany ręcznie).
+
+### 5.6 Kategoryzacja i organizacja
+- Reguły kategorii (dopasowanie po rozszerzeniu lub prefiksie MIME, kolor,
+  ikona, docelowy podkatalog) — `core/config.rs` (`CategoryRule`,
+  `MatchKind`), edytowane przez `src/ui/category_rule_dialog.rs`.
+- "Organize now" — planuje i wykonuje przeniesienie plików do podkatalogów
+  wg reguł, wywoływane **wyłącznie ręcznie** (nigdy automatycznie w tle) —
+  `core/organize.rs::plan_organize/execute_organize`,
+  `AppState::organize_now`. Znana luka: brak UI rozwiązywania konfliktów —
+  plik którego cel już istnieje jest po prostu pomijany.
+
+### 5.7 Custom Actions
+- Definiowane przez użytkownika wpisy menu kontekstowego uruchamiające
+  komendę powłoki z placeholderami `%f`/`%d`, bezpiecznie cytowane
+  (POSIX single-quote escaping) — `core/custom_actions.rs`,
+  `src/ui/custom_action_dialog.rs`.
+
+### 5.8 Kosz (Trash)
+- Lista, przywracanie, trwałe usuwanie pojedynczych wpisów, opróżnianie
+  całego kosza — `core/file_ops.rs` (`list_trash`, `restore_from_trash`,
+  `purge_trash_items`, `empty_trash`), `src/ui/trash_dialog.rs`.
+
+### 5.9 Lokalizacje sieciowe (GVfs)
+- "Connect to Server" (`smb://`, `sftp://`/`ssh://`, `ftp://`/`ftps://`,
+  `dav://`/`davs://`) przez `gio::File::mount_enclosing_volume_future` +
+  natywny `gtk::MountOperation` (dialog logowania bez własnego UI) —
+  `src/ui/connect_server_dialog.rs`.
+- Zamontowane udziały pojawiają się w sidebarze i przeglądane są jak
+  zwykły lokalny folder — GVfs eksponuje każdy mount jako realną ścieżkę
+  przez `gvfsd-fuse`, więc `std::fs`-owa warstwa skanowania/operacji nie
+  wymaga osobnej ścieżki kodu URI — `core/network_locations.rs`.
+- Pamięć ostatnich 8 adresów, jedno kliknięcie do ponownego połączenia —
+  `Settings.network_history`, `connect_server_dialog::record_network_history`.
+
+### 5.10 Recent / Starred
+- **Recent**: dialog czytający współdzielony freedesktop.org
+  `gtk::RecentManager` (`~/.local/share/recently-used.xbel` — ten sam plik,
+  z którego korzysta każda aplikacja GTK/Qt w systemie, nie lista
+  utrzymywana lokalnie przez tę aplikację) — `src/ui/recent_dialog.rs`.
+- **Starred**: indywidualne oznaczanie plików i folderów jako ulubione
+  (w przeciwieństwie do Bookmarks, które są tylko dla folderów), trwałe w
+  `Config.starred`, własna sekcja w sidebarze —
+  `AppState::toggle_starred/remove_starred`, `core/config.rs`.
+
+### 5.11 Ustawienia
+- `adw::PreferencesWindow` z 4 stronami: Categorization (CRUD reguł),
+  Custom Actions (CRUD), General (debounce watchera, sortowanie domyślne,
+  ustawienia indeksowania), Plugins (włącz/wyłącz, wyświetlanie błędów
+  ładowania) — `src/ui/settings_dialog.rs`.
+
+### 5.12 System pluginów Lua
+Pełny opis architektury w sekcji 3.5, pełne API w sekcji 6.2. W skrócie:
+- Zdarzenia (`api.on`): `startup`, `dir-changed`, `files-deleted`,
+  `files-pasted`, `file-renamed`.
+- Wpisy w menu kontekstowym (`api.add_menu_action`).
+- Własne kolumny widoku listy (`api.add_column`), z cache'owaniem wartości
+  per (kolumna, ścieżka).
+- API plikowe/procesowe: `read_file`/`write_file` (limit 1 MiB),
+  `spawn` (asynchroniczne uruchomienie procesu), `confirm`/`prompt`
+  (natywne dialogi), `navigate`/`refresh`/`current_dir`/`selected_paths`,
+  `log`.
+- Autoloading z `~/.config/FileManager/plugins/*.lua` przy starcie,
+  włączanie/wyłączanie z Ustawień (efekt po restarcie).
+
+---
+
+## 6. API / interfejs
+
+To aplikacja desktopowa GUI — **nie ma REST/HTTP API**. "Interfejsem" są:
+argument CLI, akcje GTK (`gio::SimpleAction`) i API pluginów Lua.
+
+### 6.1 CLI / punkt wejścia (`src/main.rs`)
+```
+filemanager [ŚCIEŻKA]
+```
+Jedyny opcjonalny argument pozycyjny — katalog startowy (domyślnie: katalog
+domowy użytkownika przez `directories::BaseDirs`). `main()` woła
+`app.run_with_args(&[])`, więc GApplication nie próbuje samo interpretować
+argv — parsowanie robione ręcznie przez `std::env::args()`. Zmienna
+środowiskowa `RUST_LOG` steruje poziomem logów (`tracing_subscriber`).
+
+### 6.2 Akcje GTK (skonsolidowana lista z `src/ui/window.rs`)
+
+**`app.*`** (na `adw::Application`, identyczne niezależnie od fokusu karty):
+| Akcja | Skrót | Opis |
+|---|---|---|
+| `app.new-tab` | `Ctrl+T` | nowa karta w katalogu aktualnie wybranej karty |
+| `app.close-tab` | `Ctrl+W` | zamyka kartę (odmawia dla ostatniej) |
+
+**`win.*`** (per-karta, `SimpleActionGroup` na korzeniu widżetu karty):
+| Akcja | Skrót | Opis |
+|---|---|---|
+| `win.new-folder` | `Ctrl+Shift+N` | nowy folder |
+| `win.rename` | `F2` | zmiana nazwy |
+| `win.bulk-rename` | `Ctrl+F2` | masowa zmiana nazw |
+| `win.delete` | `Delete` | do kosza |
+| `win.delete-permanent` | `Shift+Delete` | trwałe usunięcie |
+| `win.copy` / `win.cut` / `win.paste` | `Ctrl+C`/`X`/`V` | schowek |
+| `win.undo` / `win.redo` | `Ctrl+Z` / `Ctrl+Shift+Z`,`Ctrl+Y` | cofnij/ponów |
+| `win.select-all` / `win.clear-selection` | `Ctrl+A` / `Escape` | zaznaczenie |
+| `win.open` / `win.open-with` | — | otwórz / otwórz za pomocą |
+| `win.refresh` | `F5` | odśwież |
+| `win.properties` | `Alt+Return` | właściwości |
+| `win.add-bookmark` | `Ctrl+D` | dodaj zakładkę |
+| `win.toggle-starred` | — | oznacz/odznacz jako ulubione |
+| `win.group-by` (stateful string: `none`/`date`) | — | grupowanie |
+| `win.view-mode` (stateful string: `list`/`grid`) | — | tryb widoku |
+| `win.compact-view` (stateful bool) | — | widok kompaktowy |
+| `win.show-preview` (stateful bool) | — | panel podglądu |
+| `win.col-type/permissions/owner/group` (stateful bool ×4) | — | opcjonalne kolumny |
+| `win.open-settings` | `Ctrl+,` | ustawienia |
+| `win.connect-to-server` | — | GVfs mount |
+| `win.organize-now` | — | uruchom Organize |
+| `win.extract-archive` | — | rozpakuj zaznaczone archiwum |
+| `win.compress` (parametr string: `zip`/`targz`/`7z`) | — | kompresja |
+| `win.quick-open` | `Ctrl+K` | fuzzy search |
+| `win.custom-action` (parametr UINT64 = id) | — | uruchom Custom Action |
+| `win.plugin-action` (parametr string = id pluginu.n) | — | **tylko pierwsza karta**: dispatcher akcji z pluginów |
+
+### 6.3 Publiczne API `core/` (wybrane, kluczowe dla integracji)
+Pełna lista sygnatur — patrz sekcja 4/kod źródłowy; najważniejsze punkty
+wejścia z perspektywy warstwy `ui/`:
+- `AppState::new(...) -> Self` — konstruktor (14 parametrów,
+  `#[allow(clippy::too_many_arguments)]`).
+- `AppState::{navigate_to, go_back, go_forward, go_up, current_dir,
+  selected_paths, refresh}` — nawigacja.
+- `AppState::{paste, move_paths_into, create_new_folder, delete_selected,
+  rename_selected, bulk_rename}` — operacje na plikach.
+- `AppState::{undo, redo, sync_undo_actions}` — undo/redo.
+- `AppState::{extract_selected_archive, compress_selected}` — archiwa.
+- `AppState::{search_quick_open, search_config_content, build_index_now}`
+  — wyszukiwanie/indeksowanie.
+- `AppState::{organize_now}` — organizacja.
+- `core::file_ops::*` — prymitywy fs (patrz sekcja 4, pełna lista funkcji
+  w raporcie z lektury kodu).
+- `core::archive::{extract_zip, extract_tar, extract_7z, extract_rar,
+  create_zip, create_tar_gz, create_7z}`.
+
+### 6.4 Lua Plugin API (`api.*`, patrz `docs/plugin-api.md`, zweryfikowane
+### względem `src/plugins/lua_backend.rs`)
+
+Kontrakt pliku pluginu — musi zwrócić (`return`) tabelę:
+```lua
+return {
+  name = "...", version = "...", description = "...",
+  setup = function(api) ... end,   -- wymagane, reszta opcjonalna
+}
+```
+
+| Funkcja | Opis |
+|---|---|
+| `api.log(message)` | log przez `tracing` |
+| `api.current_dir()` | bieżący katalog |
+| `api.selected_paths()` | zaznaczone ścieżki |
+| `api.navigate(path)` | nawigacja |
+| `api.refresh()` | odświeżenie widoku |
+| `api.on(event_name, fn)` | rejestracja hooka: `"startup"`, `"dir-changed"`, `"files-deleted"`, `"files-pasted"`, `"file-renamed"` |
+| `api.add_menu_action(label, fn)` | wpis w menu kontekstowym; `fn(ctx)` z `ctx.selected`/`ctx.dir` |
+| `api.add_column(title, fn)` | własna kolumna; `fn(path) -> string`, musi być tania (wołana synchronicznie na każdy widoczny wiersz) |
+| `api.confirm(heading, body, fn)` | natywny dialog potwierdzenia |
+| `api.prompt(heading, initial, fn)` | natywny dialog z polem tekstowym |
+| `api.read_file(path) -> contents \| nil, err` | odczyt, limit 1 MiB |
+| `api.write_file(path, contents) -> true \| nil, err` | zapis synchroniczny |
+| `api.spawn(program, args_table, fn)` | asynchroniczne uruchomienie procesu; `fn(code, stdout, stderr)` |
+
+Rejestracja hooków/akcji menu/kolumn musi nastąpić **synchronicznie
+wewnątrz `setup()`** — snapshot jest brany raz, zaraz po załadowaniu
+wszystkich pluginów.
+
+**Zawartość błędów jest w pełni izolowana**: błąd składni, brak `setup`,
+błąd w `setup()`, powtarzający się błąd hooka (5× z rzędu → auto-wyłączenie
+hooka) — nic z tego nie crashuje aplikacji ani nie blokuje innych pluginów;
+panika Rust wewnątrz zamknięcia `create_function` jest konwertowana przez
+`mlua` na błąd Lua przed odwinięciem stosu.
+
+Weryfikacja zgodności dokumentacji z kodem: **`docs/plugin-api.md` jest w
+pełni zgodny z implementacją** — jedyna zauważona rozbieżność to
+`examples/plugins/demo.lua`, który mimo komentarza "exercising every
+capability" **nie** demonstruje `api.prompt`, `api.read_file`,
+`api.write_file`, `api.refresh`, `api.navigate` ani eventów `startup`/
+`files-pasted`.
+
+---
+
+## 7. Konfiguracja
+
+### 7.1 Pliki na dysku (przez `directories::ProjectDirs::from("io.github.scplegion", "", "FileManager")`)
+| Plik/katalog | Lokalizacja (Linux) | Zawartość |
+|---|---|---|
+| `config.json` | `~/.config/FileManager/config.json` | `Config` (patrz niżej), zapis atomowy przez `.tmp` + `rename` |
+| `plugins/*.lua` | `~/.config/FileManager/plugins/` | pliki pluginów, autoload przy starcie |
+| `folder_state.db` | `~/.local/share/FileManager/folder_state.db` | zapamiętany sort/group per folder |
+| `index.db` | `~/.local/share/FileManager/index.db` | treść zaindeksowanych plików config-podobnych |
+
+### 7.2 Struktura `Config` (`src/core/config.rs`)
+```rust
+pub struct Config {
+    version: u32,
+    bookmarks: Vec<Bookmark>,             // { name, path, order }
+    category_rules: Vec<CategoryRule>,    // { match_kind, color, icon, target_subfolder, ... }
+    settings: Settings,
+    next_rule_id: u64,
+    custom_actions: Vec<CustomAction>,    // { name, command, enabled, order }
+    next_custom_action_id: u64,
+    starred: Vec<PathBuf>,
+}
+
+pub struct Settings {
+    watcher_debounce_ms: u64,             // domyślnie 500
+    use_smart_default_sort: bool,         // domyślnie true
+    index_roots: Vec<PathBuf>,            // domyślnie: katalog domowy
+    index_config_extensions: Vec<String>, // domyślnie: json,toml,yaml,yml,ini,conf,cfg,env
+    index_max_config_bytes: u64,          // domyślnie 131072 (128 KiB)
+    compact_view: bool,                   // domyślnie false
+    disabled_plugins: Vec<String>,
+    visible_columns: Vec<String>,         // "type"/"permissions"/"owner"/"group"
+    network_history: Vec<String>,         // max 8, najnowszy pierwszy
+}
+```
+Każde pole dodane po pierwszym wydaniu ma jawnie udokumentowane
+`#[serde(default)]` — bez tego stare pliki `config.json` (bez tego pola)
+przestałyby się parsować i cichcem resetowały bookmarki/reguły do
+domyślnych. To świadomy, wielokrotnie powtarzany wzorzec w tym pliku.
+
+### 7.3 Zmienne środowiskowe
+- `RUST_LOG` — poziom logowania `tracing` (np. `RUST_LOG=info`). Bez
+  wywołania `tracing_subscriber::fmt::init()` w `main.rs` (pierwsza linia
+  `main()`) każde wywołanie `tracing::info!/warn!/error!` w całej aplikacji
+  (włącznie z systemem pluginów) byłoby ciche.
+
+### 7.4 Flagi CLI
+Brak flag — jedyny argument to opcjonalna ścieżka startowa (sekcja 6.1).
+
+---
+
+## 8. Jak uruchomić
+
+### 8.1 Wymagania systemowe
+- Rust (edycja 2024 — świeży toolchain).
+- Zainstalowane w systemie: GTK 4.22+ i libadwaita 1.9+ (deweloperskie
+  wersje aplikacji były przypięte pod dokładnie te wersje, patrz komentarz
+  w `Cargo.toml`) — biblioteki systemowe, nie Rust crates.
+- Opcjonalnie: binarka `unrar` w `$PATH` — bez niej rozpakowywanie `.rar`
+  zwróci czytelny błąd (funkcja działa, tylko brakuje zewnętrznego
+  narzędzia).
+- SQLite **nie jest wymagane systemowo** — `rusqlite` z feature `bundled`
+  linkuje statycznie.
+- Lua **nie jest wymagane systemowo** — `mlua` z feature `vendored`.
+
+### 8.2 Build / uruchomienie
+```bash
+cargo build              # debug
+cargo build --release    # release (LTO, codegen-units=1, strip)
+cargo run                # uruchamia z katalogiem domowym jako startowym
+cargo run -- /jakas/sciezka   # z konkretnym katalogiem startowym
+RUST_LOG=info cargo run  # z logami
+```
+Binarka wynikowa: `filemanager` (`[[bin]] name = "filemanager"`,
+`path = "src/main.rs"`).
+
+### 8.3 Testy
+```bash
+cargo test                # 69 passed, 0 failed, 3 ignored (stan na dzień analizy)
+```
+Trzy testy są **świadomie `#[ignore]`d** (nie wchodzą w domyślny przebieg):
+```bash
+# benchmark realnego katalogu domowego (indexer.rs) — może potrwać
+cargo test --bin filemanager -- --ignored --nocapture bench_build_index_against_home
+
+# realny round-trip przez systemowy kosz (file_ops.rs)
+cargo test --bin filemanager -- --ignored trash_round_trip
+
+# realne montowanie sieciowe przez GVfs (network_locations.rs), dotyka ftp.gnu.org
+cargo test -- --ignored network_locations
+```
+Testy są rozproszone po 12 plikach (`#[cfg(test)]` w: `app_state.rs`,
+`archive.rs`, `file_ops.rs`, `undo.rs`, `indexer.rs`, `custom_actions.rs`,
+`unix_users.rs`, `network_locations.rs`, `ui/bulk_rename_dialog.rs`,
+`ui/connect_server_dialog.rs`, `ui/preview_pane.rs`, `ui/recent_dialog.rs`).
+Testy w `ui/` są w większości testami czystej logiki pomocniczej (np.
+`compute_new_names`, `record_network_history`, `highlight_text`), nie
+testami widżetów GTK — jedyny wyjątek to `recent_dialog.rs`, który
+faktycznie inicjalizuje GTK i czyta prawdziwy `recently-used.xbel`
+(z bezpiecznym self-skipem w środowisku headless, nie `#[ignore]`).
+
+### 8.4 Deploy
+Brak zdefiniowanego procesu deploy/pakowania (brak `.desktop` file,
+brak Flatpak manifestu, brak `.deb`/`.rpm` spec, brak instrukcji
+instalacji) — projekt na obecnym etapie to wyłącznie źródło budowane
+lokalnie przez `cargo`.
+
+---
+
+## 9. Stan projektu
+
+### 9.1 Co jest skończone
+- **19 commitów** (`2026-07-07` → `2026-07-23`), każdy odpowiadający
+  jednej spójnej funkcji lub grupie funkcji (widoczne w `git log`).
+- Wszystkie funkcje wymienione w sekcji 5 są w pełni zaimplementowane i
+  zweryfikowane — brak w kodzie ani jednego `TODO`/`FIXME`/`unimplemented!`/
+  `todo!` (potwierdzone przez `grep -rn` po całym `src/`).
+- System pluginów Lua zaimplementowany **kompletnie wg 6-fazowego planu**
+  (skeleton → eventy → menu actions → file/app API → custom columns →
+  strona Ustawień) — wszystkie 6 faz obecne w kodzie, bez zaślepek.
+- 69 przechodzących testów automatycznych + 3 świadomie pominięte
+  (integracyjne/benchmarkowe) — `cargo test` przechodzi czysto.
+- Dokument `docs/comparison.md` jest sam w sobie dowodem dojrzałości
+  procesu: zawiera realnie zmierzone dane (startup latency, throughput
+  indeksera) zamiast twierdzeń bez pokrycia.
+
+### 9.2 Co jest WIP / świadomie niedokończone
+- **Kompresja do `.rar`** — nigdy nie zostanie dodana (brak wolnego
+  kodera RAR), udokumentowane jako trwałe ograniczenie, nie TODO.
+- **System pluginów działa tylko na pierwszej karcie** okna (`is_first_tab`)
+  — udokumentowane ograniczenie v1, nie ma go dla dodatkowych kart.
+- **Kolumny pluginów i opcjonalne kolumny Type/Permissions/Owner/Group nie
+  biorą udziału w sortowaniu ani grupowaniu** — świadomy zakres v1
+  (`file_view.rs`).
+- **Brak UI rozwiązywania konfliktów w "Organize now"** — plik, którego
+  cel już istnieje, jest cicho pomijany zamiast zaproponować
+  rename/overwrite/merge.
+- **Split-pane / dual-pane view** — nieobecne (uczciwie zaznaczone w
+  `docs/comparison.md` jako "wash", bo stock Nautilus też tego nie ma).
+- **Directory-listing latency przy 100k+ wpisów** — nigdy nie zmierzona.
+- **Stabilność w realnym, długotrwałym użyciu** — aplikacja nie była
+  używana jako codzienny driver przez nikogo (wprost przyznane w
+  `docs/comparison.md`).
+- **Pełny audyt dostępności (czytnik ekranu, Orca)** — nie wykonany;
+  zrobiono tylko tooltipy na przyciskach ikon-only i Escape-to-close w
+  dialogach.
+
+### 9.3 Braki infrastrukturalne
+- **Brak pliku `README.md`** w repozytorium (ten dokument częściowo to
+  kompensuje).
+- **Brak CI** — brak `.github/workflows`, brak jakiegokolwiek pliku
+  `*.yml`/`*.yaml` konfigurującego pipeline w repo.
+- **Brak pliku `.desktop`, ikony aplikacji, manifestu Flatpak** ani innego
+  mechanizmu dystrybucji/pakowania.
+- **Brak `LICENSE`** — nie znaleziono pliku licencji w repozytorium
+  (`Cargo.toml` ma `publish = false`).
+- `zbus` jest zadeklarowaną zależnością (D-Bus/UDisks2/NetworkManager),
+  ale bezpośrednie wywołania D-Bus nie zostały odnalezione w kodzie
+  `src/core` — obecna implementacja list dysków idzie przez `lsblk -J`
+  (subprocess), nie przez UDisks2 na D-Bus mimo zadeklarowanej zależności.
+  To nie błąd, ale warto to mieć na uwadze przy dalszym rozwoju
+  (zależność wygląda na przygotowaną pod przyszłą funkcję, jeszcze
+  niezaimplementowaną tą drogą).

@@ -39,7 +39,13 @@ fn main() -> glib::ExitCode {
         let index_db = crate::core::index_db::IndexDb::open_default()
             .ok()
             .map(std::rc::Rc::new);
-        ui::window::build_window(app, start_dir.clone(), config.clone(), folder_db.clone(), index_db.clone());
+        ui::window::build_window(
+            app,
+            start_dir.clone(),
+            config.clone(),
+            folder_db.clone(),
+            index_db.clone(),
+        );
     });
 
     // run_with_args(&[]) so GApplication's default command-line handling doesn't

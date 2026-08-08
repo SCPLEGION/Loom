@@ -88,7 +88,11 @@ impl IndexDb {
                 "INSERT OR REPLACE INTO config_content (path, content) VALUES (?1, ?2)",
                 rusqlite::params![path_str.as_ref(), entry.content],
             ) {
-                tracing::warn!("Failed to insert config content for {:?}: {}", entry.path, e);
+                tracing::warn!(
+                    "Failed to insert config content for {:?}: {}",
+                    entry.path,
+                    e
+                );
             }
         }
 
@@ -112,14 +116,11 @@ impl IndexDb {
             }
         };
 
-        let rows = stmt.query_map(
-            rusqlite::params![query, limit as i64],
-            |row| {
-                let path: String = row.get(0)?;
-                let content: String = row.get(1)?;
-                Ok((path, content))
-            },
-        );
+        let rows = stmt.query_map(rusqlite::params![query, limit as i64], |row| {
+            let path: String = row.get(0)?;
+            let content: String = row.get(1)?;
+            Ok((path, content))
+        });
 
         let rows = match rows {
             Ok(rows) => rows,

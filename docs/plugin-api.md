@@ -25,6 +25,7 @@ return {
   name = "My Plugin",
   version = "1.0",
   description = "What it does",
+  permissions = { "fs.write", "process" },  -- optional; see "Permissions" below
   setup = function(api)
     -- register hooks / menu actions / columns here
   end,
@@ -44,6 +45,52 @@ return {
   no live unload in v1.
 - A plugin listed in `disabled_plugins` is **never evaluated at all** — not even its
   top-level code runs, since even a metadata-only load would execute the file.
+
+## Permissions
+
+`api.write_file` and `api.spawn` are gated behind capability strings the plugin must
+declare in an optional `permissions` table:
+
+```lua
+return {
+  ...
+  permissions = { "fs.write", "process" },
+  ...
+}
+```
+
+| Permission | Gates | Default |
+|---|---|---|
+| `"fs.write"` | `api.write_file` | Denied if not declared |
+| `"process"` | `api.spawn` | Denied if not declared |
+
+A plugin that doesn't declare `permissions` at all gets **neither** — this is
+deny-by-default, not allow-by-default. There's no prompt or install-time consent flow in
+v1; declaring a permission just means "the code in this plugin file is allowed to call
+this", the same trust boundary as installing the `.lua` file into the plugins directory
+in the first place. The permission list is read once, right after the plugin's returned
+table is parsed and before `setup()` runs, so it's in effect for every call `setup()` (or
+anything it registers) could ever make.
+
+What happens on a denied call:
+
+- **`api.write_file(path, contents)`** returns its normal `nil, err` failure shape — the
+  same as any other write failure (permissions, missing directory, etc.) — so a plugin
+  that checks the return value sees an ordinary error, not a crash.
+- **`api.spawn(...)`** raises a Lua error (it has no `nil, err` convention of its own,
+  since its normal "return value" is nothing — the outcome only ever reaches Lua later,
+  via the callback). If this happens during `setup()`, it's recorded as the plugin's
+  `load_error` like any other `setup()` failure (see "Error handling" below); if it
+  happens later, e.g. from a menu action, it's recorded as `last_error` and that one call
+  is a no-op, same as any other post-load error.
+
+`api.read_file` is **not** gated by a permission — reading a file whose path the plugin
+already has to know/construct is materially lower-risk than writing arbitrary files or
+executing arbitrary processes, and gating it too would break the common "read a config
+file, compute something" pattern for every zero-permission plugin. This is a deliberate,
+narrower scope than "every filesystem/process operation requires a permission" — worth
+knowing if you're auditing what a plugin can do without your consent: it can always read
+anything the running user can read.
 
 ## Error handling
 
@@ -121,7 +168,7 @@ ctx = {
 | Function | Description |
 |---|---|
 | `api.read_file(path) -> contents \| nil, err` | Synchronously reads a text file, capped at 1 MiB. Returns `contents` on success, or `nil, "error message"` on failure (missing file, over the size cap, etc.) — the idiomatic Lua multi-return, not a raised error, so you can check for failure without `pcall`. |
-| `api.write_file(path, contents) -> true \| nil, err` | Synchronously writes `contents` to `path`, same `nil, err`-on-failure idiom. |
+| `api.write_file(path, contents) -> true \| nil, err` | Synchronously writes `contents` to `path`, same `nil, err`-on-failure idiom. **Requires the `"fs.write"` permission** (see "Permissions" above) — without it, always returns `nil, "permission denied: ..."`. |
 
 Both run on the GTK main thread (a deliberate v1 tradeoff) — fine for small
 config/text files, but don't use them for anything large or on a hot path.
@@ -137,6 +184,9 @@ end)
 Runs `program` with `args` (a plain array of strings) asynchronously — the UI stays
 responsive while it runs. `fn(exit_code, stdout, stderr)` is called once the process
 exits, with `stdout`/`stderr` captured as strings.
+
+**Requires the `"process"` permission** (see "Permissions" above) — without it, `api.spawn`
+raises a Lua error immediately instead of running anything.
 
 ### Custom columns — `api.add_column(title, fn)`
 

@@ -9,7 +9,7 @@ use gtk::prelude::*;
 
 use crate::core::app_state::AppState;
 use crate::core::config::ConfigStore;
-use crate::core::fs_model::{format_size, FileEntry};
+use crate::core::fs_model::{FileEntry, format_size};
 
 /// Filled in by `window.rs` right after `AppState::new` returns - mirrors
 /// `AppState::set_window`'s own "set after construction" pattern, since
@@ -28,7 +28,8 @@ type StateCell = Rc<RefCell<Option<AppState>>>;
 /// thumbnail forever. `None` texture values are cached too - a file that
 /// failed to decode (corrupt, unsupported subformat) isn't retried on every
 /// scroll past it.
-type ThumbnailCache = Rc<RefCell<HashMap<PathBuf, (u64, Option<SystemTime>, Option<gtk::gdk::Texture>)>>>;
+type ThumbnailCache =
+    Rc<RefCell<HashMap<PathBuf, (u64, Option<SystemTime>, Option<gtk::gdk::Texture>)>>>;
 
 // Bound worst-case synchronous decode cost for pathological inputs (huge
 // TIFFs, RAW files misidentified as images, etc.) - everything larger just
@@ -47,20 +48,32 @@ const GRID_THUMBNAIL_PX: i32 = 96;
 /// main thread at bind time - safe specifically because `from_file_at_scale`
 /// decodes at reduced size (cheap) and the cache means each distinct file
 /// is only ever decoded once per view.
-fn image_thumbnail(cache: &ThumbnailCache, entry: &FileEntry, size_px: i32) -> Option<gtk::gdk::Texture> {
+// `gtk::gdk::Texture::for_pixbuf` is deprecated since GTK 4.20 with no
+// behavior-identical replacement available in this binding version;
+// migrating would require re-encoding through bytes and is out of scope
+// for this lint-only pass.
+#[allow(deprecated)]
+fn image_thumbnail(
+    cache: &ThumbnailCache,
+    entry: &FileEntry,
+    size_px: i32,
+) -> Option<gtk::gdk::Texture> {
     if entry.size == 0 || entry.size > THUMBNAIL_MAX_BYTES {
         return None;
     }
     if let Some((cached_size, cached_modified, texture)) = cache.borrow().get(&entry.path)
-        && *cached_size == entry.size && *cached_modified == entry.modified {
-            return texture.clone();
-        }
+        && *cached_size == entry.size
+        && *cached_modified == entry.modified
+    {
+        return texture.clone();
+    }
     let texture = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&entry.path, size_px, size_px, true)
         .ok()
         .map(|pixbuf| gtk::gdk::Texture::for_pixbuf(&pixbuf));
-    cache
-        .borrow_mut()
-        .insert(entry.path.clone(), (entry.size, entry.modified, texture.clone()));
+    cache.borrow_mut().insert(
+        entry.path.clone(),
+        (entry.size, entry.modified, texture.clone()),
+    );
     texture
 }
 
@@ -114,7 +127,9 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
     drag_source.set_actions(gtk::gdk::DragAction::COPY);
     let list_item_for_drag = list_item.clone();
     drag_source.connect_prepare(move |_, _, _| {
-        let boxed = list_item_for_drag.item().and_downcast::<glib::BoxedAnyObject>()?;
+        let boxed = list_item_for_drag
+            .item()
+            .and_downcast::<glib::BoxedAnyObject>()?;
         let entry = boxed.borrow::<FileEntry>();
         if entry.is_group_header {
             return None;
@@ -134,7 +149,10 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
     // performs a real filesystem move regardless of what the source
     // declared, so refusing non-MOVE-declaring sources would just reject
     // otherwise-perfectly-good drops for no benefit.
-    let drop_target = gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::all());
+    let drop_target = gtk::DropTarget::new(
+        gtk::gdk::FileList::static_type(),
+        gtk::gdk::DragAction::all(),
+    );
     let list_item_for_drop = list_item.clone();
     drop_target.connect_drop(move |_, value, _, _| {
         let Some(state) = state_cell.borrow().clone() else {
@@ -165,7 +183,9 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
     container.add_controller(drop_target);
 }
 
-fn bound_name_item(item: &glib::Object) -> (glib::BoxedAnyObject, gtk::Image, gtk::Label, gtk::Label) {
+fn bound_name_item(
+    item: &glib::Object,
+) -> (glib::BoxedAnyObject, gtk::Image, gtk::Label, gtk::Label) {
     let list_item = item.downcast_ref::<gtk::ListItem>().unwrap();
     let boxed = list_item
         .item()
@@ -176,21 +196,15 @@ fn bound_name_item(item: &glib::Object) -> (glib::BoxedAnyObject, gtk::Image, gt
         .first_child()
         .and_downcast::<gtk::Image>()
         .unwrap();
-    let name_label = image
-        .next_sibling()
-        .and_downcast::<gtk::Label>()
-        .unwrap();
-    let color_dot = container
-        .last_child()
-        .and_downcast::<gtk::Label>()
-        .unwrap();
+    let name_label = image.next_sibling().and_downcast::<gtk::Label>().unwrap();
+    let color_dot = container.last_child().and_downcast::<gtk::Label>().unwrap();
     (boxed, image, name_label, color_dot)
 }
 
 /// Parses a `"#rrggbb"` (or `"rrggbb"`) hex color string into 8-bit RGB
 /// components. Returns `None` on any malformed input rather than panicking
 /// - category rule colors are free-form user/config input and must never
-/// crash the row-bind path.
+///   crash the row-bind path.
 fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
     let hex = hex.strip_prefix('#').unwrap_or(hex);
     if hex.len() != 6 {
@@ -249,9 +263,10 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
                 gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
             if uncertain
                 && let Ok(Some(kind)) = infer::get_from_path(&entry.path)
-                    && let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type()) {
-                        content_type = sniffed;
-                    }
+                && let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type())
+            {
+                content_type = sniffed;
+            }
             let is_image = gio::content_type_get_mime_type(&content_type)
                 .is_some_and(|mime| mime.starts_with("image/"));
             let thumbnail = if is_image {
@@ -281,7 +296,10 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
         // small "\u{25CF}" dot after the name.
         let config_snapshot = config.snapshot();
         let rule = crate::core::categorize::classify(&entry, &config_snapshot.category_rules);
-        match rule.and_then(|r| r.color.as_deref()).and_then(parse_hex_color) {
+        match rule
+            .and_then(|r| r.color.as_deref())
+            .and_then(parse_hex_color)
+        {
             Some((r, g, b)) => {
                 let attr_list = gtk::pango::AttrList::new();
                 attr_list.insert(gtk::pango::AttrColor::new_foreground(
@@ -297,9 +315,10 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
             }
         }
         if let Some(rule) = rule
-            && let Some(icon_name) = &rule.icon_name {
-                image.set_icon_name(Some(icon_name));
-            }
+            && let Some(icon_name) = &rule.icon_name
+        {
+            image.set_icon_name(Some(icon_name));
+        }
     });
     factory
 }
@@ -337,7 +356,9 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
     drag_source.set_actions(gtk::gdk::DragAction::COPY);
     let list_item_for_drag = list_item.clone();
     drag_source.connect_prepare(move |_, _, _| {
-        let boxed = list_item_for_drag.item().and_downcast::<glib::BoxedAnyObject>()?;
+        let boxed = list_item_for_drag
+            .item()
+            .and_downcast::<glib::BoxedAnyObject>()?;
         let entry = boxed.borrow::<FileEntry>();
         if entry.is_group_header {
             return None;
@@ -348,7 +369,10 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
     });
     container.add_controller(drag_source);
 
-    let drop_target = gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::all());
+    let drop_target = gtk::DropTarget::new(
+        gtk::gdk::FileList::static_type(),
+        gtk::gdk::DragAction::all(),
+    );
     let list_item_for_drop = list_item.clone();
     drop_target.connect_drop(move |_, value, _, _| {
         let Some(state) = state_cell.borrow().clone() else {
@@ -386,7 +410,10 @@ fn bound_grid_item(item: &glib::Object) -> (glib::BoxedAnyObject, gtk::Image, gt
         .and_downcast::<glib::BoxedAnyObject>()
         .unwrap();
     let container = list_item.child().and_downcast::<gtk::Box>().unwrap();
-    let image = container.first_child().and_downcast::<gtk::Image>().unwrap();
+    let image = container
+        .first_child()
+        .and_downcast::<gtk::Image>()
+        .unwrap();
     let label = image.next_sibling().and_downcast::<gtk::Label>().unwrap();
     (boxed, image, label)
 }
@@ -421,9 +448,10 @@ fn grid_factory(state_cell: StateCell) -> gtk::SignalListItemFactory {
                 gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
             if uncertain
                 && let Ok(Some(kind)) = infer::get_from_path(&entry.path)
-                    && let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type()) {
-                        content_type = sniffed;
-                    }
+                && let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type())
+            {
+                content_type = sniffed;
+            }
             let is_image = gio::content_type_get_mime_type(&content_type)
                 .is_some_and(|mime| mime.starts_with("image/"));
             let thumbnail = if is_image {
@@ -518,7 +546,8 @@ fn type_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
         let text = if entry.is_dir {
             "Folder".to_string()
         } else {
-            let (content_type, _uncertain) = gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
+            let (content_type, _uncertain) =
+                gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
             let description = gio::content_type_get_description(&content_type);
             if description.is_empty() {
                 content_type.to_string()
@@ -694,7 +723,13 @@ pub(crate) fn append_plugin_column(
     column_view.append_column(&column);
 }
 
-pub fn build_file_view(config: Rc<ConfigStore>) -> (
+// Single call site (`ui::window.rs`), destructured there with named
+// bindings — a type alias for this 11-element tuple would relocate the
+// complexity without adding clarity.
+#[allow(clippy::type_complexity)]
+pub fn build_file_view(
+    config: Rc<ConfigStore>,
+) -> (
     gtk::Widget,
     gio::ListStore,
     gtk::MultiSelection,
@@ -713,9 +748,7 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
     let sort_model = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
     let selection_model = gtk::MultiSelection::new(Some(sort_model.clone()));
 
-    let column_view = gtk::ColumnView::builder()
-        .model(&selection_model)
-        .build();
+    let column_view = gtk::ColumnView::builder().model(&selection_model).build();
 
     let name_column = gtk::ColumnViewColumn::builder()
         .title("Name")
@@ -752,7 +785,11 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
     let visible_columns = config.snapshot().settings.visible_columns.clone();
     let optional_column_specs: [(&'static str, &str, gtk::SignalListItemFactory); 4] = [
         ("type", "Type", type_factory(config.clone())),
-        ("permissions", "Permissions", permissions_factory(config.clone())),
+        (
+            "permissions",
+            "Permissions",
+            permissions_factory(config.clone()),
+        ),
         ("owner", "Owner", owner_factory(config.clone())),
         ("group", "Group", group_factory(config.clone())),
     ];
@@ -787,8 +824,10 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
     // the rows (and anywhere a per-row target's own drop handler declined
     // to run) and always moves into the current directory - the same
     // fallback per-row drop targets use for non-folder rows.
-    let background_drop_target =
-        gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::all());
+    let background_drop_target = gtk::DropTarget::new(
+        gtk::gdk::FileList::static_type(),
+        gtk::gdk::DragAction::all(),
+    );
     let state_cell_for_background = state_cell.clone();
     background_drop_target.connect_drop(move |_, value, _, _| {
         let Some(state) = state_cell_for_background.borrow().clone() else {
@@ -822,8 +861,10 @@ pub fn build_file_view(config: Rc<ConfigStore>) -> (
         .hexpand(true)
         .build();
 
-    let grid_background_drop_target =
-        gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::all());
+    let grid_background_drop_target = gtk::DropTarget::new(
+        gtk::gdk::FileList::static_type(),
+        gtk::gdk::DragAction::all(),
+    );
     let state_cell_for_grid_background = state_cell.clone();
     grid_background_drop_target.connect_drop(move |_, value, _, _| {
         let Some(state) = state_cell_for_grid_background.borrow().clone() else {

@@ -15,8 +15,15 @@ use crate::core::app_state::AppState;
 
 #[derive(Clone)]
 enum RenameMode {
-    FindReplace { find: String, replace: String },
-    Numbering { pattern: String, start: u32, padding: u32 },
+    FindReplace {
+        find: String,
+        replace: String,
+    },
+    Numbering {
+        pattern: String,
+        start: u32,
+        padding: u32,
+    },
 }
 
 /// Computes each path's proposed new file name (not full path - the caller
@@ -39,8 +46,16 @@ fn compute_new_names(paths: &[PathBuf], mode: &RenameMode) -> Vec<String> {
                         old_name.replace(find.as_str(), replace.as_str())
                     }
                 }
-                RenameMode::Numbering { pattern, start, padding } => {
-                    let number = format!("{:0width$}", start + index as u32, width = *padding as usize);
+                RenameMode::Numbering {
+                    pattern,
+                    start,
+                    padding,
+                } => {
+                    let number = format!(
+                        "{:0width$}",
+                        start + index as u32,
+                        width = *padding as usize
+                    );
                     let stem_pattern = if pattern.contains("{n}") {
                         pattern.replace("{n}", &number)
                     } else {
@@ -77,7 +92,9 @@ fn validate(paths: &[PathBuf], new_names: &[String]) -> Result<(), String> {
 
     let originals: HashSet<&Path> = paths.iter().map(|p| p.as_path()).collect();
     for (path, new_name) in paths.iter().zip(new_names) {
-        let Some(parent) = path.parent() else { continue };
+        let Some(parent) = path.parent() else {
+            continue;
+        };
         let candidate = parent.join(new_name);
         if candidate != *path && candidate.exists() && !originals.contains(candidate.as_path()) {
             return Err(format!("\"{new_name}\" already exists"));
@@ -122,8 +139,14 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
     mode_dropdown.set_margin_end(8);
 
     // --- Find & Replace controls ---
-    let find_entry = gtk::Entry::builder().placeholder_text("Find").hexpand(true).build();
-    let replace_entry = gtk::Entry::builder().placeholder_text("Replace with").hexpand(true).build();
+    let find_entry = gtk::Entry::builder()
+        .placeholder_text("Find")
+        .hexpand(true)
+        .build();
+    let replace_entry = gtk::Entry::builder()
+        .placeholder_text("Replace with")
+        .hexpand(true)
+        .build();
     let find_replace_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(8)
@@ -197,7 +220,9 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
         .halign(gtk::Align::End)
         .build();
 
-    let content_box = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
+    let content_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
     content_box.append(&mode_dropdown);
     content_box.append(&find_replace_box);
     content_box.append(&numbering_box);
@@ -208,7 +233,11 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
     let header_bar = adw::HeaderBar::builder()
         .title_widget(&adw::WindowTitle::new(
             "Bulk Rename",
-            &format!("{} item{}", paths.len(), if paths.len() == 1 { "" } else { "s" }),
+            &format!(
+                "{} item{}",
+                paths.len(),
+                if paths.len() == 1 { "" } else { "s" }
+            ),
         ))
         .build();
     let toolbar_view = adw::ToolbarView::new();
@@ -270,7 +299,10 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
 
             clear_listbox(&preview_listbox);
             for (path, new_name) in paths.iter().zip(&new_names) {
-                let old_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let old_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let unchanged = &old_name == new_name;
                 preview_listbox.append(&make_preview_row(&old_name, new_name, unchanged));
             }
@@ -279,7 +311,10 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
                 Ok(()) => {
                     status_label.set_visible(false);
                     let any_change = paths.iter().zip(&new_names).any(|(p, n)| {
-                        p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default() != *n
+                        p.file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                            != *n
                     });
                     rename_button.set_sensitive(any_change);
                     *pending_names.borrow_mut() = Some(new_names);
@@ -322,7 +357,10 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
             .iter()
             .zip(new_names)
             .filter_map(|(path, new_name)| {
-                let old_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let old_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 if old_name == new_name {
                     return None;
                 }
@@ -353,8 +391,14 @@ mod tests {
 
     #[test]
     fn find_replace_substitutes_across_full_name() {
-        let paths = vec![PathBuf::from("/x/IMG_001.jpg"), PathBuf::from("/x/IMG_002.jpg")];
-        let mode = RenameMode::FindReplace { find: "IMG".to_string(), replace: "Photo".to_string() };
+        let paths = vec![
+            PathBuf::from("/x/IMG_001.jpg"),
+            PathBuf::from("/x/IMG_002.jpg"),
+        ];
+        let mode = RenameMode::FindReplace {
+            find: "IMG".to_string(),
+            replace: "Photo".to_string(),
+        };
         let names = compute_new_names(&paths, &mode);
         assert_eq!(names, vec!["Photo_001.jpg", "Photo_002.jpg"]);
     }
@@ -362,7 +406,10 @@ mod tests {
     #[test]
     fn find_replace_with_empty_find_is_a_no_op() {
         let paths = vec![PathBuf::from("/x/a.txt")];
-        let mode = RenameMode::FindReplace { find: String::new(), replace: "X".to_string() };
+        let mode = RenameMode::FindReplace {
+            find: String::new(),
+            replace: "X".to_string(),
+        };
         let names = compute_new_names(&paths, &mode);
         // An empty `find` must never trigger Rust's "insert between every
         // character" `str::replace("", ...)` behavior - that would turn
@@ -377,15 +424,26 @@ mod tests {
             PathBuf::from("/x/b.jpg"),
             PathBuf::from("/x/c.jpg"),
         ];
-        let mode = RenameMode::Numbering { pattern: "vacation_{n}".to_string(), start: 1, padding: 3 };
+        let mode = RenameMode::Numbering {
+            pattern: "vacation_{n}".to_string(),
+            start: 1,
+            padding: 3,
+        };
         let names = compute_new_names(&paths, &mode);
-        assert_eq!(names, vec!["vacation_001.jpg", "vacation_002.jpg", "vacation_003.jpg"]);
+        assert_eq!(
+            names,
+            vec!["vacation_001.jpg", "vacation_002.jpg", "vacation_003.jpg"]
+        );
     }
 
     #[test]
     fn numbering_without_placeholder_appends_number() {
         let paths = vec![PathBuf::from("/x/a.txt"), PathBuf::from("/x/b.txt")];
-        let mode = RenameMode::Numbering { pattern: "file".to_string(), start: 5, padding: 2 };
+        let mode = RenameMode::Numbering {
+            pattern: "file".to_string(),
+            start: 5,
+            padding: 2,
+        };
         let names = compute_new_names(&paths, &mode);
         assert_eq!(names, vec!["file05.txt", "file06.txt"]);
     }
@@ -393,7 +451,11 @@ mod tests {
     #[test]
     fn numbering_on_extensionless_file_has_no_trailing_dot() {
         let paths = vec![PathBuf::from("/x/README")];
-        let mode = RenameMode::Numbering { pattern: "doc_{n}".to_string(), start: 1, padding: 1 };
+        let mode = RenameMode::Numbering {
+            pattern: "doc_{n}".to_string(),
+            start: 1,
+            padding: 1,
+        };
         let names = compute_new_names(&paths, &mode);
         assert_eq!(names, vec!["doc_1"]);
     }

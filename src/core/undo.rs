@@ -147,15 +147,28 @@ pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, String> {
             Ok(UndoOp::Rename { from, to })
         }
         UndoOp::Move { pairs } => {
-            let reversed = pairs.iter().map(|(src, dst)| (dst.clone(), src.clone())).collect();
-            file_ops::move_pairs(reversed).await.map_err(|e| e.to_string())?;
+            let reversed = pairs
+                .iter()
+                .map(|(src, dst)| (dst.clone(), src.clone()))
+                .collect();
+            file_ops::move_pairs(reversed)
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(UndoOp::Move { pairs })
         }
-        UndoOp::Copy { sources, dest, created } => {
+        UndoOp::Copy {
+            sources,
+            dest,
+            created,
+        } => {
             file_ops::delete_permanently(created.clone())
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(UndoOp::Copy { sources, dest, created })
+            Ok(UndoOp::Copy {
+                sources,
+                dest,
+                created,
+            })
         }
         UndoOp::Trash { items } => {
             file_ops::restore_from_trash(items.clone())
@@ -196,14 +209,24 @@ pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, String> {
             Ok(UndoOp::Rename { from, to })
         }
         UndoOp::Move { pairs } => {
-            file_ops::move_pairs(pairs.clone()).await.map_err(|e| e.to_string())?;
+            file_ops::move_pairs(pairs.clone())
+                .await
+                .map_err(|e| e.to_string())?;
             Ok(UndoOp::Move { pairs })
         }
-        UndoOp::Copy { sources, dest, created } => {
+        UndoOp::Copy {
+            sources,
+            dest,
+            created,
+        } => {
             file_ops::copy_paths(sources.clone(), dest.clone())
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(UndoOp::Copy { sources, dest, created })
+            Ok(UndoOp::Copy {
+                sources,
+                dest,
+                created,
+            })
         }
         UndoOp::Trash { items } => {
             let original_paths: Vec<PathBuf> = items.iter().map(|i| i.original_path()).collect();
@@ -233,7 +256,10 @@ mod tests {
     // guarantees. Deliberately does not touch the real trash - Trash-variant
     // round trips aren't covered here for that reason.
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("filemanager_undo_test_{name}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "filemanager_undo_test_{name}_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -246,7 +272,9 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         assert!(target.is_dir());
 
-        let redo_op = perform_undo(UndoOp::CreateFolder(target.clone())).await.unwrap();
+        let redo_op = perform_undo(UndoOp::CreateFolder(target.clone()))
+            .await
+            .unwrap();
         assert!(!target.exists());
 
         perform_redo(redo_op).await.unwrap();
@@ -262,9 +290,12 @@ mod tests {
         std::fs::rename(&from, &to).unwrap();
         assert!(to.exists() && !from.exists());
 
-        let redo_op = perform_undo(UndoOp::Rename { from: from.clone(), to: to.clone() })
-            .await
-            .unwrap();
+        let redo_op = perform_undo(UndoOp::Rename {
+            from: from.clone(),
+            to: to.clone(),
+        })
+        .await
+        .unwrap();
         assert!(from.exists() && !to.exists());
 
         perform_redo(redo_op).await.unwrap();
@@ -285,18 +316,30 @@ mod tests {
         assert!(a_to.exists() && b_to.exists());
 
         let batch = UndoOp::Batch(vec![
-            UndoOp::Rename { from: a_from.clone(), to: a_to.clone() },
-            UndoOp::Rename { from: b_from.clone(), to: b_to.clone() },
+            UndoOp::Rename {
+                from: a_from.clone(),
+                to: a_to.clone(),
+            },
+            UndoOp::Rename {
+                from: b_from.clone(),
+                to: b_to.clone(),
+            },
         ]);
         // A single pop_undo/perform_undo call must reverse both renames -
         // this is the whole point of Batch: bulk rename undoes in one
         // Ctrl+Z, not N.
         let redo_op = perform_undo(batch).await.unwrap();
-        assert!(a_from.exists() && b_from.exists(), "both renames must be undone");
+        assert!(
+            a_from.exists() && b_from.exists(),
+            "both renames must be undone"
+        );
         assert!(!a_to.exists() && !b_to.exists());
 
         perform_redo(redo_op).await.unwrap();
-        assert!(a_to.exists() && b_to.exists(), "both renames must be redone");
+        assert!(
+            a_to.exists() && b_to.exists(),
+            "both renames must be redone"
+        );
         assert!(!a_from.exists() && !b_from.exists());
     }
 
@@ -315,10 +358,16 @@ mod tests {
 
         let pairs = vec![(src_file.clone(), dst_file.clone())];
         let redo_op = perform_undo(UndoOp::Move { pairs }).await.unwrap();
-        assert!(src_file.exists() && !dst_file.exists(), "undo should move back to src");
+        assert!(
+            src_file.exists() && !dst_file.exists(),
+            "undo should move back to src"
+        );
 
         perform_redo(redo_op).await.unwrap();
-        assert!(dst_file.exists() && !src_file.exists(), "redo should move to dst again");
+        assert!(
+            dst_file.exists() && !src_file.exists(),
+            "redo should move to dst again"
+        );
     }
 
     #[tokio::test]
@@ -338,7 +387,10 @@ mod tests {
             created: vec![created.clone()],
         };
         let redo_op = perform_undo(op).await.unwrap();
-        assert!(src_file.exists(), "undo of a copy must never touch the source");
+        assert!(
+            src_file.exists(),
+            "undo of a copy must never touch the source"
+        );
         assert!(!created.exists(), "undo of a copy deletes only the copy");
 
         perform_redo(redo_op).await.unwrap();
@@ -370,7 +422,9 @@ mod tests {
         // Oldest entries should have been dropped, newest kept.
         let newest = stack.pop_undo().unwrap();
         match newest {
-            UndoOp::CreateFolder(p) => assert_eq!(p, PathBuf::from(format!("/tmp/{}", MAX_STACK + 9))),
+            UndoOp::CreateFolder(p) => {
+                assert_eq!(p, PathBuf::from(format!("/tmp/{}", MAX_STACK + 9)))
+            }
             _ => panic!("unexpected op"),
         }
     }

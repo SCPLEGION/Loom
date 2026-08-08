@@ -135,7 +135,14 @@ pub async fn extract_tar(
     dest_dir: PathBuf,
     compression: TarCompression,
 ) -> std::io::Result<()> {
-    extract_tar_with_limits(archive_path, dest_dir, compression, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES).await
+    extract_tar_with_limits(
+        archive_path,
+        dest_dir,
+        compression,
+        MAX_ENTRY_BYTES,
+        MAX_TOTAL_BYTES,
+    )
+    .await
 }
 
 async fn extract_tar_with_limits(
@@ -312,7 +319,11 @@ pub async fn extract_rar(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::R
         Err(std::io::Error::other(format!(
             "unrar exited with {}: {}",
             output.status,
-            if stderr.trim().is_empty() { stdout.trim() } else { stderr.trim() }
+            if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            }
         )))
     }
 }
@@ -435,7 +446,11 @@ fn add_path_to_7z<W: Write + std::io::Seek>(
     path: &Path,
     base: &Path,
 ) -> std::io::Result<()> {
-    let name = path.strip_prefix(base).unwrap_or(path).to_string_lossy().into_owned();
+    let name = path
+        .strip_prefix(base)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned();
     let entry = sevenz_rust2::ArchiveEntry::from_path(path, name);
     if path.is_dir() {
         writer
@@ -464,7 +479,10 @@ mod tests {
     use super::*;
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("filemanager_archive_test_{name}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "filemanager_archive_test_{name}_{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -479,7 +497,9 @@ mod tests {
         std::fs::write(src_dir.join("nested/inner.txt"), b"nested content").unwrap();
 
         let zip_path = dir.join("out.zip");
-        create_zip(vec![src_dir.clone()], zip_path.clone()).await.unwrap();
+        create_zip(vec![src_dir.clone()], zip_path.clone())
+            .await
+            .unwrap();
         assert!(zip_path.exists());
 
         let extract_dir = dir.join("extracted");
@@ -502,9 +522,12 @@ mod tests {
         std::fs::write(b_dir.join("two.txt"), b"two").unwrap();
 
         let zip_path = dir.join("multi.zip");
-        create_zip(vec![a_dir.join("one.txt"), b_dir.join("two.txt")], zip_path.clone())
-            .await
-            .unwrap();
+        create_zip(
+            vec![a_dir.join("one.txt"), b_dir.join("two.txt")],
+            zip_path.clone(),
+        )
+        .await
+        .unwrap();
 
         let extract_dir = dir.join("extracted");
         extract_zip(zip_path, extract_dir.clone()).await.unwrap();
@@ -539,14 +562,22 @@ mod tests {
             let mut writer = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default();
             writer.start_file("../escaped.txt", options).unwrap();
-            writer.write_all(b"should never land outside dest_dir").unwrap();
+            writer
+                .write_all(b"should never land outside dest_dir")
+                .unwrap();
             writer.finish().unwrap();
         }
 
         let dest = dir.join("dest");
         extract_zip(zip_path, dest.clone()).await.unwrap();
-        assert!(!dir.join("escaped.txt").exists(), "must never escape dest_dir");
-        assert!(dest.read_dir().unwrap().next().is_none(), "unsafe entry must be skipped, not written");
+        assert!(
+            !dir.join("escaped.txt").exists(),
+            "must never escape dest_dir"
+        );
+        assert!(
+            dest.read_dir().unwrap().next().is_none(),
+            "unsafe entry must be skipped, not written"
+        );
     }
 
     #[tokio::test]
@@ -572,8 +603,14 @@ mod tests {
         extract_zip_with_limits(zip_path, dest.clone(), 100, 1_000_000)
             .await
             .unwrap();
-        assert!(!dest.join("too_big.bin").exists(), "entry over the per-entry limit must be skipped");
-        assert_eq!(std::fs::read(dest.join("fine.txt")).unwrap(), b"small enough");
+        assert!(
+            !dest.join("too_big.bin").exists(),
+            "entry over the per-entry limit must be skipped"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("fine.txt")).unwrap(),
+            b"small enough"
+        );
     }
 
     #[tokio::test]
@@ -586,7 +623,7 @@ mod tests {
             let options = zip::write::SimpleFileOptions::default();
             for i in 0..5 {
                 writer.start_file(format!("f{i}.bin"), options).unwrap();
-                writer.write_all(&vec![0u8; 100]).unwrap();
+                writer.write_all(&[0u8; 100]).unwrap();
             }
             writer.finish().unwrap();
         }
@@ -596,7 +633,10 @@ mod tests {
         // them blow a 250-byte total budget - must abort with an error
         // rather than silently keep extracting past it.
         let result = extract_zip_with_limits(zip_path, dest, 1_000, 250).await;
-        assert!(result.is_err(), "extraction must abort once the total budget is exceeded");
+        assert!(
+            result.is_err(),
+            "extraction must abort once the total budget is exceeded"
+        );
     }
 
     #[tokio::test]
@@ -616,9 +656,14 @@ mod tests {
         }
 
         let extract_dir = dir.join("extracted");
-        extract_tar(tar_path, extract_dir.clone(), TarCompression::Plain).await.unwrap();
+        extract_tar(tar_path, extract_dir.clone(), TarCompression::Plain)
+            .await
+            .unwrap();
 
-        assert_eq!(std::fs::read(extract_dir.join("src/top.txt")).unwrap(), b"top level");
+        assert_eq!(
+            std::fs::read(extract_dir.join("src/top.txt")).unwrap(),
+            b"top level"
+        );
         assert_eq!(
             std::fs::read(extract_dir.join("src/nested/inner.txt")).unwrap(),
             b"nested content"
@@ -642,9 +687,14 @@ mod tests {
         }
 
         let extract_dir = dir.join("extracted");
-        extract_tar(tar_gz_path, extract_dir.clone(), TarCompression::Gzip).await.unwrap();
+        extract_tar(tar_gz_path, extract_dir.clone(), TarCompression::Gzip)
+            .await
+            .unwrap();
 
-        assert_eq!(std::fs::read(extract_dir.join("src/a.txt")).unwrap(), b"gzipped content");
+        assert_eq!(
+            std::fs::read(extract_dir.join("src/a.txt")).unwrap(),
+            b"gzipped content"
+        );
     }
 
     #[tokio::test]
@@ -664,9 +714,14 @@ mod tests {
         }
 
         let extract_dir = dir.join("extracted");
-        extract_tar(tar_bz2_path, extract_dir.clone(), TarCompression::Bzip2).await.unwrap();
+        extract_tar(tar_bz2_path, extract_dir.clone(), TarCompression::Bzip2)
+            .await
+            .unwrap();
 
-        assert_eq!(std::fs::read(extract_dir.join("src/a.txt")).unwrap(), b"bzip2 content");
+        assert_eq!(
+            std::fs::read(extract_dir.join("src/a.txt")).unwrap(),
+            b"bzip2 content"
+        );
     }
 
     #[tokio::test]
@@ -678,12 +733,19 @@ mod tests {
         std::fs::write(src_dir.join("nested/inner.txt"), b"nested content").unwrap();
 
         let tar_gz_path = dir.join("out.tar.gz");
-        create_tar_gz(vec![src_dir.clone()], tar_gz_path.clone()).await.unwrap();
+        create_tar_gz(vec![src_dir.clone()], tar_gz_path.clone())
+            .await
+            .unwrap();
         assert!(tar_gz_path.exists());
 
         let extract_dir = dir.join("extracted");
-        extract_tar(tar_gz_path, extract_dir.clone(), TarCompression::Gzip).await.unwrap();
-        assert_eq!(std::fs::read(extract_dir.join("src/top.txt")).unwrap(), b"top level");
+        extract_tar(tar_gz_path, extract_dir.clone(), TarCompression::Gzip)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(extract_dir.join("src/top.txt")).unwrap(),
+            b"top level"
+        );
         assert_eq!(
             std::fs::read(extract_dir.join("src/nested/inner.txt")).unwrap(),
             b"nested content"
@@ -699,12 +761,17 @@ mod tests {
         std::fs::write(src_dir.join("nested/inner.txt"), b"nested content").unwrap();
 
         let sevenz_path = dir.join("out.7z");
-        create_7z(vec![src_dir.clone()], sevenz_path.clone()).await.unwrap();
+        create_7z(vec![src_dir.clone()], sevenz_path.clone())
+            .await
+            .unwrap();
         assert!(sevenz_path.exists());
 
         let extract_dir = dir.join("extracted");
         extract_7z(sevenz_path, extract_dir.clone()).await.unwrap();
-        assert_eq!(std::fs::read(extract_dir.join("src/top.txt")).unwrap(), b"top level");
+        assert_eq!(
+            std::fs::read(extract_dir.join("src/top.txt")).unwrap(),
+            b"top level"
+        );
         assert_eq!(
             std::fs::read(extract_dir.join("src/nested/inner.txt")).unwrap(),
             b"nested content"
@@ -722,9 +789,12 @@ mod tests {
         std::fs::write(b_dir.join("two.txt"), b"two").unwrap();
 
         let sevenz_path = dir.join("multi.7z");
-        create_7z(vec![a_dir.join("one.txt"), b_dir.join("two.txt")], sevenz_path.clone())
-            .await
-            .unwrap();
+        create_7z(
+            vec![a_dir.join("one.txt"), b_dir.join("two.txt")],
+            sevenz_path.clone(),
+        )
+        .await
+        .unwrap();
 
         let extract_dir = dir.join("extracted");
         extract_7z(sevenz_path, extract_dir.clone()).await.unwrap();
@@ -766,23 +836,39 @@ mod tests {
             big_header.set_size(1000);
             big_header.set_mode(0o644);
             big_header.set_cksum();
-            builder.append_data(&mut big_header, "too_big.bin", &vec![0u8; 1000][..]).unwrap();
+            builder
+                .append_data(&mut big_header, "too_big.bin", &vec![0u8; 1000][..])
+                .unwrap();
 
             let mut small_header = tar::Header::new_gnu();
             small_header.set_size(b"small enough".len() as u64);
             small_header.set_mode(0o644);
             small_header.set_cksum();
-            builder.append_data(&mut small_header, "fine.txt", &b"small enough"[..]).unwrap();
+            builder
+                .append_data(&mut small_header, "fine.txt", &b"small enough"[..])
+                .unwrap();
 
             builder.finish().unwrap();
         }
 
         let dest = dir.join("dest");
-        extract_tar_with_limits(tar_path, dest.clone(), TarCompression::Plain, 100, 1_000_000)
-            .await
-            .unwrap();
-        assert!(!dest.join("too_big.bin").exists(), "entry over the per-entry limit must be skipped");
-        assert_eq!(std::fs::read(dest.join("fine.txt")).unwrap(), b"small enough");
+        extract_tar_with_limits(
+            tar_path,
+            dest.clone(),
+            TarCompression::Plain,
+            100,
+            1_000_000,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !dest.join("too_big.bin").exists(),
+            "entry over the per-entry limit must be skipped"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("fine.txt")).unwrap(),
+            b"small enough"
+        );
     }
 
     #[tokio::test]
@@ -804,7 +890,10 @@ mod tests {
         // directory's own name), sevenz_rust2::compress_to_path on a
         // directory names entries *relative to that directory itself* -
         // no extra "src/" prefix layer.
-        assert_eq!(std::fs::read(extract_dir.join("top.txt")).unwrap(), b"top level");
+        assert_eq!(
+            std::fs::read(extract_dir.join("top.txt")).unwrap(),
+            b"top level"
+        );
         assert_eq!(
             std::fs::read(extract_dir.join("nested/inner.txt")).unwrap(),
             b"nested content"
@@ -826,8 +915,14 @@ mod tests {
         extract_7z_with_limits(archive_path, dest.clone(), 100, 1_000_000)
             .await
             .unwrap();
-        assert!(!dest.join("too_big.bin").exists(), "entry over the per-entry limit must be skipped");
-        assert_eq!(std::fs::read(dest.join("fine.txt")).unwrap(), b"small enough");
+        assert!(
+            !dest.join("too_big.bin").exists(),
+            "entry over the per-entry limit must be skipped"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("fine.txt")).unwrap(),
+            b"small enough"
+        );
     }
 
     #[tokio::test]
@@ -847,6 +942,9 @@ mod tests {
         // them blow a 250-byte total budget - must abort with an error
         // rather than silently keep extracting past it.
         let result = extract_7z_with_limits(archive_path, dest, 1_000, 250).await;
-        assert!(result.is_err(), "extraction must abort once the total budget is exceeded");
+        assert!(
+            result.is_err(),
+            "extraction must abort once the total budget is exceeded"
+        );
     }
 }

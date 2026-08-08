@@ -31,7 +31,10 @@ pub fn list_network_mounts() -> Vec<NetworkMount> {
         .filter(|mount| !mount.root().is_native())
         .filter_map(|mount| {
             let path = mount.root().path()?;
-            Some(NetworkMount { name: mount.name().to_string(), path })
+            Some(NetworkMount {
+                name: mount.name().to_string(),
+                path,
+            })
         })
         .collect()
 }
@@ -47,23 +50,27 @@ mod tests {
     // run by default - `cargo test -- --ignored network_locations` to run
     // it explicitly, same opt-in convention as the indexer benchmark and
     // trash round-trip tests elsewhere in this codebase.
+    type Outcome =
+        std::rc::Rc<std::cell::RefCell<Option<Result<Option<std::path::PathBuf>, glib::Error>>>>;
+
     #[test]
     #[ignore]
     fn connect_to_server_round_trip_mounts_and_produces_a_browsable_local_path() {
         let main_loop = glib::MainLoop::new(None, false);
         let main_loop_quit = main_loop.clone();
-        let outcome: std::rc::Rc<std::cell::RefCell<Option<Result<Option<std::path::PathBuf>, glib::Error>>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let outcome: Outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
         let outcome_write = outcome.clone();
 
         glib::MainContext::default().spawn_local(async move {
             let file = gio::File::for_uri("ftp://ftp.gnu.org/");
             let mount_operation = gio::MountOperation::new();
             mount_operation.set_anonymous(true);
-            mount_operation.connect_ask_password(|op, _message, _default_user, _default_domain, _flags| {
-                op.set_anonymous(true);
-                op.reply(gio::MountOperationResult::Handled);
-            });
+            mount_operation.connect_ask_password(
+                |op, _message, _default_user, _default_domain, _flags| {
+                    op.set_anonymous(true);
+                    op.reply(gio::MountOperationResult::Handled);
+                },
+            );
             let result = file
                 .mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&mount_operation))
                 .await;
@@ -84,10 +91,16 @@ mod tests {
         // this mirror happens to list as empty at "/" (verified independently
         // via the `gio list` CLI, so that's the server's behavior, not a bug
         // here) and could differ across servers/mirrors regardless.
-        assert!(path.to_string_lossy().contains("gvfs"), "expected a gvfsd-fuse path, got {path:?}");
+        assert!(
+            path.to_string_lossy().contains("gvfs"),
+            "expected a gvfsd-fuse path, got {path:?}"
+        );
         let metadata =
             std::fs::metadata(&path).expect("std::fs::metadata should read the mounted ftp root");
-        assert!(metadata.is_dir(), "expected the mounted ftp root to be a directory");
+        assert!(
+            metadata.is_dir(),
+            "expected the mounted ftp root to be a directory"
+        );
         std::fs::read_dir(&path).expect("std::fs::read_dir should succeed on the mounted ftp root");
     }
 }

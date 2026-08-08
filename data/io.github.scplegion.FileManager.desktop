@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Ultimate File Manager
+GenericName=File Manager
+Comment=Native GTK4/libadwaita file manager with syntax-highlighted preview, archive support, and a Lua plugin system
+Exec=filemanager %f
+Icon=io.github.scplegion.FileManager
+Terminal=false
+Categories=System;FileTools;FileManager;GTK;GNOME;
+MimeType=inode/directory;
+StartupNotify=true
+Keywords=files;explorer;browser;manager;archive;plugin;

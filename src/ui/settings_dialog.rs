@@ -1,3 +1,11 @@
+// `adw::PreferencesWindow` (and its builder/`add` methods, used throughout
+// this file) is deprecated since libadwaita 1.6 in favor of
+// `adw::PreferencesDialog`, which has a different presentation model
+// (dialog overlay vs. top-level window) and builder surface. Migrating is
+// a real, behavior-affecting refactor, out of scope for a lint-only
+// cleanup — suppressed here rather than worked around.
+#![allow(deprecated)]
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -322,7 +330,8 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
 
     let debounce_row = adw::SpinRow::with_range(100.0, 5000.0, 100.0);
     debounce_row.set_title("Watcher debounce (ms)");
-    debounce_row.set_subtitle("How long to wait after a filesystem change before refreshing the view");
+    debounce_row
+        .set_subtitle("How long to wait after a filesystem change before refreshing the view");
     debounce_row.set_value(current.settings.watcher_debounce_ms as f64);
     {
         let config = config.clone();
@@ -398,7 +407,11 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let subtitle = if summary.is_empty() { "(none)".to_string() } else { summary };
+            let subtitle = if summary.is_empty() {
+                "(none)".to_string()
+            } else {
+                summary
+            };
             roots_row.set_subtitle(&subtitle);
             schedule_index_rebuild(&pending_index_rebuild, &state);
         });
@@ -464,7 +477,9 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
             .build();
         let plugins_group = adw::PreferencesGroup::builder()
             .title("Plugins")
-            .description("Loaded from ~/.config/FileManager/plugins \u{2014} changes take effect on restart")
+            .description(
+                "Loaded from ~/.config/FileManager/plugins \u{2014} changes take effect on restart",
+            )
             .build();
 
         let infos = plugin_manager.registry().plugin_infos();
@@ -487,7 +502,11 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
                     format!("v{} \u{2014} {}", info.version, info.description)
                 };
 
-                let title = if info.name.is_empty() { info.id.clone() } else { info.name.clone() };
+                let title = if info.name.is_empty() {
+                    info.id.clone()
+                } else {
+                    info.name.clone()
+                };
                 let row = adw::SwitchRow::builder()
                     .title(title)
                     .subtitle(subtitle)

@@ -87,9 +87,18 @@ pub enum EventPayload {
     None,
     Dir(PathBuf),
     Paths(Vec<PathBuf>),
-    Pasted { sources: Vec<PathBuf>, dest: PathBuf },
-    Renamed { from: PathBuf, to: PathBuf },
+    Pasted {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+    },
+    Renamed {
+        from: PathBuf,
+        to: PathBuf,
+    },
 }
+
+/// Callback for a subscribed event hook - see `HookReg::callback`.
+type HookCallback = Box<dyn Fn(&EventPayload) -> Result<(), String>>;
 
 /// A single registered event hook. Owned by `PluginRegistry::hooks` behind an
 /// `Rc` so the drain loop can clone the whole hook list *out* of the
@@ -101,7 +110,7 @@ pub struct HookReg {
     /// counts toward the 5-strikes auto-disable; it must never panic (the
     /// Lua backend maps every `mlua::Error` to `Err(String)` rather than
     /// letting anything unwind).
-    pub callback: Box<dyn Fn(&EventPayload) -> Result<(), String>>,
+    pub callback: HookCallback,
     pub error_count: Cell<u32>,
     pub disabled: Cell<bool>,
 }
@@ -129,6 +138,10 @@ pub struct MenuContext {
     pub current_dir: PathBuf,
 }
 
+/// Callback for a registered context-menu action - see
+/// `MenuActionReg::callback`.
+type MenuActionCallback = Box<dyn Fn(&MenuContext) -> Result<(), String>>;
+
 /// A single registered context-menu action. Owned by
 /// `PluginRegistry::menu_actions` behind an `Rc` so `dispatch_menu_action`
 /// can clone the matching entry *out* of the `RefCell` before invoking its
@@ -140,7 +153,7 @@ pub struct MenuActionReg {
     /// plugin had already registered - collision-free by construction
     /// (never derived from the user-facing, possibly-duplicate `label`).
     pub action_id: String,
-    pub callback: Box<dyn Fn(&MenuContext) -> Result<(), String>>,
+    pub callback: MenuActionCallback,
 }
 
 /// A single registered custom-column provider. Owned by
@@ -217,12 +230,7 @@ impl PluginRegistry {
         }
     }
 
-    pub fn register_hook(
-        &self,
-        plugin_id: String,
-        kind: EventKind,
-        callback: Box<dyn Fn(&EventPayload) -> Result<(), String>>,
-    ) {
+    pub fn register_hook(&self, plugin_id: String, kind: EventKind, callback: HookCallback) {
         self.hooks.borrow_mut().push(Rc::new(HookReg {
             plugin_id,
             kind,
@@ -235,10 +243,10 @@ impl PluginRegistry {
     /// Enqueues `(kind, payload)` and schedules a drain on the next
     /// iteration of the GTK main loop via `glib::source::idle_add_local_once`
     /// - **never** invokes a hook synchronously. This is what lets a hook
-    /// itself call `emit` (directly, or indirectly via e.g. `api.navigate` ->
-    /// `reload` -> `emit`) with zero risk of a `RefCell` double-borrow: by
-    /// the time any hook runs, this call has long since returned and no
-    /// borrow from it is outstanding.
+    ///   itself call `emit` (directly, or indirectly via e.g. `api.navigate` ->
+    ///   `reload` -> `emit`) with zero risk of a `RefCell` double-borrow: by
+    ///   the time any hook runs, this call has long since returned and no
+    ///   borrow from it is outstanding.
     pub fn emit(self: &Rc<Self>, kind: EventKind, payload: EventPayload) {
         self.pending_events.borrow_mut().push((kind, payload));
         self.schedule_drain();
@@ -336,7 +344,7 @@ impl PluginRegistry {
         &self,
         plugin_id: String,
         label: String,
-        callback: Box<dyn Fn(&MenuContext) -> Result<(), String>>,
+        callback: MenuActionCallback,
     ) -> String {
         let mut actions = self.menu_actions.borrow_mut();
         let n = actions.iter().filter(|a| a.plugin_id == plugin_id).count();
@@ -407,7 +415,12 @@ impl PluginRegistry {
         let mut columns = self.columns.borrow_mut();
         let n = columns.iter().filter(|c| c.plugin_id == plugin_id).count();
         let id = format!("{plugin_id}.{n}");
-        columns.push(Rc::new(ColumnReg { plugin_id, title, id: id.clone(), provider }));
+        columns.push(Rc::new(ColumnReg {
+            plugin_id,
+            title,
+            id: id.clone(),
+            provider,
+        }));
         id
     }
 
@@ -418,7 +431,11 @@ impl PluginRegistry {
     /// Same "must register in `setup()`" contract as `menu_snapshot`:
     /// anything registered later would never appear as a column.
     pub fn columns_snapshot(&self) -> Vec<(String, String)> {
-        self.columns.borrow().iter().map(|c| (c.id.clone(), c.title.clone())).collect()
+        self.columns
+            .borrow()
+            .iter()
+            .map(|c| (c.id.clone(), c.title.clone()))
+            .collect()
     }
 
     /// Returns the display string for `column_id` at `path`, using
@@ -449,7 +466,12 @@ impl PluginRegistry {
             return cached.clone();
         }
 
-        let column = self.columns.borrow().iter().find(|c| c.id == column_id).cloned();
+        let column = self
+            .columns
+            .borrow()
+            .iter()
+            .find(|c| c.id == column_id)
+            .cloned();
         let Some(column) = column else {
             return String::new();
         };
@@ -485,15 +507,64 @@ pub struct PluginApi {
     state: AppState,
     registry: Rc<PluginRegistry>,
     plugin_id: String,
+    /// Capability strings this plugin declared in its `permissions = {...}`
+    /// table (see `Self::set_permissions`). `Rc<RefCell<_>>`, not a plain
+    /// field, because every clone of a `PluginApi` (one per closure the Lua
+    /// backend builds in `install_api_table`) must see the *same* set once
+    /// it's populated - `set_permissions` is called once, on the original
+    /// `PluginApi` handed to `LuaBackend::load`, strictly *after*
+    /// `install_api_table` has already cloned it into every closure but
+    /// *before* `setup()` (which is the earliest point any of those
+    /// closures could actually run) - see `LuaBackend::load`'s doc comment
+    /// for the exact ordering and why.
+    ///
+    /// Empty (deny-by-default) until set: a plugin that doesn't declare
+    /// `permissions` at all gets none of the gated capabilities below, not
+    /// all of them - the safer failure mode for something a reviewer would
+    /// reasonably flag first (arbitrary filesystem writes / arbitrary
+    /// process execution, both available to every plugin unconditionally
+    /// before this existed).
+    permissions: Rc<RefCell<std::collections::HashSet<String>>>,
 }
+
+/// Capability string gating `PluginApi::write_file` - see
+/// `PluginApi::permissions`.
+pub const PERMISSION_FS_WRITE: &str = "fs.write";
+/// Capability string gating `PluginApi::spawn_command` - see
+/// `PluginApi::permissions`.
+pub const PERMISSION_PROCESS: &str = "process";
 
 impl PluginApi {
     pub fn new(state: AppState, registry: Rc<PluginRegistry>, plugin_id: String) -> Self {
-        PluginApi { state, registry, plugin_id }
+        PluginApi {
+            state,
+            registry,
+            plugin_id,
+            permissions: Rc::new(RefCell::new(std::collections::HashSet::new())),
+        }
     }
 
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
+    }
+
+    /// Replaces this plugin's declared capability set. Called exactly once,
+    /// by the backend, after parsing the plugin's own `permissions` table
+    /// (if any) and before `setup()` runs - see `PluginApi::permissions`'s
+    /// doc comment for why the ordering matters. Every clone of this
+    /// `PluginApi` (already captured by the closures `install_api_table`
+    /// built) observes the update, since the underlying `HashSet` is shared
+    /// via `Rc<RefCell<_>>`.
+    pub fn set_permissions(&self, permissions: impl IntoIterator<Item = String>) {
+        *self.permissions.borrow_mut() = permissions.into_iter().collect();
+    }
+
+    /// Whether this plugin declared `permission` in its `permissions`
+    /// table. Unknown/unrecognized strings are simply never granted -
+    /// there's no separate "invalid permission name" error, a typo'd
+    /// permission just behaves like an undeclared one.
+    pub fn has_permission(&self, permission: &str) -> bool {
+        self.permissions.borrow().contains(permission)
     }
 
     /// `api.log(msg)` - routed through `tracing::info!` (visible with
@@ -519,12 +590,9 @@ impl PluginApi {
         self.state.refresh();
     }
 
-    pub fn register_hook(
-        &self,
-        kind: EventKind,
-        callback: Box<dyn Fn(&EventPayload) -> Result<(), String>>,
-    ) {
-        self.registry.register_hook(self.plugin_id.clone(), kind, callback);
+    pub fn register_hook(&self, kind: EventKind, callback: HookCallback) {
+        self.registry
+            .register_hook(self.plugin_id.clone(), kind, callback);
     }
 
     /// Records a post-load runtime error against this plugin's own id -
@@ -539,12 +607,9 @@ impl PluginApi {
     /// `action_id` (backends generally don't need it - the menu is
     /// populated from `PluginRegistry::menu_snapshot` after every plugin
     /// has loaded).
-    pub fn register_menu_action(
-        &self,
-        label: String,
-        callback: Box<dyn Fn(&MenuContext) -> Result<(), String>>,
-    ) -> String {
-        self.registry.register_menu_action(self.plugin_id.clone(), label, callback)
+    pub fn register_menu_action(&self, label: String, callback: MenuActionCallback) -> String {
+        self.registry
+            .register_menu_action(self.plugin_id.clone(), label, callback)
     }
 
     /// `api.add_column(title, fn)` - registers a custom, display-only column
@@ -555,7 +620,8 @@ impl PluginApi {
     /// they can't interfere with `handle_sort_change`/`apply_group_for_current_dir`,
     /// which only ever touch the three built-in columns.
     pub fn register_column(&self, title: String, provider: Box<dyn Fn(&Path) -> String>) -> String {
-        self.registry.register_column(self.plugin_id.clone(), title, provider)
+        self.registry
+            .register_column(self.plugin_id.clone(), title, provider)
     }
 
     /// `api.confirm(heading, body, fn)` - a Yes/No dialog; `fn` runs with no
@@ -585,6 +651,15 @@ impl PluginApi {
     /// `Err(message)` rather than panicking/propagating a Rust error, so the
     /// Lua backend can translate this into the idiomatic `nil, err`
     /// multi-return instead of raising.
+    ///
+    /// Deliberately **not** gated by a permission, unlike `write_file`/
+    /// `spawn_command` below: reading a file whose path the plugin author
+    /// already has to know/construct is materially lower-risk than writing
+    /// arbitrary files or executing arbitrary processes, and gating it too
+    /// would break the common "read a config file, compute something"
+    /// pattern for zero-permission plugins. If that tradeoff turns out to
+    /// be wrong, add a `PERMISSION_FS_READ` following the exact same
+    /// pattern as the two constants below.
     pub fn read_file(&self, path: &Path) -> Result<String, String> {
         let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
         if metadata.len() > MAX_PLUGIN_READ_BYTES {
@@ -598,8 +673,17 @@ impl PluginApi {
     }
 
     /// `api.write_file(path, contents)` - synchronous `std::fs::write`, same
-    /// main-thread-blocking tradeoff as `read_file`.
+    /// main-thread-blocking tradeoff as `read_file`. Gated behind the
+    /// `"fs.write"` permission (see `PluginApi::permissions`): a plugin that
+    /// doesn't declare it gets a plain `Err`, the same shape as any other
+    /// I/O failure, rather than a crash or a silently-ignored write.
     pub fn write_file(&self, path: &Path, contents: &str) -> Result<(), String> {
+        if !self.has_permission(PERMISSION_FS_WRITE) {
+            return Err(format!(
+                "permission denied: plugin '{}' must declare \"{PERMISSION_FS_WRITE}\" in its permissions table to call write_file",
+                self.plugin_id
+            ));
+        }
         std::fs::write(path, contents).map_err(|e| e.to_string())
     }
 
@@ -611,15 +695,31 @@ impl PluginApi {
     /// thread - it lives entirely inside `glib::MainContext::default()
     /// .spawn_local`, invoked only after the result comes back over the
     /// `async_channel`, so it never has to be `Send` itself.
+    ///
+    /// Gated behind the `"process"` permission (see `PluginApi::permissions`):
+    /// unlike every other `PluginApi` method, this one can return `Err`
+    /// *before* ever touching `RUNTIME`/`on_exit` - a denied call never
+    /// spawns anything and never invokes the callback, so a caller (the Lua
+    /// backend) must check the `Result` rather than assuming `on_exit` will
+    /// eventually run.
     pub fn spawn_command(
         &self,
         program: String,
         args: Vec<String>,
         on_exit: Box<dyn Fn(i32, String, String)>,
-    ) {
+    ) -> Result<(), String> {
+        if !self.has_permission(PERMISSION_PROCESS) {
+            return Err(format!(
+                "permission denied: plugin '{}' must declare \"{PERMISSION_PROCESS}\" in its permissions table to call spawn",
+                self.plugin_id
+            ));
+        }
         let (sender, receiver) = async_channel::unbounded::<(i32, String, String)>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let output = tokio::process::Command::new(&program).args(&args).output().await;
+            let output = tokio::process::Command::new(&program)
+                .args(&args)
+                .output()
+                .await;
             let result = match output {
                 Ok(output) => (
                     output.status.code().unwrap_or(-1),
@@ -636,5 +736,724 @@ impl PluginApi {
                 on_exit(code, stdout, stderr);
             }
         });
+        Ok(())
+    }
+}
+
+/// Shared lock for every test in this crate that pumps
+/// `glib::MainContext::default()`. `PluginRegistry::emit` schedules its drain
+/// via the free function `glib::source::idle_add_local_once`, which targets
+/// the *global* default main context (`g_main_context_default()`), not a
+/// context private to the calling thread. `cargo test`'s default parallel
+/// harness runs tests on a pool of OS threads, so two such tests running at
+/// once could dispatch or interfere with each other's pending idle sources.
+/// Acquiring this lock first (see `glib_test_lock` below and its callers in
+/// `lua_backend.rs`) serializes every test that touches the main loop,
+/// regardless of which backend (this registry directly, or a real `AppState`
+/// via the Lua bridge) is under test.
+#[cfg(test)]
+pub(crate) static GLIB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn glib_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    GLIB_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A single, lazily-spawned OS thread shared by **every** test in this
+/// crate that touches `glib::MainContext::default()` - whether or not it
+/// also touches GTK. Declared once at module scope (not inside either
+/// function below) specifically so `run_on_gtk_test_thread` and
+/// `dispatch_to_shared_test_thread` hand work to the *same* physical
+/// thread, never two independent ones.
+///
+/// Why this has to be one thread for *everyone*, not just "one thread per
+/// GTK-touching file": a real `AppState` (built by `lua_backend.rs`'s tests
+/// via `run_on_gtk_test_thread`) unconditionally arms a couple of
+/// thread-affine `glib::MainContext::default().spawn_local(...)` futures
+/// that are meant to live for the `AppState`'s whole lifetime (the
+/// filesystem-watcher loop, the background-indexer bridge) - `glib-rs`
+/// pins each such future to whichever OS thread first polls it via an
+/// internal `ThreadGuard`. If a *different* thread (e.g. one of this file's
+/// own `#[test]` fns, on whatever worker `cargo test`'s harness assigned
+/// it) later calls `.iteration()` on the same shared default context and
+/// that poll ends up touching one of those pinned futures, `ThreadGuard`
+/// panics from inside a non-unwind-safe C callback - which **aborts the
+/// whole process** (`SIGABRT`), not just failing one test. Confirmed
+/// empirically: this crate's own `plugins::registry::tests` (this file),
+/// despite never touching GTK or `AppState` at all, still hit exactly this
+/// abort intermittently before every `.iteration()` call anywhere in the
+/// test binary was routed through this one thread.
+#[cfg(test)]
+type SharedTestThreadJob = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+fn shared_test_thread_sender() -> &'static std::sync::mpsc::Sender<SharedTestThreadJob> {
+    use std::sync::OnceLock;
+    use std::sync::mpsc;
+
+    static SENDER: OnceLock<mpsc::Sender<SharedTestThreadJob>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SharedTestThreadJob>();
+        std::thread::spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+        tx
+    })
+}
+
+/// Runs `f` on the shared test thread and blocks for its result - the raw
+/// primitive both `run_on_gtk_test_thread` and every
+/// `glib::MainContext::default()`-touching test helper in this module are
+/// built on. Unlike `run_on_gtk_test_thread`, this never checks or requires
+/// GTK - a pure-Rust test that only needs to pump the main context (no
+/// widgets, no `AppState`) can use this directly and still keep working on
+/// a machine with no display at all.
+#[cfg(test)]
+fn dispatch_to_shared_test_thread<R>(
+    f: impl FnOnce() -> R + Send + std::panic::UnwindSafe + 'static,
+) -> R
+where
+    R: Send + 'static,
+{
+    use std::sync::mpsc;
+
+    let (tx, rx) = mpsc::channel::<std::thread::Result<R>>();
+    shared_test_thread_sender()
+        .send(Box::new(move || {
+            let result = std::panic::catch_unwind(f);
+            let _ = tx.send(result);
+        }))
+        .expect("shared test thread should still be alive");
+    match rx
+        .recv()
+        .expect("shared test thread should send a result back")
+    {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// Dispatches exactly whatever is ready on the default main context right
+/// now, on the shared test thread - mirrors one turn of the real GTK main
+/// loop. Safe to call even when GTK was never initialized in this process.
+#[cfg(test)]
+pub(crate) fn pump_shared_test_main_context_once() {
+    dispatch_to_shared_test_thread(|| {
+        glib::MainContext::default().iteration(false);
+    });
+}
+
+/// Pumps the shared test thread's view of the default main context
+/// repeatedly until nothing is left ready, or `max_iterations` is hit (a
+/// safety bound against a genuine cascade, not a real limit for healthy
+/// code).
+#[cfg(test)]
+pub(crate) fn pump_shared_test_main_context_until_idle(max_iterations: usize) {
+    dispatch_to_shared_test_thread(move || {
+        let ctx = glib::MainContext::default();
+        for _ in 0..max_iterations {
+            if !ctx.iteration(false) {
+                break;
+            }
+        }
+    });
+}
+
+/// Runs `f` on the shared test thread (see `dispatch_to_shared_test_thread`),
+/// first confirming GTK is safe to use there - returning `Some(result)`, or
+/// `None` if GTK isn't usable at all (no display, or some other,
+/// uncoordinated code elsewhere already claimed it on a *different*
+/// thread).
+///
+/// `gtk4-rs` has a hard constraint (see `gtk4-0.11.4/src/rt.rs`, `fn init`/
+/// `fn set_initialized`): once one OS thread successfully calls
+/// `gtk::init()`, GTK may only ever be touched from that exact thread for
+/// the rest of the process - a *different* thread calling `gtk::init()`
+/// afterward doesn't get a recoverable `Err`, it **panics unconditionally**
+/// (`"Attempted to initialize GTK from two different threads."`). `cargo
+/// test`'s default harness runs each `#[test]` fn on a pool of OS worker
+/// threads, so any two GTK-touching tests in *different* files (e.g.
+/// `lua_backend.rs`'s plugin-loading tests and `ui/recent_dialog.rs`'s own
+/// test) that each called `gtk::init()` directly would race and reliably
+/// crash the whole test binary rather than failing one test - confirmed
+/// empirically. Every GTK-touching test anywhere in this crate must go
+/// through this function instead of calling `gtk::init()` itself.
+///
+/// The ownership check inside (`gtk::is_initialized_main_thread()` /
+/// `gtk::is_initialized()`, both public via gtk4-rs's `pub use rt::*;`)
+/// additionally makes even the very first call panic-free: if some other,
+/// uncoordinated GTK-touching code elsewhere in the binary somehow already
+/// claimed GTK first on a different thread, every caller here just
+/// gracefully self-skips (returns `None`) instead of panicking - the same
+/// outward behavior as "no display available". Any panic from *inside* `f`
+/// itself (a genuine assertion failure) is still propagated back to the
+/// calling test thread via `resume_unwind`, so a real bug still shows up as
+/// that test failing, not as a silent skip.
+#[cfg(test)]
+pub(crate) fn run_on_gtk_test_thread<R>(
+    f: impl FnOnce() -> R + Send + std::panic::UnwindSafe + 'static,
+) -> Option<R>
+where
+    R: Send + 'static,
+{
+    use std::sync::OnceLock;
+
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+    let available = *AVAILABLE.get_or_init(|| {
+        dispatch_to_shared_test_thread(|| {
+            if gtk::is_initialized_main_thread() {
+                true
+            } else if gtk::is_initialized() {
+                // Some other OS thread in this process already owns GTK -
+                // calling `gtk::init()` here would panic.
+                false
+            } else {
+                match std::panic::catch_unwind(gtk::init) {
+                    Ok(Ok(())) => {
+                        // `gtk::init()` internally does a one-time
+                        // `g_main_context_acquire` on the default main
+                        // context and deliberately never releases it (see
+                        // gtk4-rs's `rt.rs`, citing
+                        // https://github.com/gtk-rs/gtk-rs-core/issues/186).
+                        // Left as-is, that permanently blocks every *other*
+                        // OS thread in this process from ever
+                        // `.acquire()`-ing/`.iteration()`-ing the same
+                        // context again - including this module's own pure
+                        // tests, which pump `glib::MainContext::default()`
+                        // via `pump_shared_test_main_context_once`/`_until_idle`
+                        // and don't touch GTK at all. Releasing it
+                        // immediately here restores normal acquire/release
+                        // semantics for everyone; safe because nothing that
+                        // runs through this function needs sustained
+                        // ownership of the loop - every `.iteration()` call
+                        // is already a self-contained acquire/dispatch/
+                        // release.
+                        unsafe {
+                            glib::ffi::g_main_context_release(glib::ffi::g_main_context_default());
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        })
+    });
+
+    if !available {
+        return None;
+    }
+
+    Some(dispatch_to_shared_test_thread(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dispatches exactly whatever is ready on the default main context right
+    /// now (our own scheduled idle callback, if any) without blocking to wait
+    /// for anything new - mirrors one turn of the real GTK main loop.
+    ///
+    /// Routed through `pump_shared_test_main_context_once` (the *same*
+    /// shared worker thread `lua_backend.rs`'s GTK tests use), not called
+    /// directly on this test's own `cargo test` worker thread - otherwise a
+    /// thread-affine future armed by one of those tests (e.g. a real
+    /// `AppState`'s filesystem-watcher loop) could get polled from here, on
+    /// a different thread, and trip `glib-rs`'s `ThreadGuard` into an
+    /// unrecoverable process abort. See `pump_shared_test_main_context_once`'s
+    /// doc comment for the full story.
+    fn pump_once() {
+        pump_shared_test_main_context_once();
+    }
+
+    /// Pumps repeatedly until nothing is left ready, or `max_iterations` is
+    /// hit (a safety bound, not a real limit - a healthy drain loop finishes
+    /// in a handful of turns even for a deliberately large event batch). Same
+    /// shared-thread routing as `pump_once`, same reason.
+    fn pump_until_idle(max_iterations: usize) {
+        pump_shared_test_main_context_until_idle(max_iterations);
+    }
+
+    fn sample_plugin(id: &str) -> PluginInfo {
+        PluginInfo {
+            id: id.to_string(),
+            name: String::new(),
+            version: String::new(),
+            description: String::new(),
+            enabled: true,
+            load_error: None,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn emit_does_not_invoke_the_hook_synchronously() {
+        let _guard = glib_test_lock();
+        let registry = PluginRegistry::new();
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_hook = calls.clone();
+        registry.register_hook(
+            "p".to_string(),
+            EventKind::DirChanged,
+            Box::new(move |_payload| {
+                calls_hook.set(calls_hook.get() + 1);
+                Ok(())
+            }),
+        );
+
+        registry.emit(
+            EventKind::DirChanged,
+            EventPayload::Dir(PathBuf::from("/tmp")),
+        );
+        assert_eq!(
+            calls.get(),
+            0,
+            "emit() must never invoke a hook synchronously"
+        );
+
+        pump_once();
+        assert_eq!(
+            calls.get(),
+            1,
+            "the hook should run once the main loop is pumped"
+        );
+    }
+
+    #[test]
+    fn hooks_only_fire_for_their_registered_event_kind() {
+        let _guard = glib_test_lock();
+        let registry = PluginRegistry::new();
+        let dir_changed_calls = Rc::new(Cell::new(0u32));
+        let renamed_calls = Rc::new(Cell::new(0u32));
+        {
+            let c = dir_changed_calls.clone();
+            registry.register_hook(
+                "p".into(),
+                EventKind::DirChanged,
+                Box::new(move |_| {
+                    c.set(c.get() + 1);
+                    Ok(())
+                }),
+            );
+        }
+        {
+            let c = renamed_calls.clone();
+            registry.register_hook(
+                "p".into(),
+                EventKind::FileRenamed,
+                Box::new(move |_| {
+                    c.set(c.get() + 1);
+                    Ok(())
+                }),
+            );
+        }
+
+        registry.emit(
+            EventKind::DirChanged,
+            EventPayload::Dir(PathBuf::from("/tmp")),
+        );
+        pump_until_idle(10);
+
+        assert_eq!(dir_changed_calls.get(), 1);
+        assert_eq!(
+            renamed_calls.get(),
+            0,
+            "a hook must not fire for an event kind it wasn't registered for"
+        );
+    }
+
+    #[test]
+    fn reentrant_emit_from_inside_a_hook_does_not_panic_and_still_dispatches() {
+        let _guard = glib_test_lock();
+        let registry = PluginRegistry::new();
+        let second_calls = Rc::new(Cell::new(0u32));
+        let second_calls_hook = second_calls.clone();
+
+        registry.register_hook("p".to_string(), EventKind::FilesDeleted, {
+            let registry = registry.clone();
+            Box::new(move |_payload| {
+                // Re-enters the registry from inside a hook callback - must
+                // not double-borrow `pending_events`/`hooks`.
+                registry.emit(EventKind::FileRenamed, EventPayload::None);
+                Ok(())
+            })
+        });
+        registry.register_hook(
+            "p".to_string(),
+            EventKind::FileRenamed,
+            Box::new(move |_payload| {
+                second_calls_hook.set(second_calls_hook.get() + 1);
+                Ok(())
+            }),
+        );
+
+        registry.emit(EventKind::FilesDeleted, EventPayload::Paths(vec![]));
+        pump_until_idle(10);
+
+        assert_eq!(
+            second_calls.get(),
+            1,
+            "an event emitted from inside a hook must still reach its own hooks"
+        );
+    }
+
+    #[test]
+    fn drain_caps_events_processed_per_main_loop_turn_then_continues_on_the_next() {
+        let _guard = glib_test_lock();
+        let registry = PluginRegistry::new();
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_hook = calls.clone();
+        registry.register_hook(
+            "p".to_string(),
+            EventKind::FileRenamed,
+            Box::new(move |_payload| {
+                calls_hook.set(calls_hook.get() + 1);
+                Ok(())
+            }),
+        );
+
+        let total_events = MAX_EVENTS_PER_DRAIN + 10;
+        for _ in 0..total_events {
+            registry.emit(EventKind::FileRenamed, EventPayload::None);
+        }
+
+        // One main-loop turn dispatches our single scheduled idle source,
+        // which processes at most MAX_EVENTS_PER_DRAIN before yielding.
+        pump_once();
+        assert_eq!(
+            calls.get(),
+            MAX_EVENTS_PER_DRAIN as u32,
+            "a single drain pass must not process more than the per-turn cap"
+        );
+
+        // The remainder was left queued and a fresh drain rescheduled -
+        // further turns finish it off without losing any events.
+        pump_until_idle(10);
+        assert_eq!(calls.get(), total_events as u32);
+    }
+
+    #[test]
+    fn hook_auto_disables_after_max_consecutive_errors() {
+        let _guard = glib_test_lock();
+        let registry = PluginRegistry::new();
+        registry.add_plugin(sample_plugin("flaky"));
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_hook = calls.clone();
+        registry.register_hook(
+            "flaky".to_string(),
+            EventKind::DirChanged,
+            Box::new(move |_payload| {
+                calls_hook.set(calls_hook.get() + 1);
+                Err("boom".to_string())
+            }),
+        );
+
+        for _ in 0..(MAX_CONSECUTIVE_HOOK_ERRORS as usize + 5) {
+            registry.emit(
+                EventKind::DirChanged,
+                EventPayload::Dir(PathBuf::from("/tmp")),
+            );
+            pump_until_idle(10);
+        }
+
+        assert_eq!(
+            calls.get(),
+            MAX_CONSECUTIVE_HOOK_ERRORS,
+            "the hook must stop being invoked once it's auto-disabled"
+        );
+        let info = registry
+            .plugin_infos()
+            .into_iter()
+            .find(|p| p.id == "flaky")
+            .unwrap();
+        assert_eq!(info.last_error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn hook_error_count_resets_after_a_successful_call() {
+        let _guard = glib_test_lock();
+        let registry = PluginRegistry::new();
+        registry.add_plugin(sample_plugin("flaky2"));
+        let should_fail = Rc::new(Cell::new(true));
+        let calls = Rc::new(Cell::new(0u32));
+        let should_fail_hook = should_fail.clone();
+        let calls_hook = calls.clone();
+        registry.register_hook(
+            "flaky2".to_string(),
+            EventKind::DirChanged,
+            Box::new(move |_payload| {
+                calls_hook.set(calls_hook.get() + 1);
+                if should_fail_hook.get() {
+                    Err("boom".to_string())
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+
+        let just_under_threshold = MAX_CONSECUTIVE_HOOK_ERRORS as usize - 1;
+
+        // One short of the disable threshold.
+        for _ in 0..just_under_threshold {
+            registry.emit(
+                EventKind::DirChanged,
+                EventPayload::Dir(PathBuf::from("/tmp")),
+            );
+            pump_until_idle(10);
+        }
+        // A success resets the streak.
+        should_fail.set(false);
+        registry.emit(
+            EventKind::DirChanged,
+            EventPayload::Dir(PathBuf::from("/tmp")),
+        );
+        pump_until_idle(10);
+        should_fail.set(true);
+
+        // One short of the threshold again - if the reset hadn't happened,
+        // this alone would already have disabled the hook.
+        for _ in 0..just_under_threshold {
+            registry.emit(
+                EventKind::DirChanged,
+                EventPayload::Dir(PathBuf::from("/tmp")),
+            );
+            pump_until_idle(10);
+        }
+        let expected_so_far = (just_under_threshold * 2 + 1) as u32;
+        assert_eq!(
+            calls.get(),
+            expected_so_far,
+            "a success between failure streaks must reset the counter, not disable the hook early"
+        );
+
+        // One more failure completes a fresh streak of MAX_CONSECUTIVE_HOOK_ERRORS.
+        registry.emit(
+            EventKind::DirChanged,
+            EventPayload::Dir(PathBuf::from("/tmp")),
+        );
+        pump_until_idle(10);
+        assert_eq!(calls.get(), expected_so_far + 1);
+
+        // Now disabled - further emits must not reach it.
+        registry.emit(
+            EventKind::DirChanged,
+            EventPayload::Dir(PathBuf::from("/tmp")),
+        );
+        pump_until_idle(10);
+        assert_eq!(
+            calls.get(),
+            expected_so_far + 1,
+            "hook should be disabled now"
+        );
+    }
+
+    #[test]
+    fn register_menu_action_generates_collision_free_ids_per_plugin() {
+        let registry = PluginRegistry::new();
+        let id_a1 = registry.register_menu_action("a".into(), "First".into(), Box::new(|_| Ok(())));
+        let id_a2 =
+            registry.register_menu_action("a".into(), "Second".into(), Box::new(|_| Ok(())));
+        let id_b1 =
+            registry.register_menu_action("b".into(), "Other plugin".into(), Box::new(|_| Ok(())));
+
+        assert_eq!(id_a1, "a.0");
+        assert_eq!(id_a2, "a.1");
+        assert_eq!(id_b1, "b.0");
+
+        assert_eq!(
+            registry.menu_snapshot(),
+            vec![
+                ("a.0".to_string(), "First".to_string()),
+                ("a.1".to_string(), "Second".to_string()),
+                ("b.0".to_string(), "Other plugin".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn dispatch_menu_action_invokes_the_matching_callback_with_a_fresh_context() {
+        type Seen = Rc<RefCell<Option<(Vec<PathBuf>, PathBuf)>>>;
+
+        let registry = PluginRegistry::new();
+        let seen: Seen = Rc::new(RefCell::new(None));
+        let seen_cb = seen.clone();
+        let id = registry.register_menu_action(
+            "p".into(),
+            "Do Thing".into(),
+            Box::new(move |ctx: &MenuContext| {
+                *seen_cb.borrow_mut() = Some((ctx.selected.clone(), ctx.current_dir.clone()));
+                Ok(())
+            }),
+        );
+
+        let ctx = MenuContext {
+            selected: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+            current_dir: PathBuf::from("/dir"),
+        };
+        registry.dispatch_menu_action(&id, &ctx);
+
+        let seen = seen.borrow();
+        let (selected, dir) = seen.as_ref().expect("callback should have run");
+        assert_eq!(selected, &vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert_eq!(dir, &PathBuf::from("/dir"));
+    }
+
+    #[test]
+    fn dispatch_menu_action_on_an_unknown_id_is_a_safe_no_op() {
+        let registry = PluginRegistry::new();
+        let ctx = MenuContext {
+            selected: vec![],
+            current_dir: PathBuf::from("/"),
+        };
+        registry.dispatch_menu_action("does.not.exist", &ctx); // must not panic
+    }
+
+    #[test]
+    fn dispatch_menu_action_records_last_error_on_failure() {
+        let registry = PluginRegistry::new();
+        registry.add_plugin(sample_plugin("p"));
+        let id = registry.register_menu_action(
+            "p".into(),
+            "Fails".into(),
+            Box::new(|_| Err("nope".to_string())),
+        );
+        let ctx = MenuContext {
+            selected: vec![],
+            current_dir: PathBuf::from("/"),
+        };
+        registry.dispatch_menu_action(&id, &ctx);
+
+        let info = registry
+            .plugin_infos()
+            .into_iter()
+            .find(|p| p.id == "p")
+            .unwrap();
+        assert_eq!(info.last_error.as_deref(), Some("nope"));
+    }
+
+    #[test]
+    fn register_column_generates_collision_free_ids_and_snapshot_preserves_order() {
+        let registry = PluginRegistry::new();
+        let id_a1 = registry.register_column("a".into(), "Ext".into(), Box::new(|_| String::new()));
+        let id_a2 = registry.register_column("a".into(), "Git".into(), Box::new(|_| String::new()));
+        assert_eq!(id_a1, "a.0");
+        assert_eq!(id_a2, "a.1");
+        assert_eq!(
+            registry.columns_snapshot(),
+            vec![
+                ("a.0".to_string(), "Ext".to_string()),
+                ("a.1".to_string(), "Git".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn column_value_caches_after_the_first_lookup_and_does_not_call_the_provider_again() {
+        let registry = PluginRegistry::new();
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_provider = calls.clone();
+        let id = registry.register_column(
+            "p".into(),
+            "Ext".into(),
+            Box::new(move |path| {
+                calls_provider.set(calls_provider.get() + 1);
+                path.extension()
+                    .map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            }),
+        );
+
+        let path = PathBuf::from("/some/file.txt");
+        assert_eq!(registry.column_value(&id, &path), "txt");
+        assert_eq!(registry.column_value(&id, &path), "txt");
+        assert_eq!(registry.column_value(&id, &path), "txt");
+        assert_eq!(
+            calls.get(),
+            1,
+            "a repeated lookup for the same (column, path) must hit the cache, not re-invoke the provider"
+        );
+
+        let other_path = PathBuf::from("/some/other.md");
+        assert_eq!(registry.column_value(&id, &other_path), "md");
+        assert_eq!(calls.get(), 2, "a different path is a fresh cache miss");
+    }
+
+    #[test]
+    fn clear_column_cache_forces_the_provider_to_run_again() {
+        let registry = PluginRegistry::new();
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_provider = calls.clone();
+        let id = registry.register_column(
+            "p".into(),
+            "Ext".into(),
+            Box::new(move |_path| {
+                calls_provider.set(calls_provider.get() + 1);
+                "x".to_string()
+            }),
+        );
+        let path = PathBuf::from("/f");
+        registry.column_value(&id, &path);
+        registry.column_value(&id, &path);
+        assert_eq!(calls.get(), 1);
+
+        registry.clear_column_cache();
+        registry.column_value(&id, &path);
+        assert_eq!(
+            calls.get(),
+            2,
+            "clearing the cache must cause the next lookup to re-invoke the provider"
+        );
+    }
+
+    #[test]
+    fn column_value_for_an_unknown_column_id_returns_empty_string_without_caching() {
+        let registry = PluginRegistry::new();
+        assert_eq!(
+            registry.column_value("nonexistent.0", &PathBuf::from("/f")),
+            ""
+        );
+    }
+
+    #[test]
+    fn plugin_infos_reflects_added_plugins_in_registration_order() {
+        let registry = PluginRegistry::new();
+        registry.add_plugin(sample_plugin("one"));
+        let mut two = sample_plugin("two");
+        two.enabled = false;
+        two.load_error = Some("bad".to_string());
+        registry.add_plugin(two);
+
+        let infos = registry.plugin_infos();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].id, "one");
+        assert_eq!(infos[1].id, "two");
+        assert!(!infos[1].enabled);
+        assert_eq!(infos[1].load_error.as_deref(), Some("bad"));
+    }
+
+    #[test]
+    fn record_plugin_error_on_an_unknown_id_is_a_safe_no_op() {
+        let registry = PluginRegistry::new();
+        registry.record_plugin_error("ghost", "boom".to_string()); // must not panic
+        assert!(registry.plugin_infos().is_empty());
+    }
+
+    #[test]
+    fn event_kind_name_and_from_name_round_trip_for_every_variant() {
+        for kind in [
+            EventKind::Startup,
+            EventKind::DirChanged,
+            EventKind::FilesDeleted,
+            EventKind::FilesPasted,
+            EventKind::FileRenamed,
+        ] {
+            assert_eq!(EventKind::from_name(kind.name()), Some(kind));
+        }
+        assert_eq!(EventKind::from_name("not-a-real-event"), None);
     }
 }

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="folder" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62a0ea"/>
+      <stop offset="1" stop-color="#1c71d8"/>
+    </linearGradient>
+    <linearGradient id="tab" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#99c1f1"/>
+      <stop offset="1" stop-color="#62a0ea"/>
+    </linearGradient>
+  </defs>
+
+  <!-- folder tab -->
+  <path d="M14 34 h34 l10 12 h56 a6 6 0 0 1 6 6 v6 H14 z" fill="url(#tab)"/>
+
+  <!-- folder body -->
+  <rect x="14" y="46" width="106" height="62" rx="9" fill="url(#folder)"/>
+  <rect x="14" y="46" width="106" height="14" rx="7" fill="#3584e4" opacity="0.35"/>
+
+  <!-- scripting/plugin accent: a small "</>" tag on the folder face -->
+  <g fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity="0.95">
+    <path d="M48 68 L38 79 L48 90"/>
+    <path d="M80 68 L90 79 L80 90"/>
+    <path d="M69 64 L59 94"/>
+  </g>
+
+  <!-- purple "plugin" spark, echoing libadwaita accent purple -->
+  <circle cx="100" cy="30" r="10" fill="#9141ac"/>
+  <path d="M100 22 v16 M92 30 h16" stroke="#f6f5f4" stroke-width="2.4" stroke-linecap="round"/>
+</svg>

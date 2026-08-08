@@ -4,8 +4,9 @@ use libadwaita::prelude::*;
 
 use crate::core::app_state::AppState;
 
-const SUPPORTED_SCHEMES: [&str; 7] =
-    ["smb://", "sftp://", "ssh://", "ftp://", "ftps://", "dav://", "davs://"];
+const SUPPORTED_SCHEMES: [&str; 7] = [
+    "smb://", "sftp://", "ssh://", "ftp://", "ftps://", "dav://", "davs://",
+];
 
 // Same "small, global, most-recent-first" shape as a shell/browser history,
 // not a full bookmark manager - capped so `Settings.network_history` (and
@@ -94,7 +95,10 @@ pub fn show_connect_to_server(parent: Option<&gtk::Window>, state: AppState) {
             .css_classes(vec!["boxed-list".to_string()])
             .build();
         for address in &history {
-            let row = adw::ActionRow::builder().title(address.as_str()).activatable(true).build();
+            let row = adw::ActionRow::builder()
+                .title(address.as_str())
+                .activatable(true)
+                .build();
             list_box.append(&row);
         }
         content_box.append(&recent_heading);
@@ -230,19 +234,27 @@ mod tests {
 
     #[test]
     fn record_network_history_moves_a_repeated_address_to_front_without_duplicating() {
-        let mut history =
-            vec!["smb://a".to_string(), "sftp://b".to_string(), "ftp://c".to_string()];
+        let mut history = vec![
+            "smb://a".to_string(),
+            "sftp://b".to_string(),
+            "ftp://c".to_string(),
+        ];
         record_network_history(&mut history, "sftp://b");
         assert_eq!(
             history,
-            vec!["sftp://b".to_string(), "smb://a".to_string(), "ftp://c".to_string()]
+            vec![
+                "sftp://b".to_string(),
+                "smb://a".to_string(),
+                "ftp://c".to_string()
+            ]
         );
     }
 
     #[test]
     fn record_network_history_caps_at_the_limit() {
-        let mut history: Vec<String> =
-            (0..NETWORK_HISTORY_LIMIT).map(|i| format!("smb://host{i}")).collect();
+        let mut history: Vec<String> = (0..NETWORK_HISTORY_LIMIT)
+            .map(|i| format!("smb://host{i}"))
+            .collect();
         record_network_history(&mut history, "smb://newest");
         assert_eq!(history.len(), NETWORK_HISTORY_LIMIT);
         assert_eq!(history.first(), Some(&"smb://newest".to_string()));
