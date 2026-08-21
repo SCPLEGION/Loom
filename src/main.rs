@@ -33,6 +33,7 @@ fn main() -> glib::ExitCode {
     app.connect_activate(move |app| {
         adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
         let config = std::rc::Rc::new(crate::core::config::ConfigStore::load_or_default());
+        ui::theme::apply_theme(config.snapshot().settings.theme.as_deref());
         let folder_db = crate::core::folder_db::FolderDb::open_default()
             .ok()
             .map(std::rc::Rc::new);

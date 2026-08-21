@@ -358,6 +358,43 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
 
     general_page.add(&general_group);
 
+    // --- Appearance group: optional CSS theme (ui::theme). "System
+    // Default" (index 0, None) applies no custom stylesheet at all - the
+    // presets are opt-in, never forced. `~/.config/Loom/custom.css`, if
+    // present, always layers on top regardless of this selection (see
+    // `ui::theme::apply_theme`'s doc comment) - there's no UI control for
+    // that file itself, it's a hand-edited escape hatch, not app-managed
+    // config.
+    let appearance_group = adw::PreferencesGroup::builder().title("Appearance").build();
+    let theme_names: Vec<&str> = crate::ui::theme::THEME_CHOICES
+        .iter()
+        .map(|(_, name)| *name)
+        .collect();
+    let theme_row = adw::ComboRow::builder()
+        .title("Theme")
+        .subtitle("Optional custom styling - a hand-edited ~/.config/Loom/custom.css, if present, always applies on top of this")
+        .model(&gtk::StringList::new(&theme_names))
+        .build();
+    let current_theme_index = crate::ui::theme::THEME_CHOICES
+        .iter()
+        .position(|(id, _)| *id == current.settings.theme.as_deref())
+        .unwrap_or(0) as u32;
+    theme_row.set_selected(current_theme_index);
+    {
+        let config = config.clone();
+        theme_row.connect_selected_notify(move |row| {
+            let Some((theme_id, _)) = crate::ui::theme::THEME_CHOICES.get(row.selected() as usize)
+            else {
+                return;
+            };
+            let theme_id = theme_id.map(|s| s.to_string());
+            config.update(|c| c.settings.theme.clone_from(&theme_id));
+            crate::ui::theme::apply_theme(theme_id.as_deref());
+        });
+    }
+    appearance_group.add(&theme_row);
+    general_page.add(&appearance_group);
+
     // --- Indexing group (still on the General page - index_roots/
     // index_config_extensions/index_max_config_bytes are the three new
     // Settings fields from the Core phase) ---

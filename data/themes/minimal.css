@@ -1,0 +1,117 @@
+/* ════════════════════════════════════════════════════════════
+   Minimal — the quiet end of the SCP Legion theme range
+   Same structural bones as scp-legion.css (dark, low-chrome) but with the
+   brand's signature phosphor-green accent, hard edges, and forced
+   monospace all dialed back out: soft neutral grays, small corner radii,
+   the system's default font. For anyone who wants "less UI", not "more
+   brand". Optional (Settings > Appearance > Theme), never the default.
+   ════════════════════════════════════════════════════════════ */
+
+@define-color bg       #1E1E1E;
+@define-color bg_1     #1A1A1A;
+@define-color bg_2     #242424;
+@define-color bg_3     #2A2A2A;
+@define-color line     #2C2C2C;
+@define-color line_2   #333333;
+@define-color fg       #E0E0E0;
+@define-color fg_sub   #A0A0A0;
+@define-color fg_muted #6E6E6E;
+@define-color accent   #8A8A8A;
+@define-color accent_bg #2E2E2E;
+
+@define-color window_bg_color @bg;
+@define-color window_fg_color @fg;
+@define-color view_bg_color @bg_2;
+@define-color view_fg_color @fg;
+@define-color headerbar_bg_color @bg_1;
+@define-color headerbar_fg_color @fg;
+@define-color headerbar_border_color @line;
+@define-color sidebar_bg_color @bg_1;
+@define-color sidebar_fg_color @fg_sub;
+@define-color popover_bg_color @bg_3;
+@define-color popover_fg_color @fg;
+@define-color card_bg_color @bg_1;
+@define-color card_fg_color @fg;
+@define-color accent_color @accent;
+@define-color accent_bg_color @accent_bg;
+@define-color accent_fg_color @fg;
+@define-color borders @line;
+
+window,
+.background {
+  background-color: @bg;
+  color: @fg;
+}
+
+headerbar {
+  background-color: @bg_1;
+  color: @fg;
+  border-bottom: 1px solid @line;
+  box-shadow: none;
+}
+
+button {
+  border-radius: 6px;
+  border: 1px solid @line;
+  background-color: transparent;
+  transition: background-color 120ms ease;
+}
+button:hover {
+  background-color: alpha(#ffffff, 0.06);
+}
+button.suggested-action {
+  background-color: @accent_bg;
+  color: @fg;
+  border-color: @line_2;
+}
+button.flat {
+  border-color: transparent;
+}
+
+entry,
+spinbutton,
+dropdown {
+  border-radius: 6px;
+  border: 1px solid @line;
+  background-color: @bg_2;
+}
+
+row {
+  transition: background-color 120ms ease;
+}
+row:hover {
+  background-color: alpha(#ffffff, 0.04);
+}
+row:selected {
+  background-color: alpha(#ffffff, 0.09);
+}
+
+.sidebar,
+.navigation-sidebar {
+  background-color: @bg_1;
+  border-right: 1px solid @line;
+}
+
+toast {
+  background-color: @bg_3;
+  border-radius: 8px;
+  border: 1px solid @line;
+}
+
+tooltip {
+  background-color: @bg_3;
+  border-radius: 6px;
+  border: 1px solid @line;
+}
+
+scrollbar slider {
+  background-color: @line_2;
+  border-radius: 8px;
+}
+scrollbar slider:hover {
+  background-color: @fg_muted;
+}
+
+separator {
+  background-color: @line;
+}

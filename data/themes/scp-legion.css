@@ -1,0 +1,264 @@
+/* ════════════════════════════════════════════════════════════
+   SCP Legion — the branded "terminal" theme
+   Translated from the SCP Legion Design System (colors_and_type.css /
+   components.css / animations.css - a claude.ai/design project) into GTK4
+   CSS. Optional (Settings > Appearance > Theme), never the default -
+   loaded via gtk::CssProvider only when the user picks it.
+   Source language: pure phosphor-terminal. Near-black backgrounds, signal
+   green accent, hard 1px borders, zero corner radius, monospace
+   everywhere, near-instant (80ms) state transitions - never springs,
+   scale-bounces, or long fades.
+   ════════════════════════════════════════════════════════════ */
+
+@define-color bg          #09090B;
+@define-color bg_1        #0D0D10;
+@define-color bg_2        #111114;
+@define-color bg_3        #18181C;
+@define-color line        #222226;
+@define-color line_2      #2A2A2F;
+@define-color fg          #E4E4E7;
+@define-color fg_sub      #71717A;
+@define-color fg_muted    #52525B;
+@define-color fg_dim      #2A2A2F;
+@define-color green       #4ADE80;
+@define-color green_2     #22C55E;
+@define-color green_bg    #0A1F14;
+@define-color green_edge  #1A3D28;
+@define-color amber       #FACC15;
+@define-color amber_bg    #1C1600;
+@define-color amber_edge  #3A2E00;
+@define-color red         #EF4444;
+@define-color red_bg      #1C0606;
+@define-color red_edge    #3B0D0D;
+
+/* libadwaita's own named colors - remapping these covers most widgets
+   that don't get an explicit rule below, including third-party/plugin
+   widgets this theme was never specifically written for. */
+@define-color window_bg_color @bg;
+@define-color window_fg_color @fg;
+@define-color view_bg_color @bg_2;
+@define-color view_fg_color @fg;
+@define-color headerbar_bg_color @bg_1;
+@define-color headerbar_fg_color @fg;
+@define-color headerbar_border_color @line;
+@define-color headerbar_backdrop_color @bg_1;
+@define-color sidebar_bg_color @bg_1;
+@define-color sidebar_fg_color @fg_sub;
+@define-color sidebar_backdrop_color @bg_1;
+@define-color popover_bg_color @bg_3;
+@define-color popover_fg_color @fg;
+@define-color card_bg_color @bg_1;
+@define-color card_fg_color @fg;
+@define-color dialog_bg_color @bg_1;
+@define-color dialog_fg_color @fg;
+@define-color accent_color @green;
+@define-color accent_bg_color @green_bg;
+@define-color accent_fg_color @green;
+@define-color destructive_color @red;
+@define-color destructive_bg_color @red_bg;
+@define-color destructive_fg_color @red;
+@define-color warning_color @amber;
+@define-color warning_bg_color @amber_bg;
+@define-color success_color @green;
+@define-color success_bg_color @green_bg;
+@define-color borders @line;
+
+* {
+  font-family: "JetBrains Mono", "Courier New", monospace;
+}
+
+window,
+.background {
+  background-color: @bg;
+  color: @fg;
+}
+
+headerbar {
+  background-color: @bg_1;
+  color: @fg;
+  border-bottom: 1px solid @line;
+  box-shadow: none;
+}
+
+button {
+  background-color: transparent;
+  color: @fg_muted;
+  border: 1px solid @line_2;
+  border-radius: 0;
+  transition: background-color 80ms linear, border-color 80ms linear,
+    color 80ms linear;
+}
+button:hover {
+  border-color: @fg;
+  color: @fg;
+}
+button:active,
+button:checked {
+  background-color: @bg_2;
+}
+button.suggested-action {
+  background-color: @green_bg;
+  border-color: @green_edge;
+  color: @green_2;
+}
+button.suggested-action:hover {
+  background-color: #0d2919;
+  border-color: @green;
+  color: @green;
+}
+button.destructive-action {
+  border-color: @red_edge;
+  color: @red;
+}
+button.destructive-action:hover {
+  border-color: @red;
+}
+button.flat {
+  border-color: transparent;
+}
+button.flat:hover {
+  border-color: @line_2;
+}
+
+entry,
+spinbutton,
+dropdown,
+dropdown > button {
+  background-color: @bg_2;
+  color: @fg;
+  border: 1px solid @line_2;
+  border-radius: 0;
+  caret-color: @green;
+  box-shadow: none;
+}
+entry:focus-within,
+dropdown:focus-within {
+  border-color: @green;
+}
+entry placeholdertext {
+  color: @fg_muted;
+}
+
+checkbutton check,
+radiobutton radio {
+  background-color: @bg_2;
+  border: 1px solid @line_2;
+  border-radius: 0;
+}
+checkbutton check:checked,
+radiobutton radio:checked {
+  background-color: @green_bg;
+  border-color: @green_edge;
+  color: @green;
+}
+
+switch {
+  background-color: @bg_2;
+  border: 1px solid @line_2;
+  border-radius: 0;
+}
+switch:checked {
+  background-color: @green_bg;
+  border-color: @green_edge;
+}
+switch slider {
+  background-color: @fg_muted;
+  border-radius: 0;
+}
+switch:checked slider {
+  background-color: @green;
+}
+
+list,
+.view,
+columnview,
+columnview.view,
+listview {
+  background-color: @bg;
+  color: @fg;
+}
+columnview > header,
+columnview header {
+  background-color: @bg_1;
+  border-bottom: 1px solid @line;
+  color: @fg_muted;
+}
+row {
+  transition: background-color 80ms linear;
+}
+row:hover {
+  background-color: @bg_2;
+}
+row:selected,
+columnview row:selected {
+  background-color: @green_bg;
+  color: @fg;
+}
+
+.sidebar,
+.navigation-sidebar {
+  background-color: @bg_1;
+  border-right: 1px solid @line;
+}
+
+toast {
+  background-color: @bg_1;
+  border: 1px solid @line_2;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+tooltip {
+  background-color: @bg_3;
+  border: 1px solid @line_2;
+  border-radius: 0;
+  color: @fg;
+}
+
+.heading {
+  color: @green_2;
+  font-weight: bold;
+}
+
+scrollbar slider {
+  background-color: @line_2;
+  border-radius: 0;
+}
+scrollbar slider:hover {
+  background-color: @fg_muted;
+}
+
+menu,
+popover.menu contents,
+popover contents {
+  background-color: @bg_3;
+  border: 1px solid @line_2;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+progressbar > trough {
+  background-color: @bg_2;
+  border: 1px solid @line_2;
+  border-radius: 0;
+}
+progressbar > trough > progress {
+  background-color: @green_2;
+  border-radius: 0;
+}
+
+separator {
+  background-color: @line;
+}
+
+tabbar,
+.tabbar {
+  background-color: @bg_1;
+  border-bottom: 1px solid @line;
+}
+tab {
+  color: @fg_muted;
+}
+tab:checked {
+  color: @green;
+}

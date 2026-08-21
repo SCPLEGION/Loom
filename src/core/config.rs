@@ -85,6 +85,14 @@ pub struct Settings {
     // it entirely.
     #[serde(default)]
     pub network_history: Vec<String>,
+    // Optional custom GTK CSS theme id ("scp-legion"/"minimal" - see
+    // `data/themes/`), loaded via `gtk::CssProvider` at startup
+    // (`main.rs`) and re-applied live from Settings. `None` means the
+    // system/libadwaita default - a custom theme is opt-in, never forced.
+    // `#[serde(default)]` for the same reason as the fields above: newer
+    // than the config format.
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 impl Default for Settings {
@@ -113,6 +121,7 @@ impl Default for Settings {
             disabled_plugins: Vec::new(),
             visible_columns: Vec::new(),
             network_history: Vec::new(),
+            theme: None,
         }
     }
 }
