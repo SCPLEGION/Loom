@@ -131,9 +131,6 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
             .item()
             .and_downcast::<glib::BoxedAnyObject>()?;
         let entry = boxed.borrow::<FileEntry>();
-        if entry.is_group_header {
-            return None;
-        }
         let file = gio::File::for_path(&entry.path);
         let file_list = gtk::gdk::FileList::from_array(&[file]);
         Some(gtk::gdk::ContentProvider::for_value(&file_list.to_value()))
@@ -170,7 +167,7 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
             .and_downcast::<glib::BoxedAnyObject>()
             .map(|boxed| {
                 let entry = boxed.borrow::<FileEntry>();
-                if !entry.is_group_header && entry.is_dir {
+                if entry.is_dir {
                     entry.path.clone()
                 } else {
                     state.current_dir()
@@ -241,20 +238,6 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
         let compact = config.snapshot().settings.compact_view;
         image.set_pixel_size(if compact { 14 } else { -1 });
         apply_row_density(&label, compact);
-
-        // Synthetic date-bucket header row (see core::fs_model::date_bucket_label
-        // / core::app_state::build_grouped_rows) - render as a bold section
-        // label with no icon/color-dot, and skip the real-file icon-type-guess
-        // and category-rule logic below entirely: a header row has no real
-        // path/content-type to classify.
-        if entry.is_group_header {
-            image.set_icon_name(None);
-            label.set_label(&entry.name);
-            label.add_css_class("heading");
-            color_dot.set_label("");
-            return;
-        }
-        label.remove_css_class("heading");
 
         if entry.is_dir {
             image.set_icon_name(Some("folder-symbolic"));
@@ -360,9 +343,6 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
             .item()
             .and_downcast::<glib::BoxedAnyObject>()?;
         let entry = boxed.borrow::<FileEntry>();
-        if entry.is_group_header {
-            return None;
-        }
         let file = gio::File::for_path(&entry.path);
         let file_list = gtk::gdk::FileList::from_array(&[file]);
         Some(gtk::gdk::ContentProvider::for_value(&file_list.to_value()))
@@ -390,7 +370,7 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
             .and_downcast::<glib::BoxedAnyObject>()
             .map(|boxed| {
                 let entry = boxed.borrow::<FileEntry>();
-                if !entry.is_group_header && entry.is_dir {
+                if entry.is_dir {
                     entry.path.clone()
                 } else {
                     state.current_dir()
@@ -422,9 +402,11 @@ fn bound_grid_item(item: &glib::Object) -> (glib::BoxedAnyObject, gtk::Image, gt
 /// room for a color dot in this layout) and uses full-color content-type
 /// icons rather than list view's flat symbolic ones - bigger, more visually
 /// distinct cells read better at grid-icon size, matching Nautilus's icon
-/// view. Grouping (`GroupBy::Date`) still works structurally (header rows
-/// render as a plain bold label, no icon) but isn't the primary use case
-/// this view is designed for.
+/// view. `GtkGridView` has no `header-factory` (unlike `GtkColumnView` -
+/// see `group_header_factory`), so "group by date" has no visual effect
+/// here: rows still render in date-bucket order (grid view shares
+/// `selection_model`/`sort_model` with the list view), just without section
+/// headers to mark the boundaries.
 fn grid_factory(state_cell: StateCell) -> gtk::SignalListItemFactory {
     let thumbnail_cache: ThumbnailCache = Rc::new(RefCell::new(HashMap::new()));
     let factory = gtk::SignalListItemFactory::new();
@@ -432,14 +414,6 @@ fn grid_factory(state_cell: StateCell) -> gtk::SignalListItemFactory {
     factory.connect_bind(move |_, item| {
         let (boxed, image, label) = bound_grid_item(item);
         let entry = boxed.borrow::<FileEntry>();
-
-        if entry.is_group_header {
-            image.set_icon_name(None);
-            label.set_label(&entry.name);
-            label.add_css_class("heading");
-            return;
-        }
-        label.remove_css_class("heading");
 
         if entry.is_dir {
             image.set_icon_name(Some("folder"));
@@ -485,11 +459,6 @@ fn size_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
         let entry = boxed.borrow::<FileEntry>();
         apply_row_density(&label, config.snapshot().settings.compact_view);
 
-        if entry.is_group_header {
-            label.set_label("");
-            return;
-        }
-
         let text = if entry.is_dir {
             "\u{2014}".to_string()
         } else {
@@ -507,11 +476,6 @@ fn modified_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
         let (boxed, label) = bound_item_label(item);
         let entry = boxed.borrow::<FileEntry>();
         apply_row_density(&label, config.snapshot().settings.compact_view);
-
-        if entry.is_group_header {
-            label.set_label("");
-            return;
-        }
 
         let text = entry
             .modified
@@ -537,11 +501,6 @@ fn type_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
         let (boxed, label) = bound_item_label(item);
         let entry = boxed.borrow::<FileEntry>();
         apply_row_density(&label, config.snapshot().settings.compact_view);
-
-        if entry.is_group_header {
-            label.set_label("");
-            return;
-        }
 
         let text = if entry.is_dir {
             "Folder".to_string()
@@ -571,10 +530,6 @@ fn permissions_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
         let entry = boxed.borrow::<FileEntry>();
         apply_row_density(&label, config.snapshot().settings.compact_view);
 
-        if entry.is_group_header {
-            label.set_label("");
-            return;
-        }
         label.set_label(&crate::core::fs_model::permissions_string(entry.mode));
     });
     factory
@@ -591,10 +546,6 @@ fn owner_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
         let entry = boxed.borrow::<FileEntry>();
         apply_row_density(&label, config.snapshot().settings.compact_view);
 
-        if entry.is_group_header {
-            label.set_label("");
-            return;
-        }
         label.set_label(&crate::core::unix_users::user_name(entry.uid));
     });
     factory
@@ -611,10 +562,6 @@ fn group_factory(config: Rc<ConfigStore>) -> gtk::SignalListItemFactory {
         let entry = boxed.borrow::<FileEntry>();
         apply_row_density(&label, config.snapshot().settings.compact_view);
 
-        if entry.is_group_header {
-            label.set_label("");
-            return;
-        }
         label.set_label(&crate::core::unix_users::group_name(entry.gid));
     });
     factory
@@ -665,6 +612,116 @@ pub(crate) fn modified_sorter() -> gtk::CustomSorter {
     })
 }
 
+/// Maps a `fs_model::date_bucket_label` string to a small integer sort rank
+/// so date buckets order as Today, Yesterday, This Week, This Month, Older,
+/// Unknown Date - alphabetical order would scramble that (e.g. "Older"
+/// sorts before "This Week").
+fn date_bucket_rank(label: &str) -> u8 {
+    match label {
+        "Today" => 0,
+        "Yesterday" => 1,
+        "This Week" => 2,
+        "This Month" => 3,
+        "Older" => 4,
+        _ => 5, // "Unknown Date" (date_bucket_label's own defensive fallback)
+    }
+}
+
+/// Primary sort for "group by date": date bucket first (so same-bucket rows
+/// land in contiguous runs - required for `group_section_sorter` below to
+/// find clean section boundaries), then the same dirs-first/natural-name
+/// order `default_sorter` uses within a bucket. Installed on `sort_model`
+/// directly by `AppState::apply_group_for_current_dir` while grouped,
+/// bypassing the live `column_view.sorter()` link (column-click sorting is
+/// disabled for the duration - see that function's doc comment).
+pub(crate) fn group_sorter() -> gtk::CustomSorter {
+    gtk::CustomSorter::new(|a, b| {
+        let boxed_a = a.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+        let boxed_b = b.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+        let entry_a = boxed_a.borrow::<FileEntry>();
+        let entry_b = boxed_b.borrow::<FileEntry>();
+        let now = std::time::SystemTime::now();
+        let rank_a = date_bucket_rank(crate::core::fs_model::date_bucket_label(
+            entry_a.modified,
+            now,
+        ));
+        let rank_b = date_bucket_rank(crate::core::fs_model::date_bucket_label(
+            entry_b.modified,
+            now,
+        ));
+        let ordering =
+            rank_a
+                .cmp(&rank_b)
+                .then_with(|| match entry_b.is_dir.cmp(&entry_a.is_dir) {
+                    std::cmp::Ordering::Equal => {
+                        natord::compare_ignore_case(&entry_a.name, &entry_b.name)
+                    }
+                    other => other,
+                });
+        to_gtk_ordering(ordering)
+    })
+}
+
+/// Section boundary detector paired with `group_sorter` via `gtk::
+/// SortListModel::set_section_sorter` - compares *only* the date bucket, so
+/// `GtkSectionModel` (which `SortListModel` implements once a section
+/// sorter is set) reports a new section exactly where the bucket changes.
+/// GTK renders one header (via `group_header_factory`) per section this
+/// finds - no synthetic rows involved, unlike the old `is_group_header`
+/// approach this replaced.
+pub(crate) fn group_section_sorter() -> gtk::CustomSorter {
+    gtk::CustomSorter::new(|a, b| {
+        let boxed_a = a.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+        let boxed_b = b.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+        let entry_a = boxed_a.borrow::<FileEntry>();
+        let entry_b = boxed_b.borrow::<FileEntry>();
+        let now = std::time::SystemTime::now();
+        let rank_a = date_bucket_rank(crate::core::fs_model::date_bucket_label(
+            entry_a.modified,
+            now,
+        ));
+        let rank_b = date_bucket_rank(crate::core::fs_model::date_bucket_label(
+            entry_b.modified,
+            now,
+        ));
+        to_gtk_ordering(rank_a.cmp(&rank_b))
+    })
+}
+
+/// Renders the "Today"/"Yesterday"/... section headers `ColumnView.header-
+/// factory` calls once per section boundary `group_section_sorter` finds -
+/// a real `GtkListHeader`, not a row in `store`. Installed on `column_view`
+/// only while grouped (`AppState::apply_group_for_current_dir` clears it
+/// back to `None` for `GroupBy::None`, since a `Some` header factory over a
+/// model with no section sorter would still render exactly one header, at
+/// the very top, covering the whole list).
+pub(crate) fn group_header_factory() -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let header = item.downcast_ref::<gtk::ListHeader>().unwrap();
+        let label = gtk::Label::builder()
+            .halign(gtk::Align::Start)
+            .margin_top(6)
+            .margin_bottom(2)
+            .margin_start(6)
+            .build();
+        label.add_css_class("heading");
+        header.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, item| {
+        let header = item.downcast_ref::<gtk::ListHeader>().unwrap();
+        let label = header.child().and_downcast::<gtk::Label>().unwrap();
+        let Some(boxed) = header.item().and_downcast::<glib::BoxedAnyObject>() else {
+            return;
+        };
+        let entry = boxed.borrow::<FileEntry>();
+        let bucket =
+            crate::core::fs_model::date_bucket_label(entry.modified, std::time::SystemTime::now());
+        label.set_label(bucket);
+    });
+    factory
+}
+
 /// Appends a plugin-registered custom column (Phase 5) to an already-built
 /// `column_view`. Reuses the same `setup_label`/`bound_item_label`/
 /// `apply_row_density` machinery the three built-in text columns
@@ -699,18 +756,7 @@ pub(crate) fn append_plugin_column(
         // panic class this codebase's history has already hit and fixed
         // elsewhere (see `PluginRegistry::dispatch_menu_action`'s doc
         // comment).
-        let (is_group_header, path) = {
-            let entry = boxed.borrow::<FileEntry>();
-            (entry.is_group_header, entry.path.clone())
-        };
-
-        // Synthetic "group by date" header rows have no real path/content -
-        // blank, like the built-in size/modified columns do for the same
-        // rows.
-        if is_group_header {
-            label.set_label("");
-            return;
-        }
+        let path = boxed.borrow::<FileEntry>().path.clone();
 
         let value = registry.column_value(&column_id, &path);
         label.set_label(&value);
@@ -724,7 +770,7 @@ pub(crate) fn append_plugin_column(
 }
 
 // Single call site (`ui::window.rs`), destructured there with named
-// bindings — a type alias for this 11-element tuple would relocate the
+// bindings — a type alias for this 12-element tuple would relocate the
 // complexity without adding clarity.
 #[allow(clippy::type_complexity)]
 pub fn build_file_view(
@@ -741,6 +787,7 @@ pub fn build_file_view(
     gtk::GridView,
     gtk::Stack,
     Vec<(&'static str, gtk::ColumnViewColumn)>,
+    gtk::SortListModel,
 ) {
     let state_cell: StateCell = Rc::new(RefCell::new(None));
 
@@ -900,5 +947,6 @@ pub fn build_file_view(
         grid_view,
         view_stack,
         optional_columns,
+        sort_model,
     )
 }

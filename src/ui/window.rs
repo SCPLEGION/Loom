@@ -198,6 +198,7 @@ fn build_tab(
         grid_view,
         view_stack,
         optional_columns,
+        sort_model,
     ) = crate::ui::file_view::build_file_view(config.clone());
     let (nav_box, back_button, forward_button, up_button, address_entry) =
         crate::ui::toolbar::build_navigation_bar();
@@ -260,6 +261,7 @@ fn build_tab(
         name_column,
         size_column,
         modified_column,
+        sort_model,
         folder_db,
         index_db,
     );
@@ -1014,6 +1016,5 @@ fn entry_from_path(path: &std::path::Path) -> Option<crate::core::fs_model::File
         mode: metadata.mode() & 0o7777,
         uid: metadata.uid(),
         gid: metadata.gid(),
-        is_group_header: false,
     })
 }

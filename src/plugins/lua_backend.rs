@@ -602,6 +602,7 @@ mod tests {
             _grid_view,
             _stack,
             _optional_columns,
+            sort_model,
         ) = crate::ui::file_view::build_file_view(config.clone());
         Some(AppState::new(
             store,
@@ -617,6 +618,7 @@ mod tests {
             name_col,
             size_col,
             mod_col,
+            sort_model,
             None,
             None,
         ))

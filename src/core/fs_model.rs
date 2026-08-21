@@ -21,14 +21,6 @@ pub struct FileEntry {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    // Synthetic rows inserted at display time (see core::folder_db::GroupBy /
-    // the "group by date" feature) to mark a date-bucket header ("Today",
-    // "This Week", ...) within the GTK store. Always `false` for every real,
-    // scanned entry - `scan_directory`/`scan_directory_blocking` never
-    // produce header rows, and `last_entries`/`patch_index_for_dir` must only
-    // ever see `false` here too. Header synthesis happens purely at the
-    // display layer, on top of these real scanned entries.
-    pub is_group_header: bool,
 }
 
 pub async fn scan_directory(dir: PathBuf) -> std::io::Result<Vec<FileEntry>> {
@@ -53,7 +45,6 @@ fn scan_directory_blocking(dir: &Path) -> std::io::Result<Vec<FileEntry>> {
             mode: metadata.mode() & 0o7777,
             uid: metadata.uid(),
             gid: metadata.gid(),
-            is_group_header: false,
         });
     }
     Ok(entries)

@@ -123,6 +123,12 @@ struct AppStateInner {
     name_column: gtk::ColumnViewColumn,
     size_column: gtk::ColumnViewColumn,
     modified_column: gtk::ColumnViewColumn,
+    // Feeds `column_view` (via its `SelectionModel`, see `ui::file_view::
+    // build_file_view`) - `apply_group_for_current_dir` toggles this model's
+    // sorter/section-sorter directly for "group by date" instead of
+    // interleaving synthetic rows into `store`. See `ui::file_view::
+    // group_sorter`/`group_section_sorter`.
+    sort_model: gtk::SortListModel,
     folder_db: Option<Rc<crate::core::folder_db::FolderDb>>,
     last_sorted_dir: RefCell<Option<PathBuf>>,
     last_entries: RefCell<Vec<FileEntry>>,
@@ -201,6 +207,7 @@ impl AppState {
         name_column: gtk::ColumnViewColumn,
         size_column: gtk::ColumnViewColumn,
         modified_column: gtk::ColumnViewColumn,
+        sort_model: gtk::SortListModel,
         folder_db: Option<Rc<crate::core::folder_db::FolderDb>>,
         index_db: Option<Rc<crate::core::index_db::IndexDb>>,
     ) -> Self {
@@ -224,6 +231,7 @@ impl AppState {
             name_column,
             size_column,
             modified_column,
+            sort_model,
             folder_db,
             last_sorted_dir: RefCell::new(None),
             last_entries: RefCell::new(Vec::new()),
@@ -307,12 +315,16 @@ impl AppState {
     /// `GroupBy::None` if unavailable/unset) and:
     /// - `GroupBy::Date`: disables interactive column-click sorting - clears
     ///   the `ColumnView`'s primary sort column and detaches all three
-    ///   columns' sorters - so `SortListModel` leaves the manually
-    ///   bucket-ordered rows `reload()` pushes into the store (via
-    ///   `build_grouped_rows`) alone instead of re-sorting them out from
-    ///   under the grouping.
-    /// - `GroupBy::None`: reattaches each column's normal sorter and
-    ///   delegates to `apply_sort_for_current_dir` to restore the
+    ///   columns' sorters - then points `sort_model` directly at
+    ///   `ui::file_view::group_sorter`/`group_section_sorter` (bypassing the
+    ///   now-inert `column_view.sorter()` link) and gives `column_view` a
+    ///   `group_header_factory`, so GTK itself renders one "Today"/
+    ///   "Yesterday"/... header per date bucket via `GtkSectionModel` -
+    ///   nothing synthetic gets pushed into `store`.
+    /// - `GroupBy::None`: reattaches each column's normal sorter, restores
+    ///   `sort_model`'s sorter to `column_view.sorter()` (the live,
+    ///   column-click-driven one), clears the section sorter/header factory,
+    ///   and delegates to `apply_sort_for_current_dir` to restore the
     ///   remembered/default sort, exactly as before this feature existed.
     ///
     /// Either way, also resyncs the View menu's "group-by" stateful action
@@ -338,6 +350,15 @@ impl AppState {
                 self.0.name_column.set_sorter(None::<&gtk::Sorter>);
                 self.0.size_column.set_sorter(None::<&gtk::Sorter>);
                 self.0.modified_column.set_sorter(None::<&gtk::Sorter>);
+                self.0
+                    .sort_model
+                    .set_sorter(Some(&crate::ui::file_view::group_sorter()));
+                self.0
+                    .sort_model
+                    .set_section_sorter(Some(&crate::ui::file_view::group_section_sorter()));
+                self.0
+                    .column_view
+                    .set_header_factory(Some(&crate::ui::file_view::group_header_factory()));
             }
             crate::core::folder_db::GroupBy::None => {
                 self.0
@@ -349,6 +370,13 @@ impl AppState {
                 self.0
                     .modified_column
                     .set_sorter(Some(&crate::ui::file_view::modified_sorter()));
+                self.0
+                    .sort_model
+                    .set_sorter(self.0.column_view.sorter().as_ref());
+                self.0.sort_model.set_section_sorter(None::<&gtk::Sorter>);
+                self.0
+                    .column_view
+                    .set_header_factory(None::<&gtk::ListItemFactory>);
             }
         }
         self.0.applying_remembered_sort.set(false);
@@ -1040,13 +1068,6 @@ impl AppState {
                 && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
             {
                 let entry = boxed.borrow::<FileEntry>();
-                // Synthetic "group by date" header rows are never real
-                // files - a header must never be treated as a "selected
-                // path" for delete/rename/copy/properties/etc, even if a
-                // user somehow manages to click-select one.
-                if entry.is_group_header {
-                    continue;
-                }
                 paths.push(entry.path.clone());
             }
         }
@@ -1975,26 +1996,18 @@ impl AppState {
                         manager.registry().clear_column_cache();
                     }
 
-                    // `entries` itself (the clean, non-grouped, sorted-by-path
-                    // list) must stay untouched here - `last_entries` below
-                    // and `patch_index_for_dir` further down both need it in
-                    // its original real-files-only form. Only the rows
-                    // actually pushed into the GTK store get swapped for the
-                    // grouped/header-interleaved version when grouping is
-                    // active.
-                    let objects: Vec<glib::BoxedAnyObject> =
-                        if group_by == crate::core::folder_db::GroupBy::Date {
-                            build_grouped_rows(&entries)
-                                .into_iter()
-                                .map(glib::BoxedAnyObject::new)
-                                .collect()
-                        } else {
-                            entries
-                                .iter()
-                                .cloned()
-                                .map(glib::BoxedAnyObject::new)
-                                .collect()
-                        };
+                    // The store only ever holds real, scanned entries now -
+                    // "group by date" is a pure display-time transform
+                    // applied by `apply_group_for_current_dir` via
+                    // `sort_model`'s section sorter and the `ColumnView`'s
+                    // header factory (see `ui::file_view::group_sorter`/
+                    // `group_section_sorter`/`group_header_factory`), not by
+                    // interleaving synthetic rows here.
+                    let objects: Vec<glib::BoxedAnyObject> = entries
+                        .iter()
+                        .cloned()
+                        .map(glib::BoxedAnyObject::new)
+                        .collect();
                     state.0.store.remove_all();
                     state.0.store.extend_from_slice(&objects);
                     *state.0.last_entries.borrow_mut() = entries.clone();
@@ -2029,67 +2042,6 @@ impl AppState {
             }
         });
     }
-}
-
-/// Maps a `fs_model::date_bucket_label` string to a small integer sort rank
-/// so date buckets order as Today, Yesterday, This Week, This Month, Older,
-/// Unknown Date - alphabetical order would scramble that (e.g. "Older"
-/// sorts before "This Week").
-fn group_bucket_rank(label: &str) -> u8 {
-    match label {
-        "Today" => 0,
-        "Yesterday" => 1,
-        "This Week" => 2,
-        "This Month" => 3,
-        "Older" => 4,
-        _ => 5, // "Unknown Date" (date_bucket_label's own defensive fallback)
-    }
-}
-
-/// Re-sorts a clone of `entries` into (date bucket, dirs-first, natural name)
-/// order and interleaves a synthetic header `FileEntry` (`is_group_header:
-/// true`, `name` set to the bucket label) before the first entry of each new
-/// bucket, for the "group by date" display transform.
-///
-/// Pure display-time transform: never mutates `entries` itself, and its
-/// output must only ever be pushed into the GTK store, never into
-/// `last_entries` or passed to `patch_index_for_dir` - both of those must
-/// keep seeing only real, non-header entries in their normal scanned order.
-fn build_grouped_rows(entries: &[FileEntry]) -> Vec<FileEntry> {
-    let now = std::time::SystemTime::now();
-    let mut rows: Vec<FileEntry> = entries.to_vec();
-    rows.sort_by(|a, b| {
-        let rank_a = group_bucket_rank(crate::core::fs_model::date_bucket_label(a.modified, now));
-        let rank_b = group_bucket_rank(crate::core::fs_model::date_bucket_label(b.modified, now));
-        rank_a
-            .cmp(&rank_b)
-            .then_with(|| match b.is_dir.cmp(&a.is_dir) {
-                std::cmp::Ordering::Equal => natord::compare_ignore_case(&a.name, &b.name),
-                other => other,
-            })
-    });
-
-    let mut result = Vec::with_capacity(rows.len() + 6);
-    let mut prev_bucket: Option<&'static str> = None;
-    for entry in rows {
-        let bucket = crate::core::fs_model::date_bucket_label(entry.modified, now);
-        if prev_bucket != Some(bucket) {
-            result.push(FileEntry {
-                name: bucket.to_string(),
-                path: PathBuf::new(),
-                is_dir: false,
-                size: 0,
-                modified: None,
-                mode: 0,
-                uid: 0,
-                gid: 0,
-                is_group_header: true,
-            });
-            prev_bucket = Some(bucket);
-        }
-        result.push(entry);
-    }
-    result
 }
 
 #[cfg(test)]
