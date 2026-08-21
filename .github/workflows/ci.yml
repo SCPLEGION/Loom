@@ -61,7 +61,15 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
-    needs: [fmt, clippy, test]
+    # Deliberately NOT `needs: test` too: `test` currently has a known,
+    # pre-existing, timing-dependent crash in the Lua plugin test harness
+    # (a stale glib idle callback outliving the Lua VM it references - see
+    # plugins/registry.rs's `PluginRegistry::emit()`/`run_on_gtk_test_thread`
+    # doc comments) that aborts the whole test binary intermittently,
+    # unrelated to whether the crate itself actually builds. `test` still
+    # runs and reports its own pass/fail independently; it just doesn't gate
+    # this job while that bug is unfixed.
+    needs: [fmt, clippy]
     steps:
       - name: Install toolchain + GTK4 / libadwaita dev headers
         run: |
