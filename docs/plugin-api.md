@@ -1,14 +1,18 @@
 # Plugin API
 
+> For a full walkthrough — quick start, the permission model explained, every `api.*`
+> function with usage snippets, and complete example plugins — see
+> [`plugin-wiki.md`](plugin-wiki.md). This page stays a terse quick-reference.
+
 The file manager loads Lua plugins from:
 
 ```
-~/.config/FileManager/plugins/*.lua
+~/.config/Loom/plugins/*.lua
 ```
 
 (the exact directory is `directories::ProjectDirs::from("io.github.scplegion", "",
-"FileManager").config_dir().join("plugins")` — on most Linux desktops this resolves to
-`~/.config/FileManager/plugins`, though the *actual* casing depends on your platform's
+"Loom").config_dir().join("plugins")` — on most Linux desktops this resolves to
+`~/.config/Loom/plugins`, though the *actual* casing depends on your platform's
 `directories` crate resolution; check the Settings → Plugins page's "No plugins found"
 row, which always shows the real resolved path).
 
@@ -220,5 +224,5 @@ See [`examples/plugins/demo.lua`](../examples/plugins/demo.lua) for a complete p
 exercising every capability above. Copy it into your plugins directory to try it:
 
 ```sh
-cp examples/plugins/demo.lua ~/.config/FileManager/plugins/demo.lua
+cp examples/plugins/demo.lua ~/.config/Loom/plugins/demo.lua
 ```

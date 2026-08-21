@@ -1,5 +1,5 @@
 -- Demo plugin: exercises every plugin-API capability in one small file.
--- Copy to ~/.config/FileManager/plugins/demo.lua to try it.
+-- Copy to ~/.config/Loom/plugins/demo.lua to try it.
 
 return {
   name = "Demo",
