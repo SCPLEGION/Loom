@@ -1,7 +1,7 @@
 # PROJECT_OVERVIEW.md
 
 Szczegółowy, oparty wyłącznie na faktycznej treści kodu (nie na domysłach) opis
-projektu **thunar-ultimate-plugin** — natywnego menedżera plików dla Linuksa.
+projektu **Loom** — natywnego menedżera plików dla Linuksa.
 Dokument wygenerowany przez przeczytanie `Cargo.toml`, wszystkich 34 plików
 źródłowych `src/**/*.rs`, `docs/comparison.md`, `docs/plugin-api.md`,
 `examples/plugins/demo.lua`, historii commitów oraz uruchomienie `cargo test`.
@@ -302,7 +302,7 @@ Pełny opis eventów, API Lua i systemu kolumn/menu — patrz sekcja 6.2.
 ## 4. Struktura katalogów
 
 ```
-thunar-ultimate-plugin/
+Loom/
 ├── Cargo.toml, Cargo.lock       — manifest i lockfile
 ├── CLAUDE.md                    — pusty plik (brak instrukcji projektowych)
 ├── docs/

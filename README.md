@@ -1,6 +1,6 @@
 # Loom
 
-[![CI](https://github.com/SCPLEGION/thunar-ultimate-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/SCPLEGION/thunar-ultimate-plugin/actions/workflows/ci.yml)
+[![CI](https://github.com/SCPLEGION/Loom/actions/workflows/ci.yml/badge.svg)](https://github.com/SCPLEGION/Loom/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 A native GTK4 / libadwaita file manager for Linux, Wayland-first. Built to
@@ -69,7 +69,7 @@ missing.
 ### Prebuilt release (any distro, x86_64)
 
 Download the `loom-<version>-x86_64-linux.tar.gz` asset from the
-[Releases](https://github.com/SCPLEGION/thunar-ultimate-plugin/releases)
+[Releases](https://github.com/SCPLEGION/Loom/releases)
 page, extract it, and run the bundled installer:
 
 ```bash
@@ -81,8 +81,8 @@ cd loom-*-x86_64-linux
 ### Arch Linux (AUR)
 
 ```bash
-git clone https://github.com/SCPLEGION/thunar-ultimate-plugin.git
-cd thunar-ultimate-plugin
+git clone https://github.com/SCPLEGION/Loom.git
+cd Loom
 makepkg -si
 ```
 
