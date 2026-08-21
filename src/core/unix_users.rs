@@ -65,10 +65,7 @@ mod tests {
 
     #[test]
     fn parse_id_name_map_reads_name_and_id_from_well_formed_lines() {
-        let dir = std::env::temp_dir().join(format!(
-            "filemanager_unix_users_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("loom_unix_users_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("fake_passwd");
         std::fs::write(
@@ -87,7 +84,7 @@ mod tests {
     #[test]
     fn parse_id_name_map_skips_malformed_lines_without_panicking() {
         let dir = std::env::temp_dir().join(format!(
-            "filemanager_unix_users_test_malformed_{}",
+            "loom_unix_users_test_malformed_{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();

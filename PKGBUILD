@@ -6,7 +6,7 @@
 #
 # Only tested on x86_64 - drop the arch= restriction once verified elsewhere.
 
-pkgname=ultimate-file-manager-git
+pkgname=loom-git
 pkgver=r19.0000000
 pkgrel=1
 pkgdesc="Native GTK4/libadwaita file manager with a Lua plugin system, syntax-highlighted preview, and full archive support"
@@ -16,8 +16,8 @@ license=('GPL-3.0-or-later')
 depends=('gtk4' 'libadwaita' 'glib2' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
 optdepends=('unrar: extract .rar archives (no other feature needs it)')
 makedepends=('rust' 'cargo' 'git')
-provides=('filemanager')
-conflicts=('filemanager')
+provides=('loom')
+conflicts=('loom')
 source=("$pkgname::git+$url.git")
 sha256sums=('SKIP')
 
@@ -50,10 +50,10 @@ check() {
 
 package() {
     cd "$srcdir/$pkgname"
-    install -Dm755 target/release/filemanager "$pkgdir/usr/bin/filemanager"
-    install -Dm644 data/io.github.scplegion.FileManager.desktop \
-        "$pkgdir/usr/share/applications/io.github.scplegion.FileManager.desktop"
-    install -Dm644 data/icons/io.github.scplegion.FileManager.svg \
-        "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.scplegion.FileManager.svg"
+    install -Dm755 target/release/loom "$pkgdir/usr/bin/loom"
+    install -Dm644 data/io.github.scplegion.Loom.desktop \
+        "$pkgdir/usr/share/applications/io.github.scplegion.Loom.desktop"
+    install -Dm644 data/icons/io.github.scplegion.Loom.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.scplegion.Loom.svg"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

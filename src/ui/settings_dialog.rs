@@ -478,7 +478,7 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
         let plugins_group = adw::PreferencesGroup::builder()
             .title("Plugins")
             .description(
-                "Loaded from ~/.config/FileManager/plugins \u{2014} changes take effect on restart",
+                "Loaded from ~/.config/Loom/plugins \u{2014} changes take effect on restart",
             )
             .build();
 

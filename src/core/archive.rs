@@ -8,9 +8,35 @@
 //! `fs_model`/`app_state` - a much larger feature). All work runs in
 //! `tokio::task::spawn_blocking`, same layering discipline as
 //! `file_ops.rs`: no GTK/glib imports here.
+//!
+//! Password support: `.zip` (AES-256 and legacy ZipCrypto) and `.7z`
+//! (AES-256) can be both read and written with a password; `.rar` extraction
+//! can supply a password to `unrar` but this app never creates `.rar` files
+//! (see `extract_rar`'s doc comment). `.tar`/`.tar.gz`/`.tar.bz2` have no
+//! native encryption format, so they never take a password. Every
+//! `extract_*` function returns an [`ExtractOutcome`] rather than failing
+//! outright when a password is missing or wrong, so `AppState::
+//! extract_selected_archive` can prompt and retry instead of just reporting
+//! an error.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Result of an extraction attempt against a possibly password-protected
+/// archive. Kept distinct from an `Err` so a missing/wrong password is a
+/// normal, retryable outcome rather than a hard failure - the caller
+/// (`AppState::extract_selected_archive`) matches on this to decide whether
+/// to prompt for a password and try again, versus showing an error toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractOutcome {
+    /// Extraction completed.
+    Done,
+    /// The archive has at least one encrypted entry and no password was
+    /// supplied.
+    PasswordRequired,
+    /// A password was supplied but didn't decrypt the archive.
+    WrongPassword,
+}
 
 // Zip-bomb guards: a zip's central directory declares each entry's
 // uncompressed size, but that declaration isn't trustworthy on its own (a
@@ -35,23 +61,58 @@ const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// than aborting the whole extraction, but the running total exceeding
 /// `MAX_TOTAL_BYTES` does abort (returns an error) since at that point
 /// continuing is itself the disk-exhaustion risk this guards against.
-pub async fn extract_zip(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::Result<()> {
-    extract_zip_with_limits(archive_path, dest_dir, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES).await
+///
+/// `password` is tried against every entry; if an entry turns out to be
+/// encrypted and `password` is `None`, extraction stops immediately and
+/// returns `Ok(ExtractOutcome::PasswordRequired)` (nothing written for that
+/// entry or any entry after it - already-extracted earlier entries are left
+/// in place, same "no whole-archive rollback" posture as the size-limit
+/// abort path below). A supplied-but-wrong password stops the same way with
+/// `Ok(ExtractOutcome::WrongPassword)`.
+pub async fn extract_zip(
+    archive_path: PathBuf,
+    dest_dir: PathBuf,
+    password: Option<String>,
+) -> std::io::Result<ExtractOutcome> {
+    extract_zip_with_limits(
+        archive_path,
+        dest_dir,
+        password,
+        MAX_ENTRY_BYTES,
+        MAX_TOTAL_BYTES,
+    )
+    .await
 }
 
 async fn extract_zip_with_limits(
     archive_path: PathBuf,
     dest_dir: PathBuf,
+    password: Option<String>,
     max_entry_bytes: u64,
     max_total_bytes: u64,
-) -> std::io::Result<()> {
+) -> std::io::Result<ExtractOutcome> {
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dest_dir)?;
         let file = std::fs::File::open(&archive_path)?;
         let mut archive = zip::ZipArchive::new(file)?;
         let mut total_bytes: u64 = 0;
         for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
+            let entry_result = match &password {
+                Some(pw) => archive.by_index_decrypt(i, pw.as_bytes()),
+                None => archive.by_index(i),
+            };
+            let mut entry = match entry_result {
+                Ok(entry) => entry,
+                Err(zip::result::ZipError::UnsupportedArchive(msg))
+                    if msg == zip::result::ZipError::PASSWORD_REQUIRED =>
+                {
+                    return Ok(ExtractOutcome::PasswordRequired);
+                }
+                Err(zip::result::ZipError::InvalidPassword) => {
+                    return Ok(ExtractOutcome::WrongPassword);
+                }
+                Err(e) => return Err(e.into()),
+            };
             let Some(enclosed) = entry.enclosed_name() else {
                 tracing::warn!(
                     "skipping unsafe archive entry (escapes destination): {:?}",
@@ -103,7 +164,7 @@ async fn extract_zip_with_limits(
                 std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode))?;
             }
         }
-        Ok(())
+        Ok(ExtractOutcome::Done)
     })
     .await
     .expect("extract_zip task panicked")
@@ -215,22 +276,43 @@ async fn extract_tar_with_limits(
 /// Returns `std::io::Result` like its siblings even though the underlying
 /// crate uses its own `sevenz_rust2::Error` type, so callers (see
 /// `AppState::extract_selected_archive`) can treat all three archive kinds
-/// identically.
-pub async fn extract_7z(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::Result<()> {
-    extract_7z_with_limits(archive_path, dest_dir, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES).await
+/// identically. See `extract_zip`'s doc comment for the `password`/
+/// `ExtractOutcome` contract - identical here, backed by `sevenz_rust2`'s own
+/// `Error::PasswordRequired`/`Error::MaybeBadPassword` instead of hand-rolled
+/// detection.
+pub async fn extract_7z(
+    archive_path: PathBuf,
+    dest_dir: PathBuf,
+    password: Option<String>,
+) -> std::io::Result<ExtractOutcome> {
+    extract_7z_with_limits(
+        archive_path,
+        dest_dir,
+        password,
+        MAX_ENTRY_BYTES,
+        MAX_TOTAL_BYTES,
+    )
+    .await
 }
 
 async fn extract_7z_with_limits(
     archive_path: PathBuf,
     dest_dir: PathBuf,
+    password: Option<String>,
     max_entry_bytes: u64,
     max_total_bytes: u64,
-) -> std::io::Result<()> {
+) -> std::io::Result<ExtractOutcome> {
     tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(&archive_path)?;
+        let password = password
+            .as_deref()
+            .map(sevenz_rust2::Password::new)
+            .unwrap_or_else(sevenz_rust2::Password::empty);
         let mut total_bytes: u64 = 0;
-        let result = sevenz_rust2::decompress_file_with_extract_fn(
-            &archive_path,
+        let result = sevenz_rust2::decompress_with_extract_fn_and_password(
+            file,
             &dest_dir,
+            password,
             move |entry, reader, dest_path| {
                 if !entry.is_directory() && entry.size() > max_entry_bytes {
                     tracing::warn!(
@@ -258,7 +340,12 @@ async fn extract_7z_with_limits(
                 Ok(unpacked)
             },
         );
-        result.map_err(|e| std::io::Error::other(e.to_string()))
+        match result {
+            Ok(()) => Ok(ExtractOutcome::Done),
+            Err(sevenz_rust2::Error::PasswordRequired) => Ok(ExtractOutcome::PasswordRequired),
+            Err(sevenz_rust2::Error::MaybeBadPassword(_)) => Ok(ExtractOutcome::WrongPassword),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
     })
     .await
     .expect("extract_7z task panicked")
@@ -278,7 +365,19 @@ async fn extract_7z_with_limits(
 /// guards the other three formats enforce do NOT apply here - `unrar`
 /// controls its own extraction with no per-entry hook this code can
 /// intercept. Documented, not silent (see `docs/comparison.md`).
-pub async fn extract_rar(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::Result<()> {
+///
+/// `password` is passed via `-p<password>`; with no password this passes
+/// `-p-` instead (explicitly "don't prompt for one" - `unrar`'s stdin isn't
+/// a terminal here, so an interactive prompt would just hang otherwise).
+/// `unrar` documents exit code 11 (`RARX_BADPWD`) as its single signal for
+/// "password missing or wrong" - it doesn't distinguish the two itself, so
+/// this maps that exit code to `PasswordRequired` when `password` was
+/// `None` and `WrongPassword` when one was supplied but rejected.
+pub async fn extract_rar(
+    archive_path: PathBuf,
+    dest_dir: PathBuf,
+    password: Option<String>,
+) -> std::io::Result<ExtractOutcome> {
     tokio::fs::create_dir_all(&dest_dir).await?;
 
     // Trailing slash matters to unrar: it's how the CLI distinguishes "this
@@ -287,6 +386,8 @@ pub async fn extract_rar(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::R
     let mut dest_arg = dest_dir.into_os_string();
     dest_arg.push("/");
 
+    const RARX_BADPWD: i32 = 11;
+
     let output = tokio::process::Command::new("unrar")
         // x = extract with full paths (not `e`, which flattens everything
         // into one directory - matches this app's other extract_* keeping
@@ -294,6 +395,10 @@ pub async fn extract_rar(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::R
         .arg("x")
         .arg("-o+") // overwrite mode: always yes
         .arg("-y") // assume yes on any other prompt (e.g. a corrupt-header warning)
+        .arg(match &password {
+            Some(pw) => format!("-p{pw}"),
+            None => "-p-".to_string(),
+        })
         .arg(&archive_path)
         .arg(&dest_arg)
         .output()
@@ -310,7 +415,13 @@ pub async fn extract_rar(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::R
         })?;
 
     if output.status.success() {
-        Ok(())
+        Ok(ExtractOutcome::Done)
+    } else if output.status.code() == Some(RARX_BADPWD) {
+        Ok(if password.is_some() {
+            ExtractOutcome::WrongPassword
+        } else {
+            ExtractOutcome::PasswordRequired
+        })
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -332,13 +443,24 @@ pub async fn extract_rar(archive_path: PathBuf, dest_dir: PathBuf) -> std::io::R
 /// Each source is added relative to *its own* parent directory, so zipping
 /// `/a/b/dir` produces entries rooted at `dir/...` rather than the absolute
 /// path - matching Nautilus/Thunar/Explorer's "Compress" behavior of naming
-/// entries after the selection.
-pub async fn create_zip(sources: Vec<PathBuf>, dest_zip: PathBuf) -> std::io::Result<()> {
+/// entries after the selection. `password` encrypts every entry with
+/// AES-256 (the modern, non-broken zip encryption - `extract_zip` still
+/// reads legacy ZipCrypto too, for archives made elsewhere, but this app
+/// only ever writes AES-256) when `Some`; `None` writes a plain archive
+/// exactly as before.
+pub async fn create_zip(
+    sources: Vec<PathBuf>,
+    dest_zip: PathBuf,
+    password: Option<String>,
+) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
         let file = std::fs::File::create(&dest_zip)?;
         let mut writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
+        let mut options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
+        if let Some(pw) = &password {
+            options = options.with_aes_encryption(zip::AesMode::Aes256, pw);
+        }
         for src in &sources {
             let base = src.parent().unwrap_or_else(|| Path::new(""));
             add_path_to_zip(&mut writer, src, base, options)?;
@@ -354,7 +476,10 @@ fn add_path_to_zip<W: Write + std::io::Seek>(
     writer: &mut zip::ZipWriter<W>,
     path: &Path,
     base: &Path,
-    options: zip::write::SimpleFileOptions,
+    // Not `SimpleFileOptions` (= `FileOptions<'static, ()>`): `with_aes_encryption`
+    // ties its returned `FileOptions`'s lifetime to the borrowed password, so a
+    // password-bearing `options` value can't be `'static`.
+    options: zip::write::FileOptions<'_, ()>,
 ) -> std::io::Result<()> {
     let name = path.strip_prefix(base).unwrap_or(path);
     if path.is_dir() {
@@ -425,11 +550,27 @@ fn add_path_to_tar<W: Write>(
 /// one entry per call, no built-in "add this whole directory tree" helper
 /// (unlike `sevenz_rust2::compress_to_path`, which only takes a single
 /// source directory and can't combine an arbitrary multi-source selection
-/// the way this function needs to).
-pub async fn create_7z(sources: Vec<PathBuf>, dest_7z: PathBuf) -> std::io::Result<()> {
+/// the way this function needs to). `password`, when `Some`, AES-256-
+/// encrypts the content stream - same content-methods chain (AES then
+/// LZMA2) `sevenz_rust2`'s own `compress_to_path_with_password` convenience
+/// function uses internally.
+pub async fn create_7z(
+    sources: Vec<PathBuf>,
+    dest_7z: PathBuf,
+    password: Option<String>,
+) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
         let mut writer = sevenz_rust2::ArchiveWriter::create(&dest_7z)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if let Some(pw) = &password {
+            writer.set_content_methods(vec![
+                sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::new(
+                    pw,
+                ))
+                .into(),
+                sevenz_rust2::EncoderMethod::LZMA2.into(),
+            ]);
+        }
         for src in &sources {
             let base = src.parent().unwrap_or_else(|| Path::new(""));
             add_path_to_7z(&mut writer, src, base)?;
@@ -479,10 +620,8 @@ mod tests {
     use super::*;
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "filemanager_archive_test_{name}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("loom_archive_test_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -497,13 +636,15 @@ mod tests {
         std::fs::write(src_dir.join("nested/inner.txt"), b"nested content").unwrap();
 
         let zip_path = dir.join("out.zip");
-        create_zip(vec![src_dir.clone()], zip_path.clone())
+        create_zip(vec![src_dir.clone()], zip_path.clone(), None)
             .await
             .unwrap();
         assert!(zip_path.exists());
 
         let extract_dir = dir.join("extracted");
-        extract_zip(zip_path, extract_dir.clone()).await.unwrap();
+        extract_zip(zip_path, extract_dir.clone(), None)
+            .await
+            .unwrap();
 
         let extracted_top = extract_dir.join("src/top.txt");
         let extracted_nested = extract_dir.join("src/nested/inner.txt");
@@ -525,12 +666,15 @@ mod tests {
         create_zip(
             vec![a_dir.join("one.txt"), b_dir.join("two.txt")],
             zip_path.clone(),
+            None,
         )
         .await
         .unwrap();
 
         let extract_dir = dir.join("extracted");
-        extract_zip(zip_path, extract_dir.clone()).await.unwrap();
+        extract_zip(zip_path, extract_dir.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(extract_dir.join("one.txt")).unwrap(), b"one");
         assert_eq!(std::fs::read(extract_dir.join("two.txt")).unwrap(), b"two");
     }
@@ -541,11 +685,13 @@ mod tests {
         let src_file = dir.join("a.txt");
         std::fs::write(&src_file, b"content").unwrap();
         let zip_path = dir.join("a.zip");
-        create_zip(vec![src_file], zip_path.clone()).await.unwrap();
+        create_zip(vec![src_file], zip_path.clone(), None)
+            .await
+            .unwrap();
 
         let dest = dir.join("does/not/exist/yet");
         assert!(!dest.exists());
-        extract_zip(zip_path, dest.clone()).await.unwrap();
+        extract_zip(zip_path, dest.clone(), None).await.unwrap();
         assert!(dest.join("a.txt").exists());
     }
 
@@ -569,7 +715,7 @@ mod tests {
         }
 
         let dest = dir.join("dest");
-        extract_zip(zip_path, dest.clone()).await.unwrap();
+        extract_zip(zip_path, dest.clone(), None).await.unwrap();
         assert!(
             !dir.join("escaped.txt").exists(),
             "must never escape dest_dir"
@@ -600,7 +746,7 @@ mod tests {
         }
 
         let dest = dir.join("dest");
-        extract_zip_with_limits(zip_path, dest.clone(), 100, 1_000_000)
+        extract_zip_with_limits(zip_path, dest.clone(), None, 100, 1_000_000)
             .await
             .unwrap();
         assert!(
@@ -632,7 +778,7 @@ mod tests {
         // Each entry (100 bytes) is under the per-entry limit, but 5 of
         // them blow a 250-byte total budget - must abort with an error
         // rather than silently keep extracting past it.
-        let result = extract_zip_with_limits(zip_path, dest, 1_000, 250).await;
+        let result = extract_zip_with_limits(zip_path, dest, None, 1_000, 250).await;
         assert!(
             result.is_err(),
             "extraction must abort once the total budget is exceeded"
@@ -761,13 +907,15 @@ mod tests {
         std::fs::write(src_dir.join("nested/inner.txt"), b"nested content").unwrap();
 
         let sevenz_path = dir.join("out.7z");
-        create_7z(vec![src_dir.clone()], sevenz_path.clone())
+        create_7z(vec![src_dir.clone()], sevenz_path.clone(), None)
             .await
             .unwrap();
         assert!(sevenz_path.exists());
 
         let extract_dir = dir.join("extracted");
-        extract_7z(sevenz_path, extract_dir.clone()).await.unwrap();
+        extract_7z(sevenz_path, extract_dir.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read(extract_dir.join("src/top.txt")).unwrap(),
             b"top level"
@@ -792,12 +940,15 @@ mod tests {
         create_7z(
             vec![a_dir.join("one.txt"), b_dir.join("two.txt")],
             sevenz_path.clone(),
+            None,
         )
         .await
         .unwrap();
 
         let extract_dir = dir.join("extracted");
-        extract_7z(sevenz_path, extract_dir.clone()).await.unwrap();
+        extract_7z(sevenz_path, extract_dir.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(extract_dir.join("one.txt")).unwrap(), b"one");
         assert_eq!(std::fs::read(extract_dir.join("two.txt")).unwrap(), b"two");
     }
@@ -814,13 +965,15 @@ mod tests {
         // spirit as the network_locations mount test and recent_dialog's
         // RecentManager test.
         let dir = scratch_dir("rar_missing_archive");
-        let result = extract_rar(dir.join("does_not_exist.rar"), dir.join("dest")).await;
+        let result = extract_rar(dir.join("does_not_exist.rar"), dir.join("dest"), None).await;
         match result {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("skipping: unrar is not installed on this machine");
             }
             Err(_) => {} // unrar ran and reported its own error - the integration works end to end
-            Ok(()) => panic!("extracting a nonexistent archive should not succeed"),
+            Ok(outcome) => {
+                panic!("extracting a nonexistent archive should not succeed: {outcome:?}")
+            }
         }
     }
 
@@ -883,7 +1036,9 @@ mod tests {
         sevenz_rust2::compress_to_path(&src_dir, &archive_path).unwrap();
 
         let extract_dir = dir.join("extracted");
-        extract_7z(archive_path, extract_dir.clone()).await.unwrap();
+        extract_7z(archive_path, extract_dir.clone(), None)
+            .await
+            .unwrap();
 
         // Unlike this test file's zip/tar round-trip tests (which
         // deliberately name entries "src/...", rooted under the source
@@ -912,7 +1067,7 @@ mod tests {
         sevenz_rust2::compress_to_path(&src_dir, &archive_path).unwrap();
 
         let dest = dir.join("dest");
-        extract_7z_with_limits(archive_path, dest.clone(), 100, 1_000_000)
+        extract_7z_with_limits(archive_path, dest.clone(), None, 100, 1_000_000)
             .await
             .unwrap();
         assert!(
@@ -941,10 +1096,100 @@ mod tests {
         // Each entry (100 bytes) is under the per-entry limit, but 5 of
         // them blow a 250-byte total budget - must abort with an error
         // rather than silently keep extracting past it.
-        let result = extract_7z_with_limits(archive_path, dest, 1_000, 250).await;
+        let result = extract_7z_with_limits(archive_path, dest, None, 1_000, 250).await;
         assert!(
             result.is_err(),
             "extraction must abort once the total budget is exceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_zip_with_password_round_trips_and_rejects_no_or_wrong_password() {
+        let dir = scratch_dir("zip_password");
+        let src_file = dir.join("secret.txt");
+        std::fs::write(&src_file, b"top secret contents").unwrap();
+
+        let zip_path = dir.join("secret.zip");
+        create_zip(
+            vec![src_file],
+            zip_path.clone(),
+            Some("correct horse".to_string()),
+        )
+        .await
+        .unwrap();
+
+        let dest = dir.join("dest");
+        assert_eq!(
+            extract_zip(zip_path.clone(), dest.clone(), None)
+                .await
+                .unwrap(),
+            ExtractOutcome::PasswordRequired,
+            "no password supplied against an encrypted archive"
+        );
+        assert_eq!(
+            extract_zip(
+                zip_path.clone(),
+                dest.clone(),
+                Some("wrong password".to_string())
+            )
+            .await
+            .unwrap(),
+            ExtractOutcome::WrongPassword
+        );
+        assert_eq!(
+            extract_zip(zip_path, dest.clone(), Some("correct horse".to_string()))
+                .await
+                .unwrap(),
+            ExtractOutcome::Done
+        );
+        assert_eq!(
+            std::fs::read(dest.join("secret.txt")).unwrap(),
+            b"top secret contents"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_7z_with_password_round_trips_and_rejects_no_or_wrong_password() {
+        let dir = scratch_dir("7z_password");
+        let src_file = dir.join("secret.txt");
+        std::fs::write(&src_file, b"top secret contents").unwrap();
+
+        let sevenz_path = dir.join("secret.7z");
+        create_7z(
+            vec![src_file],
+            sevenz_path.clone(),
+            Some("correct horse".to_string()),
+        )
+        .await
+        .unwrap();
+
+        let dest = dir.join("dest");
+        assert_eq!(
+            extract_7z(sevenz_path.clone(), dest.clone(), None)
+                .await
+                .unwrap(),
+            ExtractOutcome::PasswordRequired,
+            "no password supplied against an encrypted archive"
+        );
+        assert_eq!(
+            extract_7z(
+                sevenz_path.clone(),
+                dest.clone(),
+                Some("wrong password".to_string())
+            )
+            .await
+            .unwrap(),
+            ExtractOutcome::WrongPassword
+        );
+        assert_eq!(
+            extract_7z(sevenz_path, dest.clone(), Some("correct horse".to_string()))
+                .await
+                .unwrap(),
+            ExtractOutcome::Done
+        );
+        assert_eq!(
+            std::fs::read(dest.join("secret.txt")).unwrap(),
+            b"top secret contents"
         );
     }
 }

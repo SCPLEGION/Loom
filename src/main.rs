@@ -17,7 +17,7 @@ fn main() -> glib::ExitCode {
     // adw::Application (not gtk::Application) so libadwaita's style manager
     // and adaptive widgets (ToolbarView, StatusPage, ...) initialize correctly.
     let app = adw::Application::builder()
-        .application_id("io.github.scplegion.FileManager")
+        .application_id("io.github.scplegion.Loom")
         .flags(ApplicationFlags::empty())
         .build();
 

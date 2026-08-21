@@ -256,10 +256,8 @@ mod tests {
     // guarantees. Deliberately does not touch the real trash - Trash-variant
     // round trips aren't covered here for that reason.
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "filemanager_undo_test_{name}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("loom_undo_test_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

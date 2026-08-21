@@ -1252,54 +1252,118 @@ impl AppState {
         let Some((dest_dir, kind)) = archive_dest_and_kind(&archive_path) else {
             return;
         };
+        self.extract_archive_attempt(archive_path, dest_dir, kind, None);
+    }
 
-        let (sender, receiver) = async_channel::unbounded::<std::io::Result<()>>();
+    /// Runs one extraction attempt and reacts to its `ExtractOutcome`:
+    /// `Done` reloads the view and shows a toast, a hard I/O error shows an
+    /// error toast, and `PasswordRequired`/`WrongPassword` opens
+    /// `ui::archive_password_dialog` and recurses with whatever password the
+    /// user submits - the same attempt loop runs again, so a second wrong
+    /// guess re-prompts rather than giving up. Split out of
+    /// `extract_selected_archive` so that recursive retry has something to
+    /// call without re-deriving `dest_dir`/`kind` from the current selection
+    /// (which may have changed by the time the user answers the prompt).
+    fn extract_archive_attempt(
+        &self,
+        archive_path: PathBuf,
+        dest_dir: PathBuf,
+        kind: ArchiveKind,
+        password: Option<String>,
+    ) {
+        let (sender, receiver) =
+            async_channel::unbounded::<std::io::Result<crate::core::archive::ExtractOutcome>>();
+        let archive_path_for_task = archive_path.clone();
+        let dest_dir_for_task = dest_dir.clone();
+        let password_for_task = password;
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = match kind {
-                ArchiveKind::Zip => crate::core::archive::extract_zip(archive_path, dest_dir).await,
-                ArchiveKind::Tar => {
-                    crate::core::archive::extract_tar(
-                        archive_path,
-                        dest_dir,
-                        crate::core::archive::TarCompression::Plain,
+                ArchiveKind::Zip => {
+                    crate::core::archive::extract_zip(
+                        archive_path_for_task,
+                        dest_dir_for_task,
+                        password_for_task,
                     )
                     .await
                 }
-                ArchiveKind::TarGz => {
-                    crate::core::archive::extract_tar(
-                        archive_path,
-                        dest_dir,
-                        crate::core::archive::TarCompression::Gzip,
-                    )
-                    .await
-                }
-                ArchiveKind::TarBz2 => {
-                    crate::core::archive::extract_tar(
-                        archive_path,
-                        dest_dir,
-                        crate::core::archive::TarCompression::Bzip2,
-                    )
-                    .await
-                }
+                ArchiveKind::Tar => crate::core::archive::extract_tar(
+                    archive_path_for_task,
+                    dest_dir_for_task,
+                    crate::core::archive::TarCompression::Plain,
+                )
+                .await
+                .map(|()| crate::core::archive::ExtractOutcome::Done),
+                ArchiveKind::TarGz => crate::core::archive::extract_tar(
+                    archive_path_for_task,
+                    dest_dir_for_task,
+                    crate::core::archive::TarCompression::Gzip,
+                )
+                .await
+                .map(|()| crate::core::archive::ExtractOutcome::Done),
+                ArchiveKind::TarBz2 => crate::core::archive::extract_tar(
+                    archive_path_for_task,
+                    dest_dir_for_task,
+                    crate::core::archive::TarCompression::Bzip2,
+                )
+                .await
+                .map(|()| crate::core::archive::ExtractOutcome::Done),
                 ArchiveKind::SevenZ => {
-                    crate::core::archive::extract_7z(archive_path, dest_dir).await
+                    crate::core::archive::extract_7z(
+                        archive_path_for_task,
+                        dest_dir_for_task,
+                        password_for_task,
+                    )
+                    .await
                 }
-                ArchiveKind::Rar => crate::core::archive::extract_rar(archive_path, dest_dir).await,
+                ArchiveKind::Rar => {
+                    crate::core::archive::extract_rar(
+                        archive_path_for_task,
+                        dest_dir_for_task,
+                        password_for_task,
+                    )
+                    .await
+                }
             };
             let _ = sender.send(result).await;
         });
 
         let state = self.clone();
         glib::MainContext::default().spawn_local(async move {
+            use crate::core::archive::ExtractOutcome;
             if let Ok(result) = receiver.recv().await {
                 match result {
-                    Ok(()) => state.show_toast("Extracted archive"),
+                    Ok(ExtractOutcome::Done) => {
+                        state.show_toast("Extracted archive");
+                        state.reload();
+                    }
+                    Ok(
+                        outcome
+                        @ (ExtractOutcome::PasswordRequired | ExtractOutcome::WrongPassword),
+                    ) => {
+                        let archive_name = archive_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let state_submit = state.clone();
+                        crate::ui::archive_password_dialog::show_archive_password_prompt(
+                            state.window().as_ref(),
+                            &archive_name,
+                            outcome == ExtractOutcome::WrongPassword,
+                            move |password| {
+                                state_submit.extract_archive_attempt(
+                                    archive_path.clone(),
+                                    dest_dir.clone(),
+                                    kind,
+                                    Some(password),
+                                );
+                            },
+                        );
+                    }
                     Err(err) => {
                         eprintln!("extract failed: {err}");
                         state.show_toast(&format!("Extract failed: {err}"));
                     }
                 }
-                state.reload();
             }
         });
     }
@@ -1307,8 +1371,14 @@ impl AppState {
     /// Compresses every currently selected file/folder into a single
     /// `Archive.zip`/`Archive.tar.gz` (or `Archive (2).zip` etc. if that
     /// name is already taken) in the current directory. No-op if nothing is
-    /// selected.
-    pub fn compress_selected(&self, format: CompressFormat) {
+    /// selected. `password`, when `Some`, AES-256-encrypts the result -
+    /// meaningful for `Zip`/`SevenZ` only; `.tar.gz` has no native
+    /// encryption format, so a password passed alongside `CompressFormat::
+    /// TarGz` is silently ignored rather than erroring (the "Compress with
+    /// Password\u{2026}" dialog in `ui::window` only offers Zip/7z as format
+    /// choices for exactly this reason - this fallback is a defensive
+    /// backstop, not a real code path).
+    pub fn compress_selected(&self, format: CompressFormat, password: Option<String>) {
         let sources = self.selected_paths();
         if sources.is_empty() {
             return;
@@ -1327,13 +1397,13 @@ impl AppState {
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = match format {
                 CompressFormat::Zip => {
-                    crate::core::archive::create_zip(sources, dest_for_task).await
+                    crate::core::archive::create_zip(sources, dest_for_task, password).await
                 }
                 CompressFormat::TarGz => {
                     crate::core::archive::create_tar_gz(sources, dest_for_task).await
                 }
                 CompressFormat::SevenZ => {
-                    crate::core::archive::create_7z(sources, dest_for_task).await
+                    crate::core::archive::create_7z(sources, dest_for_task, password).await
                 }
             };
             let _ = sender.send(result).await;

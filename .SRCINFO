@@ -1,0 +1,23 @@
+pkgbase = loom-git
+	pkgdesc = Native GTK4/libadwaita file manager with a Lua plugin system, syntax-highlighted preview, and full archive support
+	pkgver = r19.0000000
+	pkgrel = 1
+	url = https://github.com/SCPLEGION/thunar-ultimate-plugin
+	arch = x86_64
+	license = GPL-3.0-or-later
+	makedepends = rust
+	makedepends = cargo
+	makedepends = git
+	depends = gtk4
+	depends = libadwaita
+	depends = glib2
+	depends = gcc-libs
+	depends = glibc
+	depends = hicolor-icon-theme
+	optdepends = unrar: extract .rar archives (no other feature needs it)
+	provides = loom
+	conflicts = loom
+	source = loom-git::git+https://github.com/SCPLEGION/thunar-ultimate-plugin.git
+	sha256sums = SKIP
+
+pkgname = loom-git

@@ -381,7 +381,7 @@ mod tests {
 
     fn scratch_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "filemanager_bulk_rename_test_{name}_{}",
+            "loom_bulk_rename_test_{name}_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

@@ -100,10 +100,8 @@ mod tests {
 
     #[tokio::test]
     async fn run_executes_the_substituted_shell_command() {
-        let dir = std::env::temp_dir().join(format!(
-            "filemanager_custom_action_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("loom_custom_action_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join("ran.txt");

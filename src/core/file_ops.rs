@@ -255,10 +255,8 @@ mod tests {
     use super::*;
 
     fn scratch_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "filemanager_file_ops_test_{name}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("loom_file_ops_test_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -343,7 +341,7 @@ mod tests {
     // sandboxed or trash-less environment could make it flaky or where it
     // has no business modifying the runner's real trash can. Run it
     // explicitly and deliberately with:
-    //   cargo test --bin filemanager -- --ignored trash_round_trip
+    //   cargo test --bin loom -- --ignored trash_round_trip
     #[tokio::test]
     #[ignore]
     async fn trash_round_trip_list_restore_and_purge() {

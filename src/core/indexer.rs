@@ -174,10 +174,8 @@ mod tests {
 
     #[test]
     fn build_index_blocking_never_follows_symlinks_into_a_cycle() {
-        let dir = std::env::temp_dir().join(format!(
-            "filemanager_indexer_cycle_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("loom_indexer_cycle_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("real")).unwrap();
         std::fs::write(dir.join("real/file.txt"), b"content").unwrap();
@@ -203,7 +201,7 @@ mod tests {
     // throughput numbers rather than a claim. Never run by default
     // `cargo test` - a CI runner's filesystem shape is unknown and this
     // is meant to be run explicitly against a real home directory:
-    //   cargo test --bin filemanager -- --ignored --nocapture bench_build_index_against_home
+    //   cargo test --bin loom -- --ignored --nocapture bench_build_index_against_home
     #[test]
     #[ignore]
     fn bench_build_index_against_home() {

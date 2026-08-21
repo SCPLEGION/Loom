@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=Ultimate File Manager
+Name=Loom
 GenericName=File Manager
 Comment=Native GTK4/libadwaita file manager with syntax-highlighted preview, archive support, and a Lua plugin system
-Exec=filemanager %f
-Icon=io.github.scplegion.FileManager
+Exec=loom %f
+Icon=io.github.scplegion.Loom
 Terminal=false
 Categories=System;FileTools;FileManager;GTK;GNOME;
 MimeType=inode/directory;

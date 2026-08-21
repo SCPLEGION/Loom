@@ -1,5 +1,5 @@
 [package]
-name = "filemanager"
+name = "loom"
 version = "0.1.0"
 edition = "2024"
 description = "Native GTK4/libadwaita file manager for Linux (Wayland-first)"
@@ -9,7 +9,7 @@ homepage = "https://github.com/SCPLEGION/thunar-ultimate-plugin"
 publish = false
 
 [[bin]]
-name = "filemanager"
+name = "loom"
 path = "src/main.rs"
 
 [dependencies]
@@ -62,11 +62,16 @@ syntect = "5.3.0"   # syntax-highlighted text/code preview
 # `image` crate needed.
 
 # --- Archive extract/create (.zip) ---
-# default-features off + "deflate" only: the vast majority of real-world
-# .zip files use DEFLATE, and this avoids pulling in aes-crypto/bzip2/lzma/
-# ppmd/xz/zstd/time/chrono for a feature that just needs read+write of
-# ordinary zip files.
-zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
+# default-features off + "deflate" (the vast majority of real-world .zip
+# files use DEFLATE) + "aes-crypto"/"legacy-zip" for password-protected
+# archives (AES-256 and classic ZipCrypto respectively - see
+# core/archive.rs's password handling): avoids pulling in bzip2/lzma/ppmd/
+# xz/zstd/time/chrono, which this app's zip usage never needs.
+zip = { version = "8.6.0", default-features = false, features = [
+    "deflate",
+    "aes-crypto",
+    "legacy-zip",
+] }
 tar = "0.4.46"            # .tar/.tar.gz extraction (see core/archive.rs) - built-in path-traversal guard
 # rust_backend (miniz_oxide) default feature - pure Rust, no C zlib, for
 # .tar.gz's outer gzip layer. Same "avoid an unnecessary C dependency"

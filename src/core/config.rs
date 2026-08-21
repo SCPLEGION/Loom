@@ -162,13 +162,13 @@ impl Default for Config {
     }
 }
 
-/// Resolves `~/.config/FileManager/plugins` - the same `ProjectDirs` triple
+/// Resolves `~/.config/Loom/plugins` - the same `ProjectDirs` triple
 /// `ConfigStore::load_or_default` uses for `config.json`, just joined with
 /// `plugins` instead. Kept as a free function (rather than a `ConfigStore`
 /// method) so `PluginManager::load_all` can call it without needing a
 /// loaded `ConfigStore` in hand.
 pub fn plugins_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("io.github.scplegion", "", "FileManager")
+    directories::ProjectDirs::from("io.github.scplegion", "", "Loom")
         .map(|proj_dirs| proj_dirs.config_dir().join("plugins"))
 }
 
@@ -179,7 +179,7 @@ pub struct ConfigStore {
 
 impl ConfigStore {
     pub fn load_or_default() -> Self {
-        let proj_dirs = directories::ProjectDirs::from("io.github.scplegion", "", "FileManager");
+        let proj_dirs = directories::ProjectDirs::from("io.github.scplegion", "", "Loom");
 
         match proj_dirs {
             Some(proj_dirs) => {

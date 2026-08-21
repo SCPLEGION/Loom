@@ -82,7 +82,7 @@ impl FolderDb {
     /// sqlite error) is surfaced as `Err` so callers can fall back to smart
     /// defaults via `.ok()`.
     pub fn open_default() -> rusqlite::Result<Self> {
-        let proj_dirs = directories::ProjectDirs::from("io.github.scplegion", "", "FileManager")
+        let proj_dirs = directories::ProjectDirs::from("io.github.scplegion", "", "Loom")
             .ok_or_else(|| {
                 rusqlite::Error::InvalidPath(std::path::PathBuf::from(
                     "could not determine project data directory",

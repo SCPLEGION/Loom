@@ -1,4 +1,4 @@
-# Ultimate File Manager
+# Loom
 
 [![CI](https://github.com/SCPLEGION/thunar-ultimate-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/SCPLEGION/thunar-ultimate-plugin/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
@@ -66,6 +66,18 @@ missing.
 
 ## Installing
 
+### Prebuilt release (any distro, x86_64)
+
+Download the `loom-<version>-x86_64-linux.tar.gz` asset from the
+[Releases](https://github.com/SCPLEGION/thunar-ultimate-plugin/releases)
+page, extract it, and run the bundled installer:
+
+```bash
+tar -xzf loom-*-x86_64-linux.tar.gz
+cd loom-*-x86_64-linux
+./install.sh          # installs to ~/.local; run with sudo for /usr/local
+```
+
 ### Arch Linux (AUR)
 
 ```bash
@@ -75,7 +87,7 @@ makepkg -si
 ```
 
 (A `PKGBUILD` is included at the repo root; once this repo has AUR
-packaging set up, `yay -S filemanager-git` or similar will work directly.)
+packaging set up, `yay -S loom-git` or similar will work directly.)
 
 ### From source (any distro)
 
@@ -89,8 +101,8 @@ packaging set up, `yay -S filemanager-git` or similar will work directly.)
 
 ```bash
 cargo build --release
-./target/release/filemanager            # opens at $HOME
-./target/release/filemanager /some/dir  # opens at a specific directory
+./target/release/loom            # opens at $HOME
+./target/release/loom /some/dir  # opens at a specific directory
 ```
 
 ## Development
@@ -108,8 +120,8 @@ the actual Trash, a real network mount, or benchmark a real large
 directory) and are opt-in:
 
 ```bash
-cargo test --bin filemanager -- --ignored --nocapture bench_build_index_against_home
-cargo test --bin filemanager -- --ignored trash_round_trip
+cargo test --bin loom -- --ignored --nocapture bench_build_index_against_home
+cargo test --bin loom -- --ignored trash_round_trip
 cargo test -- --ignored network_locations
 ```
 
@@ -120,10 +132,10 @@ release build on every push and pull request.
 ## Configuration
 
 Settings, bookmarks, category rules, custom actions, and starred files live
-in `~/.config/FileManager/config.json` (created on first run). Plugins are
-auto-loaded from `~/.config/FileManager/plugins/*.lua`. Per-folder sort
+in `~/.config/Loom/config.json` (created on first run). Plugins are
+auto-loaded from `~/.config/Loom/plugins/*.lua`. Per-folder sort
 order/grouping and the small-file content-search index live in two local
-SQLite databases under `~/.local/share/FileManager/`. Full field-by-field
+SQLite databases under `~/.local/share/Loom/`. Full field-by-field
 detail is in [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) §7.
 
 ## License

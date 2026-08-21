@@ -726,9 +726,23 @@ fn build_tab(
             Some("7z") => crate::core::app_state::CompressFormat::SevenZ,
             _ => crate::core::app_state::CompressFormat::Zip,
         };
-        state_compress.compress_selected(format);
+        state_compress.compress_selected(format, None);
     });
     action_group.add_action(&compress_action);
+
+    let compress_with_password_action = gio::SimpleAction::new("compress-with-password", None);
+    let state_compress_password = state.clone();
+    let window_compress_password = window.clone();
+    compress_with_password_action.connect_activate(move |_, _| {
+        let state = state_compress_password.clone();
+        crate::ui::compress_password_dialog::show_compress_password_prompt(
+            Some(&window_compress_password.clone().upcast::<gtk::Window>()),
+            move |format, password| {
+                state.compress_selected(format, Some(password));
+            },
+        );
+    });
+    action_group.add_action(&compress_with_password_action);
 
     let quick_open_action = gio::SimpleAction::new("quick-open", None);
     let state_quick_open = state.clone();
@@ -805,6 +819,10 @@ fn build_tab(
     compress_menu.append(Some("To Zip"), Some("win.compress::zip"));
     compress_menu.append(Some("To tar.gz"), Some("win.compress::targz"));
     compress_menu.append(Some("To 7z"), Some("win.compress::7z"));
+    compress_menu.append(
+        Some("With Password\u{2026}"),
+        Some("win.compress-with-password"),
+    );
     archive_section.append_submenu(Some("Compress"), &compress_menu);
     context_menu.append_section(None, &archive_section);
 
@@ -901,7 +919,7 @@ fn build_tab(
     state.set_toast_overlay(&toast_overlay);
 
     if is_first_tab {
-        // Plugin system: discover and load `~/.config/filemanager/plugins/*.lua`
+        // Plugin system: discover and load `~/.config/Loom/plugins/*.lua`
         // now that `state` has a window (plugin dialogs need it as their
         // transient parent) and every action/menu above is wired up.
         // `Startup` is queued (not invoked synchronously - `emit` only ever

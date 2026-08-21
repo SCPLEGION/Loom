@@ -570,7 +570,7 @@ mod tests {
     /// collide on the same directory.
     fn scratch_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "filemanager_lua_backend_test_{name}_{}",
+            "loom_lua_backend_test_{name}_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

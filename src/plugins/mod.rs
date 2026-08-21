@@ -38,7 +38,7 @@ pub trait ScriptBackend {
 }
 
 /// Owns the plugin registry and every available `ScriptBackend`; discovers
-/// and loads `~/.config/FileManager/plugins/*` at startup.
+/// and loads `~/.config/Loom/plugins/*` at startup.
 pub struct PluginManager {
     registry: Rc<PluginRegistry>,
     backends: Vec<Box<dyn ScriptBackend>>,

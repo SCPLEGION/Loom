@@ -14,7 +14,7 @@ Projekt **nie ma pliku README** — ten dokument częściowo wypełnia tę lukę
 To natywny (Rust, skompilowany do binarki, nie Electron/webowy) **menedżer
 plików dla środowisk GTK4/libadwaita na Linuksie**, celowany przede wszystkim
 w Wayland (testy startowe w `docs/comparison.md` wykonywane pod kompozytorem
-`niri`). Application ID: `io.github.scplegion.FileManager`
+`niri`). Application ID: `io.github.scplegion.Loom`
 (`src/main.rs:20`).
 
 Projekt jawnie pozycjonuje się względem dwóch referencyjnych menedżerów
@@ -498,7 +498,7 @@ Pełny opis architektury w sekcji 3.5, pełne API w sekcji 6.2. W skrócie:
   `spawn` (asynchroniczne uruchomienie procesu), `confirm`/`prompt`
   (natywne dialogi), `navigate`/`refresh`/`current_dir`/`selected_paths`,
   `log`.
-- Autoloading z `~/.config/FileManager/plugins/*.lua` przy starcie,
+- Autoloading z `~/.config/Loom/plugins/*.lua` przy starcie,
   włączanie/wyłączanie z Ustawień (efekt po restarcie).
 
 ---
@@ -510,7 +510,7 @@ argument CLI, akcje GTK (`gio::SimpleAction`) i API pluginów Lua.
 
 ### 6.1 CLI / punkt wejścia (`src/main.rs`)
 ```
-filemanager [ŚCIEŻKA]
+loom [ŚCIEŻKA]
 ```
 Jedyny opcjonalny argument pozycyjny — katalog startowy (domyślnie: katalog
 domowy użytkownika przez `directories::BaseDirs`). `main()` woła
@@ -623,13 +623,13 @@ capability" **nie** demonstruje `api.prompt`, `api.read_file`,
 
 ## 7. Konfiguracja
 
-### 7.1 Pliki na dysku (przez `directories::ProjectDirs::from("io.github.scplegion", "", "FileManager")`)
+### 7.1 Pliki na dysku (przez `directories::ProjectDirs::from("io.github.scplegion", "", "Loom")`)
 | Plik/katalog | Lokalizacja (Linux) | Zawartość |
 |---|---|---|
-| `config.json` | `~/.config/FileManager/config.json` | `Config` (patrz niżej), zapis atomowy przez `.tmp` + `rename` |
-| `plugins/*.lua` | `~/.config/FileManager/plugins/` | pliki pluginów, autoload przy starcie |
-| `folder_state.db` | `~/.local/share/FileManager/folder_state.db` | zapamiętany sort/group per folder |
-| `index.db` | `~/.local/share/FileManager/index.db` | treść zaindeksowanych plików config-podobnych |
+| `config.json` | `~/.config/Loom/config.json` | `Config` (patrz niżej), zapis atomowy przez `.tmp` + `rename` |
+| `plugins/*.lua` | `~/.config/Loom/plugins/` | pliki pluginów, autoload przy starcie |
+| `folder_state.db` | `~/.local/share/Loom/folder_state.db` | zapamiętany sort/group per folder |
+| `index.db` | `~/.local/share/Loom/index.db` | treść zaindeksowanych plików config-podobnych |
 
 ### 7.2 Struktura `Config` (`src/core/config.rs`)
 ```rust
@@ -694,7 +694,7 @@ cargo run                # uruchamia z katalogiem domowym jako startowym
 cargo run -- /jakas/sciezka   # z konkretnym katalogiem startowym
 RUST_LOG=info cargo run  # z logami
 ```
-Binarka wynikowa: `filemanager` (`[[bin]] name = "filemanager"`,
+Binarka wynikowa: `loom` (`[[bin]] name = "loom"`,
 `path = "src/main.rs"`).
 
 ### 8.3 Testy
@@ -704,10 +704,10 @@ cargo test                # 69 passed, 0 failed, 3 ignored (stan na dzień anali
 Trzy testy są **świadomie `#[ignore]`d** (nie wchodzą w domyślny przebieg):
 ```bash
 # benchmark realnego katalogu domowego (indexer.rs) — może potrwać
-cargo test --bin filemanager -- --ignored --nocapture bench_build_index_against_home
+cargo test --bin loom -- --ignored --nocapture bench_build_index_against_home
 
 # realny round-trip przez systemowy kosz (file_ops.rs)
-cargo test --bin filemanager -- --ignored trash_round_trip
+cargo test --bin loom -- --ignored trash_round_trip
 
 # realne montowanie sieciowe przez GVfs (network_locations.rs), dotyka ftp.gnu.org
 cargo test -- --ignored network_locations
