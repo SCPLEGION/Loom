@@ -158,7 +158,7 @@ fn build_tab(
     let action_group = gio::SimpleActionGroup::new();
 
     let header_bar = adw::HeaderBar::builder()
-        .title_widget(&adw::WindowTitle::new("File Manager", ""))
+        .title_widget(&adw::WindowTitle::new("Loom", ""))
         .build();
 
     let main_menu = gio::Menu::new();
