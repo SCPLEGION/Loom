@@ -1848,6 +1848,41 @@ impl AppState {
     /// watcher or any background/automatic path. `auto_organize` on a rule
     /// means "eligible when Organize is explicitly run", not "runs
     /// unattended" - see core::organize for the planning/execution split.
+    /// Renames a mounted drive's filesystem label via UDisks2
+    /// (`core::drives::set_drive_label`). `device` is the bare `lsblk` name
+    /// (e.g. "sdb1") the sidebar's Drives row captured when it was built.
+    /// Shows a toast either way; the sidebar row's own label text is
+    /// updated by the caller (`ui::sidebar`) directly on success, matching
+    /// how this app treats the Drives list generally - auto-populated, not
+    /// stored on `AppState` the way Bookmarks/Starred are, so there's no
+    /// `refresh_drives()` to call here.
+    pub fn rename_drive(&self, device: String, new_label: String, on_success: impl Fn() + 'static) {
+        let (sender, receiver) = async_channel::unbounded::<zbus::Result<()>>();
+        let device_for_task = device.clone();
+        let new_label_for_task = new_label.clone();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result =
+                crate::core::drives::set_drive_label(&device_for_task, &new_label_for_task).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                match result {
+                    Ok(()) => {
+                        state.show_toast("Drive renamed");
+                        on_success();
+                    }
+                    Err(err) => {
+                        eprintln!("rename drive failed: {err}");
+                        state.show_toast(&format!("Rename failed: {err}"));
+                    }
+                }
+            }
+        });
+    }
+
     pub fn organize_now(&self) {
         let dir = self.current_dir();
         let rules = self.0.config.snapshot().category_rules.clone();

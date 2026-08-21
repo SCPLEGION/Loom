@@ -125,6 +125,38 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
             row_box.append(&icon);
             row_box.append(&row_label);
 
+            // Right-click: rename the drive's filesystem label via UDisks2
+            // (AppState::rename_drive). Single available action, so this
+            // opens the dialog directly rather than building a whole
+            // gio::Menu/action-group context menu for one item.
+            let right_click = gtk::GestureClick::new();
+            right_click.set_button(3);
+            let state_rename = state.clone();
+            let device = drive.device.clone();
+            let current_label = drive.label.clone();
+            let mount_point = drive.mount_point.clone();
+            let row_label_for_rename = row_label.clone();
+            right_click.connect_pressed(move |_, _, _, _| {
+                let parent = state_rename.window();
+                let state_submit = state_rename.clone();
+                let device = device.clone();
+                let mount_point = mount_point.clone();
+                let row_label = row_label_for_rename.clone();
+                crate::ui::rename_drive_dialog::show_rename_drive_dialog(
+                    parent.as_ref(),
+                    &current_label,
+                    move |new_label| {
+                        let row_label = row_label.clone();
+                        let mount_point = mount_point.clone();
+                        state_submit.rename_drive(device.clone(), new_label.clone(), move || {
+                            row_label
+                                .set_label(&format!("{new_label} ({})", mount_point.display()));
+                        });
+                    },
+                );
+            });
+            row_box.add_controller(right_click);
+
             drives_list_box.append(&row_box);
         }
 

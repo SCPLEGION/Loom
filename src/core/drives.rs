@@ -10,6 +10,11 @@ use serde::Deserialize;
 pub struct Drive {
     pub label: String,
     pub mount_point: PathBuf,
+    // Bare device name as `lsblk` reports it (e.g. "sdb1", not "/dev/sdb1")
+    // - `set_drive_label` uses this to build the UDisks2 object path
+    // (`/org/freedesktop/UDisks2/block_devices/<device>`), the standard
+    // convention UDisks2 itself uses for that path.
+    pub device: String,
 }
 
 #[derive(Deserialize)]
@@ -49,6 +54,7 @@ fn collect_mounted(devices: &[BlockDevice], out: &mut Vec<Drive>) {
             out.push(Drive {
                 label,
                 mount_point: PathBuf::from(mp),
+                device: dev.name.clone(),
             });
         }
         if !dev.children.is_empty() {
@@ -96,4 +102,34 @@ pub fn list_mounted_drives() -> Vec<Drive> {
     let mut drives = Vec::new();
     collect_mounted(&parsed.blockdevices, &mut drives);
     drives
+}
+
+/// Renames a mounted drive's filesystem label via UDisks2's D-Bus API
+/// (`org.freedesktop.UDisks2.Filesystem.SetLabel`) - the same mechanism
+/// GNOME Disks/Nautilus use, so no direct per-filesystem-type `mkfs`/
+/// `*label` tool is needed here. `device` is the bare name `lsblk` reports
+/// (e.g. "sdb1"), used to build the standard `/org/freedesktop/UDisks2/
+/// block_devices/<device>` object path UDisks2 itself uses.
+///
+/// Requires a running polkit authentication agent for this privileged
+/// operation - the same prerequisite GNOME Disks has on every desktop that
+/// ships one (GNOME, KDE, ...). Whatever UDisks2 itself returns (e.g. "not
+/// authorized", "filesystem busy") propagates back as `zbus::Error` rather
+/// than being pre-validated here.
+pub async fn set_drive_label(device: &str, new_label: &str) -> zbus::Result<()> {
+    let connection = zbus::Connection::system().await?;
+    let object_path = format!("/org/freedesktop/UDisks2/block_devices/{device}");
+    connection
+        .call_method(
+            Some("org.freedesktop.UDisks2"),
+            object_path.as_str(),
+            Some("org.freedesktop.UDisks2.Filesystem"),
+            "SetLabel",
+            &(
+                new_label,
+                std::collections::HashMap::<&str, zbus::zvariant::Value>::new(),
+            ),
+        )
+        .await?;
+    Ok(())
 }
