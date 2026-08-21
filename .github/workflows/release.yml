@@ -22,30 +22,33 @@ jobs:
   clippy:
     name: cargo clippy -D warnings
     runs-on: ubuntu-latest
+    # See ci.yml's clippy job for why this runs in an Arch container rather
+    # than bare ubuntu-latest + apt (gtk4-rs's "v4_22" feature needs GTK4
+    # >= 4.21, which Ubuntu's own gtk4 apt package doesn't provide).
+    container:
+      image: archlinux:latest
     steps:
+      - name: Install toolchain + GTK4 / libadwaita dev headers
+        run: |
+          pacman -Sy --noconfirm base-devel git curl gtk4 libadwaita pkgconf
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Install GTK4 / libadwaita dev headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libadwaita-1-dev pkg-config build-essential
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
     name: cargo test
     runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
     steps:
+      - name: Install toolchain + GTK4 / libadwaita dev headers + Xvfb
+        run: |
+          pacman -Sy --noconfirm base-devel git curl gtk4 libadwaita pkgconf xorg-server-xvfb
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install GTK4 / libadwaita dev headers + Xvfb
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libadwaita-1-dev pkg-config build-essential xvfb
       - uses: Swatinem/rust-cache@v2
       - name: cargo test (under Xvfb - a couple of tests touch real GTK init)
         run: xvfb-run --auto-servernum cargo test --all-targets
@@ -53,17 +56,17 @@ jobs:
   publish:
     name: Build release binary and publish GitHub Release
     runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
     needs: [fmt, clippy, test]
     permissions:
       contents: write
     steps:
+      - name: Install toolchain + GTK4 / libadwaita dev headers
+        run: |
+          pacman -Sy --noconfirm base-devel git curl gtk4 libadwaita pkgconf
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install GTK4 / libadwaita dev headers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev libadwaita-1-dev pkg-config build-essential
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
 
