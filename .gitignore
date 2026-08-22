@@ -3,3 +3,17 @@
 
 # added when publishing to GitHub
 graphify-out/
+
+# Ruflo local secrets and runtime data
+.env
+.env.local
+.env.*.local
+.claude-flow/data/
+.claude-flow/logs/
+.claude-flow/sessions/
+/.claude-flow
+/.claude
+/.swarm
+/.agents
+ruvector.db
+claude-flow.config.json
