@@ -75,6 +75,51 @@ dropdown {
   border: 1px solid @line;
   background-color: @bg_2;
 }
+entry:focus-within,
+dropdown:focus-within {
+  border-color: @line_2;
+}
+
+checkbutton check,
+radiobutton radio {
+  border: 1px solid @line;
+  background-color: @bg_2;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+checkbutton check {
+  border-radius: 6px;
+}
+radiobutton radio {
+  border-radius: 999px;
+}
+checkbutton check:hover,
+radiobutton radio:hover {
+  border-color: @line_2;
+}
+checkbutton check:checked,
+radiobutton radio:checked {
+  background-color: @accent_bg;
+  border-color: @line_2;
+  color: @fg;
+}
+
+switch {
+  border-radius: 999px;
+  border: 1px solid @line;
+  background-color: @bg_2;
+  transition: background-color 120ms ease;
+}
+switch:checked {
+  background-color: @accent_bg;
+}
+switch slider {
+  border-radius: 999px;
+  background-color: @fg_muted;
+  transition: background-color 120ms ease;
+}
+switch:checked slider {
+  background-color: @fg;
+}
 
 row {
   transition: background-color 120ms ease;

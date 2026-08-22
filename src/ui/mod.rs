@@ -15,6 +15,7 @@ pub mod rename_drive_dialog;
 pub mod settings_dialog;
 pub mod sidebar;
 pub mod theme;
+pub mod theme_dialog;
 pub mod toolbar;
 pub mod trash_dialog;
 pub mod window;

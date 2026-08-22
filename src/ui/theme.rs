@@ -27,7 +27,7 @@ thread_local! {
 /// `Settings.theme` (see `ui::settings_dialog`) to switch live; safe to
 /// call repeatedly - always starts by removing whatever this function
 /// previously added.
-pub fn apply_theme(theme_id: Option<&str>) {
+pub fn apply_theme(theme_id: Option<&str>, custom_themes: &[crate::core::theme::CustomTheme]) {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
     };
@@ -40,14 +40,24 @@ pub fn apply_theme(theme_id: Option<&str>) {
 
     let mut new_providers = Vec::new();
 
-    let preset_css = match theme_id {
-        Some("scp-legion") => Some(SCP_LEGION_CSS),
-        Some("minimal") => Some(MINIMAL_CSS),
-        _ => None,
+    // `Cow` because the two built-in presets are `&'static str` while a
+    // custom theme's CSS is generated fresh into an owned `String`.
+    let preset_css: Option<std::borrow::Cow<'static, str>> = match theme_id {
+        Some("scp-legion") => Some(SCP_LEGION_CSS.into()),
+        Some("minimal") => Some(MINIMAL_CSS.into()),
+        // A missing/unparseable custom id (stale reference to a deleted
+        // theme, corrupt config, etc.) silently falls through to "no
+        // preset", same as an unrecognized static id above.
+        Some(id) => id
+            .strip_prefix("custom:")
+            .and_then(|numeric| numeric.parse::<u64>().ok())
+            .and_then(|parsed_id| custom_themes.iter().find(|theme| theme.id == parsed_id))
+            .map(|theme| crate::core::theme::generate_css(theme).into()),
+        None => None,
     };
     if let Some(css) = preset_css {
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(css);
+        provider.load_from_string(&css);
         gtk::style_context_add_provider_for_display(
             &display,
             &provider,

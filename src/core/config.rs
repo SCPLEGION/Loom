@@ -150,9 +150,20 @@ pub struct Config {
     // the same reason as `custom_actions` above.
     #[serde(default)]
     pub starred: Vec<PathBuf>,
+    // Same `#[serde(default)]` reasoning as `custom_actions`/`starred` above:
+    // these fields didn't exist before the custom-theme creator, so old
+    // config.json files lack them and must not fail to parse.
+    #[serde(default)]
+    pub custom_themes: Vec<crate::core::theme::CustomTheme>,
+    #[serde(default = "default_next_custom_theme_id")]
+    pub next_custom_theme_id: u64,
 }
 
 fn default_next_custom_action_id() -> u64 {
+    1
+}
+
+fn default_next_custom_theme_id() -> u64 {
     1
 }
 
@@ -167,6 +178,8 @@ impl Default for Config {
             custom_actions: Vec::new(),
             next_custom_action_id: 1,
             starred: Vec::new(),
+            custom_themes: Vec::new(),
+            next_custom_theme_id: 1,
         }
     }
 }

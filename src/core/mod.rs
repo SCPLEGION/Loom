@@ -12,6 +12,7 @@ pub mod indexer;
 pub mod network_locations;
 pub mod organize;
 pub mod runtime;
+pub mod theme;
 pub mod undo;
 pub mod unix_users;
 pub mod watcher;

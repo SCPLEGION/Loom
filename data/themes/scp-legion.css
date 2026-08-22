@@ -92,6 +92,9 @@ button:hover {
   border-color: @fg;
   color: @fg;
 }
+button:focus-visible {
+  border-color: @green;
+}
 button:active,
 button:checked {
   background-color: @bg_2;
@@ -138,6 +141,15 @@ dropdown:focus-within {
 entry placeholdertext {
   color: @fg_muted;
 }
+entry.error,
+spinbutton.error {
+  border-color: @red;
+  box-shadow: none;
+}
+entry.warning {
+  border-color: @amber;
+  box-shadow: none;
+}
 
 checkbutton check,
 radiobutton radio {
@@ -182,6 +194,9 @@ columnview header {
   background-color: @bg_1;
   border-bottom: 1px solid @line;
   color: @fg_muted;
+  text-transform: uppercase;
+  font-weight: bold;
+  letter-spacing: 0.06em;
 }
 row {
   transition: background-color 80ms linear;
@@ -218,6 +233,12 @@ tooltip {
 .heading {
   color: @green_2;
   font-weight: bold;
+  letter-spacing: 0.06em;
+}
+preferencesgroup .title {
+  text-transform: uppercase;
+  font-weight: bold;
+  letter-spacing: 0.06em;
 }
 
 scrollbar slider {

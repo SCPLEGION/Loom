@@ -205,6 +205,60 @@ fn refresh_custom_actions(
     }
 }
 
+/// Rebuilds `theme_row`'s model (the 3 builtins from `THEME_CHOICES`,
+/// followed by `config`'s custom themes) and selected index from a fresh
+/// `config.snapshot()`. Same "plain fn, not a closure" shape as
+/// `refresh_rules`/`refresh_custom_actions` so the New/Edit/Delete button
+/// callbacks - which need to call this again after they mutate config -
+/// just call it by name.
+fn refresh_theme_row(theme_row: &adw::ComboRow, config: &Rc<ConfigStore>) {
+    let snapshot = config.snapshot();
+
+    let mut names: Vec<String> = crate::ui::theme::THEME_CHOICES
+        .iter()
+        .map(|(_, name)| name.to_string())
+        .collect();
+    names.extend(snapshot.custom_themes.iter().map(|t| t.name.clone()));
+    let names_ref: Vec<&str> = names.iter().map(String::as_str).collect();
+    theme_row.set_model(Some(&gtk::StringList::new(&names_ref)));
+
+    let builtin_count = crate::ui::theme::THEME_CHOICES.len();
+    let selected_index = crate::ui::theme::THEME_CHOICES
+        .iter()
+        .position(|(id, _)| *id == snapshot.settings.theme.as_deref())
+        .or_else(|| {
+            let current = snapshot.settings.theme.as_deref()?;
+            let custom_id: u64 = current.strip_prefix("custom:")?.parse().ok()?;
+            snapshot
+                .custom_themes
+                .iter()
+                .position(|t| t.id == custom_id)
+                .map(|i| builtin_count + i)
+        })
+        .unwrap_or(0) as u32;
+    theme_row.set_selected(selected_index);
+}
+
+/// Returns the `CustomTheme` currently selected in `theme_row`, or `None`
+/// if the selection is one of the 3 builtins ("System Default"/"Minimal"/
+/// "SCP Legion") - shared by the Edit/Delete suffix buttons so clicking
+/// either while a builtin is selected is silently inert.
+fn selected_custom_theme(
+    theme_row: &adw::ComboRow,
+    config: &Rc<ConfigStore>,
+) -> Option<crate::core::theme::CustomTheme> {
+    let builtin_count = crate::ui::theme::THEME_CHOICES.len();
+    let selected = theme_row.selected() as usize;
+    if selected < builtin_count {
+        return None;
+    }
+    config
+        .snapshot()
+        .custom_themes
+        .get(selected - builtin_count)
+        .cloned()
+}
+
 /// Opens the app's `adw::PreferencesWindow` with a "Categorization" page
 /// (rule list + add/edit/delete) and a "General" page (watcher debounce,
 /// smart-default-sort toggle). Both pages write straight through to
@@ -366,32 +420,123 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
     // that file itself, it's a hand-edited escape hatch, not app-managed
     // config.
     let appearance_group = adw::PreferencesGroup::builder().title("Appearance").build();
-    let theme_names: Vec<&str> = crate::ui::theme::THEME_CHOICES
-        .iter()
-        .map(|(_, name)| *name)
-        .collect();
     let theme_row = adw::ComboRow::builder()
         .title("Theme")
         .subtitle("Optional custom styling - a hand-edited ~/.config/Loom/custom.css, if present, always applies on top of this")
-        .model(&gtk::StringList::new(&theme_names))
         .build();
-    let current_theme_index = crate::ui::theme::THEME_CHOICES
-        .iter()
-        .position(|(id, _)| *id == current.settings.theme.as_deref())
-        .unwrap_or(0) as u32;
-    theme_row.set_selected(current_theme_index);
     {
         let config = config.clone();
         theme_row.connect_selected_notify(move |row| {
-            let Some((theme_id, _)) = crate::ui::theme::THEME_CHOICES.get(row.selected() as usize)
-            else {
-                return;
+            let selected = row.selected() as usize;
+            let builtin_count = crate::ui::theme::THEME_CHOICES.len();
+            let theme_id = if selected < builtin_count {
+                crate::ui::theme::THEME_CHOICES[selected]
+                    .0
+                    .map(|s| s.to_string())
+            } else {
+                config
+                    .snapshot()
+                    .custom_themes
+                    .get(selected - builtin_count)
+                    .map(|t| format!("custom:{}", t.id))
             };
-            let theme_id = theme_id.map(|s| s.to_string());
             config.update(|c| c.settings.theme.clone_from(&theme_id));
-            crate::ui::theme::apply_theme(theme_id.as_deref());
+            crate::ui::theme::apply_theme(theme_id.as_deref(), &config.snapshot().custom_themes);
         });
     }
+
+    let new_theme_button = gtk::Button::from_icon_name("list-add-symbolic");
+    new_theme_button.add_css_class("flat");
+    new_theme_button.set_valign(gtk::Align::Center);
+    new_theme_button.set_tooltip_text(Some("New Theme"));
+    {
+        let config = config.clone();
+        let theme_row = theme_row.clone();
+        let window = window.clone();
+        new_theme_button.connect_clicked(move |_| {
+            let config = config.clone();
+            let theme_row = theme_row.clone();
+            crate::ui::theme_dialog::edit_theme(
+                Some(&window.clone().upcast::<gtk::Window>()),
+                config.clone(),
+                None,
+                move || {
+                    refresh_theme_row(&theme_row, &config);
+                },
+            );
+        });
+    }
+    theme_row.add_suffix(&new_theme_button);
+
+    let edit_theme_button = gtk::Button::from_icon_name("document-edit-symbolic");
+    edit_theme_button.add_css_class("flat");
+    edit_theme_button.set_valign(gtk::Align::Center);
+    edit_theme_button.set_tooltip_text(Some("Edit Theme"));
+    {
+        let config = config.clone();
+        let theme_row = theme_row.clone();
+        let window = window.clone();
+        edit_theme_button.connect_clicked(move |_| {
+            let Some(theme) = selected_custom_theme(&theme_row, &config) else {
+                return;
+            };
+            let config = config.clone();
+            let theme_row = theme_row.clone();
+            crate::ui::theme_dialog::edit_theme(
+                Some(&window.clone().upcast::<gtk::Window>()),
+                config.clone(),
+                Some(theme),
+                move || {
+                    refresh_theme_row(&theme_row, &config);
+                },
+            );
+        });
+    }
+    theme_row.add_suffix(&edit_theme_button);
+
+    let delete_theme_button = gtk::Button::from_icon_name("user-trash-symbolic");
+    delete_theme_button.add_css_class("flat");
+    delete_theme_button.set_valign(gtk::Align::Center);
+    delete_theme_button.set_tooltip_text(Some("Delete Theme"));
+    {
+        let config = config.clone();
+        let theme_row = theme_row.clone();
+        let window = window.clone();
+        delete_theme_button.connect_clicked(move |_| {
+            let Some(theme) = selected_custom_theme(&theme_row, &config) else {
+                return;
+            };
+            let id = theme.id;
+            let name = theme.name.clone();
+            let config = config.clone();
+            let theme_row = theme_row.clone();
+            let window = window.clone();
+            crate::ui::dialogs::confirm(
+                Some(&window.clone().upcast::<gtk::Window>()),
+                "Delete Theme?",
+                &format!("This permanently deletes \"{name}\". This action cannot be undone."),
+                "Delete",
+                true,
+                move || {
+                    config.update(|c| {
+                        c.custom_themes.retain(|t| t.id != id);
+                        if c.settings.theme.as_deref() == Some(format!("custom:{id}").as_str()) {
+                            c.settings.theme = None;
+                        }
+                    });
+                    let snapshot = config.snapshot();
+                    crate::ui::theme::apply_theme(
+                        snapshot.settings.theme.as_deref(),
+                        &snapshot.custom_themes,
+                    );
+                    refresh_theme_row(&theme_row, &config);
+                },
+            );
+        });
+    }
+    theme_row.add_suffix(&delete_theme_button);
+
+    refresh_theme_row(&theme_row, &config);
     appearance_group.add(&theme_row);
     general_page.add(&appearance_group);
 
