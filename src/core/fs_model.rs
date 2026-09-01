@@ -55,30 +55,35 @@ fn scan_directory_blocking(dir: &Path) -> std::io::Result<Vec<FileEntry>> {
     Ok(entries)
 }
 
-/// Builds a `FileEntry` from one `DirEntry`, or `None` if even the link's
-/// own metadata is unreadable.
+/// Builds a `FileEntry` from one `DirEntry`, or `None` if its metadata can't
+/// be read at all.
 ///
-/// `DirEntry::metadata()` **follows** symlinks, so it returns `ENOENT` for a
-/// dangling one. Falling back to `symlink_metadata` (which describes the
-/// link itself) is what keeps a broken symlink from being fatal: it renders
-/// as an ordinary small file, the way Thunar/Nautilus show one. Before this
-/// fallback existed the error propagated out of `scan_directory_blocking`
-/// and `app_state::reload` silently dropped the whole scan, so a single
-/// broken link anywhere in a folder made that folder look like it simply
-/// refused to open.
+/// On Unix `DirEntry::metadata()` is an `lstat`, so it does *not* follow
+/// symlinks and a dangling link is reported successfully (as the link's own
+/// small "file"). The `symlink_metadata` fallback below therefore isn't
+/// about broken links - it's a second chance for the genuinely unlucky cases
+/// where the first call fails: an entry deleted between `readdir` and
+/// `stat`, an I/O error, a permission change mid-scan.
+///
+/// What matters here is the **`Option` rather than `?`**: this used to be
+/// `let metadata = entry.metadata()?;` inside `scan_directory_blocking`, so
+/// any single failing entry aborted the entire directory listing - and
+/// `app_state::reload` then silently dropped the failed scan, leaving the
+/// previous folder on screen with no error. One bad entry cost the user the
+/// whole folder; now it costs them that one row.
 fn file_entry_for(entry: &std::fs::DirEntry) -> Option<FileEntry> {
     use std::os::unix::fs::MetadataExt;
 
     let path = entry.path();
     let metadata = match entry.metadata() {
         Ok(metadata) => metadata,
-        Err(follow_err) => match std::fs::symlink_metadata(&path) {
+        Err(first_err) => match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(e) => {
                 tracing::debug!(
                     "Skipping {:?}: metadata failed ({}) and symlink_metadata failed ({})",
                     path,
-                    follow_err,
+                    first_err,
                     e
                 );
                 return None;
@@ -175,10 +180,11 @@ pub fn format_size(bytes: u64) -> String {
 mod tests {
     use super::*;
 
-    /// A dangling symlink used to abort the entire scan: `DirEntry::metadata`
-    /// follows the link, returns `ENOENT`, and the old `?` propagated it out
-    /// of `scan_directory_blocking`. `app_state::reload` then swallowed the
-    /// error, so the folder simply never appeared to open.
+    /// A dangling symlink must be listed like any other entry, as the link
+    /// itself. (`DirEntry::metadata` is an `lstat` on Unix, so this already
+    /// held before `file_entry_for` existed - it's pinned down here so a
+    /// future switch to `fs::metadata`, which *does* follow links and would
+    /// return `ENOENT`, can't silently start dropping broken links.)
     #[test]
     fn a_dangling_symlink_does_not_abort_the_whole_directory_scan() {
         let dir = std::env::temp_dir().join(format!(

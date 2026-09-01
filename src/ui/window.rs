@@ -208,6 +208,7 @@ fn build_tab(
     main_menu.append(Some("Close Tab"), Some("app.close-tab"));
     let organize_section = gio::Menu::new();
     organize_section.append(Some("Organize Now"), Some("win.organize-now"));
+    organize_section.append(Some("Disk Usage\u{2026}"), Some("win.disk-usage"));
     main_menu.append_section(None, &organize_section);
     let quick_open_section = gio::Menu::new();
     quick_open_section.append(Some("Quick Open"), Some("win.quick-open"));
@@ -797,6 +798,17 @@ fn build_tab(
     });
     action_group.add_action(&compress_with_password_action);
 
+    let disk_usage_action = gio::SimpleAction::new("disk-usage", None);
+    let state_disk_usage = state.clone();
+    let window_disk_usage = window.clone();
+    disk_usage_action.connect_activate(move |_, _| {
+        crate::ui::disk_usage_dialog::show_disk_usage(
+            Some(&window_disk_usage.clone().upcast::<gtk::Window>()),
+            state_disk_usage.clone(),
+        );
+    });
+    action_group.add_action(&disk_usage_action);
+
     let quick_open_action = gio::SimpleAction::new("quick-open", None);
     let state_quick_open = state.clone();
     let window_quick_open = window.clone();
@@ -864,6 +876,7 @@ fn build_tab(
 
     let organize_menu_section = gio::Menu::new();
     organize_menu_section.append(Some("Organize Now"), Some("win.organize-now"));
+    organize_menu_section.append(Some("Disk Usage\u{2026}"), Some("win.disk-usage"));
     context_menu.append_section(None, &organize_menu_section);
 
     let archive_section = gio::Menu::new();

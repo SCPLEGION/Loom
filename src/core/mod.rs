@@ -3,6 +3,7 @@ pub mod archive;
 pub mod categorize;
 pub mod config;
 pub mod custom_actions;
+pub mod disk_usage;
 pub mod drives;
 pub mod file_ops;
 pub mod folder_db;
