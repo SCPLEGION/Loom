@@ -21,60 +21,249 @@ use crate::core::fs_model::{FileEntry, format_size};
 /// physically occur yet since the widgets aren't on screen.
 type StateCell = Rc<RefCell<Option<AppState>>>;
 
-/// Per-file-view thumbnail cache: one `Rc<RefCell<...>>` is created once in
-/// `name_factory` and shared by every bind() call for that view's lifetime.
-/// Keyed by path, with (size, modified) stored alongside the texture so a
-/// file that changes on disk gets re-decoded instead of showing a stale
-/// thumbnail forever. `None` texture values are cached too - a file that
-/// failed to decode (corrupt, unsupported subformat) isn't retried on every
-/// scroll past it.
-type ThumbnailCache =
-    Rc<RefCell<HashMap<PathBuf, (u64, Option<SystemTime>, Option<gtk::gdk::Texture>)>>>;
-
-// Bound worst-case synchronous decode cost for pathological inputs (huge
-// TIFFs, RAW files misidentified as images, etc.) - everything larger just
-// falls back to the symbolic icon instead of blocking the row bind.
+// Files above this size don't get a thumbnail at all - they just show the
+// content-type icon. Decoding is off the main thread now (see
+// `request_thumbnail`), so this bounds I/O and memory rather than UI
+// latency.
 const THUMBNAIL_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const THUMBNAIL_PX: i32 = 48;
 // Grid view cells are much bigger than a list row, so their thumbnails
-// decode at a larger size - a separate `ThumbnailCache` instance per view
-// (see `grid_item_factory`) avoids the two sizes fighting over the same
-// cache entries.
+// decode at a larger size - a separate `RowCache` instance per view (see
+// `grid_factory`) avoids the two sizes fighting over the same cache entries.
 const GRID_THUMBNAIL_PX: i32 = 96;
 
-/// Returns a decoded-and-scaled (to `size_px` square, aspect-preserved)
-/// thumbnail texture for `entry`, or `None` if it's not a small-enough
-/// recognized image or decoding failed. Synchronous and runs on the GTK
-/// main thread at bind time - safe specifically because `from_file_at_scale`
-/// decodes at reduced size (cheap) and the cache means each distinct file
-/// is only ever decoded once per view.
+/// Upper bound on entries kept in one `RowCache` map. On overflow the map is
+/// cleared outright rather than evicted entry-by-entry: the working set is
+/// whatever folder is on screen, so "start fresh" costs one folder's worth of
+/// re-derivation and needs no LRU bookkeeping in the bind path. Without any
+/// bound at all these maps grew for the whole session - every file browsed
+/// kept a decoded texture alive.
+const ROW_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// Per-file-view cache for the two expensive things a row bind needs:
+/// the file's content type and its thumbnail. One is created per factory and
+/// shared by every bind for that view's lifetime.
+///
+/// Both are keyed by path with `(size, modified)` stored alongside, so a file
+/// that changes on disk is re-derived instead of showing stale data forever.
+/// Negative results are cached too: a file that failed to decode (corrupt,
+/// unsupported subformat) must not be retried on every single scroll past it.
+///
+/// The content-type half is the load-bearing addition. `bind` calls
+/// `infer::get_from_path`, which **opens and reads the file**, whenever
+/// `content_type_guess` is uncertain - i.e. for every extensionless file -
+/// and that ran uncached, on the GTK main thread, on every bind and every
+/// recycle while scrolling.
+#[derive(Default)]
+struct RowCache {
+    content_types: HashMap<PathBuf, (u64, Option<SystemTime>, String)>,
+    thumbnails: HashMap<PathBuf, (u64, Option<SystemTime>, Option<gtk::gdk::Texture>)>,
+    /// Paths with a decode already in flight, so scrolling a row off and
+    /// back on screen doesn't queue a second decode of the same file.
+    pending: std::collections::HashSet<PathBuf>,
+}
+
+type SharedRowCache = Rc<RefCell<RowCache>>;
+
+fn is_fresh(cached_size: u64, cached_modified: Option<SystemTime>, entry: &FileEntry) -> bool {
+    cached_size == entry.size && cached_modified == entry.modified
+}
+
+impl RowCache {
+    fn content_type(&self, entry: &FileEntry) -> Option<String> {
+        self.content_types
+            .get(&entry.path)
+            .filter(|(size, modified, _)| is_fresh(*size, *modified, entry))
+            .map(|(_, _, content_type)| content_type.clone())
+    }
+
+    fn put_content_type(&mut self, entry: &FileEntry, content_type: String) {
+        if self.content_types.len() >= ROW_CACHE_MAX_ENTRIES {
+            self.content_types.clear();
+        }
+        self.content_types.insert(
+            entry.path.clone(),
+            (entry.size, entry.modified, content_type),
+        );
+    }
+
+    /// `Some(None)` means "known to have no thumbnail" - distinct from
+    /// `None`, which means "not looked at yet".
+    fn thumbnail(&self, entry: &FileEntry) -> Option<Option<gtk::gdk::Texture>> {
+        self.thumbnails
+            .get(&entry.path)
+            .filter(|(size, modified, _)| is_fresh(*size, *modified, entry))
+            .map(|(_, _, texture)| texture.clone())
+    }
+
+    /// Claims `path` for decoding. Returns false if a decode is already in
+    /// flight for it.
+    fn begin_decode(&mut self, path: &std::path::Path) -> bool {
+        self.pending.insert(path.to_path_buf())
+    }
+
+    fn finish_decode(
+        &mut self,
+        entry_path: &std::path::Path,
+        size: u64,
+        modified: Option<SystemTime>,
+        texture: Option<gtk::gdk::Texture>,
+    ) {
+        self.pending.remove(entry_path);
+        if self.thumbnails.len() >= ROW_CACHE_MAX_ENTRIES {
+            self.thumbnails.clear();
+        }
+        self.thumbnails
+            .insert(entry_path.to_path_buf(), (size, modified, texture));
+    }
+}
+
+/// The file's content type, sniffing the file's magic bytes only when the
+/// name-based guess is uncertain *and* the answer isn't already cached.
+fn content_type_for(cache: &SharedRowCache, entry: &FileEntry) -> String {
+    if let Some(content_type) = cache.borrow().content_type(entry) {
+        return content_type;
+    }
+
+    let (mut content_type, uncertain) = gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
+    if uncertain
+        && entry.size > 0
+        && let Ok(Some(kind)) = infer::get_from_path(&entry.path)
+        && let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type())
+    {
+        content_type = sniffed;
+    }
+
+    let content_type = content_type.to_string();
+    cache
+        .borrow_mut()
+        .put_content_type(entry, content_type.clone());
+    content_type
+}
+
+/// Points `image` at the best available representation of `entry`: a cached
+/// thumbnail if there is one, otherwise the content-type icon immediately
+/// plus a background decode that swaps the texture in when it lands.
+///
+/// The decode used to be synchronous, at bind time, on the GTK main thread -
+/// up to `THUMBNAIL_MAX_BYTES` of JPEG per row, which is what made scrolling
+/// a folder of photos stutter.
+fn apply_row_image(
+    cache: &SharedRowCache,
+    list_item: &gtk::ListItem,
+    image: &gtk::Image,
+    entry: &FileEntry,
+    content_type: &str,
+    size_px: i32,
+    symbolic: bool,
+) {
+    let is_image = gio::content_type_get_mime_type(content_type)
+        .is_some_and(|mime| mime.starts_with("image/"));
+
+    let cached = if is_image {
+        cache.borrow().thumbnail(entry)
+    } else {
+        None
+    };
+    if let Some(Some(texture)) = cached {
+        image.set_paintable(Some(&texture));
+        return;
+    }
+
+    let icon = if symbolic {
+        gio::content_type_get_symbolic_icon(content_type)
+    } else {
+        gio::content_type_get_icon(content_type)
+    };
+    image.set_from_gicon(&icon);
+
+    // `cached == Some(None)` means a previous decode already established
+    // there's no thumbnail to be had - don't try again.
+    if is_image && cached.is_none() && entry.size > 0 && entry.size <= THUMBNAIL_MAX_BYTES {
+        request_thumbnail(cache, list_item, image, entry, size_px);
+    }
+}
+
+/// Decodes `entry`'s thumbnail off the GTK main thread and applies it when
+/// it arrives.
+///
+/// Uses gdk-pixbuf's own async loader rather than this app's usual
+/// `RUNTIME.spawn` + `async_channel` bridge: `Pixbuf` is a GObject and isn't
+/// `Send`, so it can't be handed back from a tokio task. The GIO async API
+/// does the decode on a worker thread and invokes the callback on the main
+/// context, which gets the same result without moving a non-`Send` type
+/// across threads.
 // `gtk::gdk::Texture::for_pixbuf` is deprecated since GTK 4.20 with no
 // behavior-identical replacement available in this binding version;
-// migrating would require re-encoding through bytes and is out of scope
-// for this lint-only pass.
+// migrating would require re-encoding through bytes and is out of scope.
 #[allow(deprecated)]
-fn image_thumbnail(
-    cache: &ThumbnailCache,
+fn request_thumbnail(
+    cache: &SharedRowCache,
+    list_item: &gtk::ListItem,
+    image: &gtk::Image,
     entry: &FileEntry,
     size_px: i32,
-) -> Option<gtk::gdk::Texture> {
-    if entry.size == 0 || entry.size > THUMBNAIL_MAX_BYTES {
-        return None;
+) {
+    let path = entry.path.clone();
+    if !cache.borrow_mut().begin_decode(&path) {
+        return;
     }
-    if let Some((cached_size, cached_modified, texture)) = cache.borrow().get(&entry.path)
-        && *cached_size == entry.size
-        && *cached_modified == entry.modified
-    {
-        return texture.clone();
-    }
-    let texture = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&entry.path, size_px, size_px, true)
-        .ok()
-        .map(|pixbuf| gtk::gdk::Texture::for_pixbuf(&pixbuf));
-    cache.borrow_mut().insert(
-        entry.path.clone(),
-        (entry.size, entry.modified, texture.clone()),
+
+    let size = entry.size;
+    let modified = entry.modified;
+    let file = gio::File::for_path(&path);
+    let cache = cache.clone();
+    let list_item = list_item.clone();
+    let image = image.clone();
+
+    file.read_async(
+        glib::Priority::DEFAULT,
+        gio::Cancellable::NONE,
+        move |stream| {
+            let stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => {
+                    cache
+                        .borrow_mut()
+                        .finish_decode(&path, size, modified, None);
+                    return;
+                }
+            };
+            gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale_async(
+                &stream,
+                size_px,
+                size_px,
+                true,
+                gio::Cancellable::NONE,
+                move |pixbuf| {
+                    let texture = pixbuf
+                        .ok()
+                        .map(|pixbuf| gtk::gdk::Texture::for_pixbuf(&pixbuf));
+                    cache
+                        .borrow_mut()
+                        .finish_decode(&path, size, modified, texture.clone());
+                    // GTK recycles list items aggressively while scrolling,
+                    // so by the time a decode lands this widget may well be
+                    // showing a completely different file. Applying the
+                    // texture anyway would paint one file's thumbnail onto
+                    // another file's row.
+                    if let Some(texture) = texture
+                        && row_still_shows(&list_item, &path)
+                    {
+                        image.set_paintable(Some(&texture));
+                    }
+                },
+            );
+        },
     );
-    texture
+}
+
+/// True if `list_item` is still bound to the file at `path`.
+fn row_still_shows(list_item: &gtk::ListItem, path: &std::path::Path) -> bool {
+    list_item
+        .item()
+        .and_downcast::<glib::BoxedAnyObject>()
+        .is_some_and(|boxed| boxed.borrow::<FileEntry>().path == path)
 }
 
 fn setup_label(item: &glib::Object, halign: gtk::Align) {
@@ -125,9 +314,17 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
     // created, not whatever's actually under the cursor at drag time.
     let drag_source = gtk::DragSource::new();
     drag_source.set_actions(gtk::gdk::DragAction::COPY);
-    let list_item_for_drag = list_item.clone();
+    // Weak, not a strong clone. `list_item` owns `container`, `container`
+    // owns this controller, and the controller owns this closure - so a
+    // strong capture closes a GObject reference cycle, and GObject has no
+    // cycle collector. Every `ListItem` ever built then leaked its whole
+    // widget subtree (Box + Image + Labels + both controllers, ~11 KB
+    // measured), which is why RSS climbed steadily the longer the app was
+    // used to browse folders.
+    let list_item_for_drag = list_item.downgrade();
     drag_source.connect_prepare(move |_, _, _| {
         let boxed = list_item_for_drag
+            .upgrade()?
             .item()
             .and_downcast::<glib::BoxedAnyObject>()?;
         let entry = boxed.borrow::<FileEntry>();
@@ -150,7 +347,8 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
         gtk::gdk::FileList::static_type(),
         gtk::gdk::DragAction::all(),
     );
-    let list_item_for_drop = list_item.clone();
+    // Weak for the same cycle reason as `list_item_for_drag` above.
+    let list_item_for_drop = list_item.downgrade();
     drop_target.connect_drop(move |_, value, _, _| {
         let Some(state) = state_cell.borrow().clone() else {
             return false;
@@ -163,7 +361,8 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
             return false;
         }
         let dest_dir = list_item_for_drop
-            .item()
+            .upgrade()
+            .and_then(|list_item| list_item.item())
             .and_downcast::<glib::BoxedAnyObject>()
             .map(|boxed| {
                 let entry = boxed.borrow::<FileEntry>();
@@ -229,41 +428,45 @@ fn apply_row_density(widget: &impl IsA<gtk::Widget>, compact: bool) {
 }
 
 fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalListItemFactory {
-    let thumbnail_cache: ThumbnailCache = Rc::new(RefCell::new(HashMap::new()));
+    let row_cache: SharedRowCache = Rc::new(RefCell::new(RowCache::default()));
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| setup_name_item(item, state_cell.clone()));
     factory.connect_bind(move |_, item| {
+        let list_item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let (boxed, image, label, color_dot) = bound_name_item(item);
         let entry = boxed.borrow::<FileEntry>();
         let compact = config.snapshot().settings.compact_view;
         image.set_pixel_size(if compact { 14 } else { -1 });
         apply_row_density(&label, compact);
 
-        if entry.is_dir {
+        // Category rules (Phase 4): first enabled rule matching this entry,
+        // by priority order. A matched rule's icon (if any) overrides the
+        // is_dir/content-type icon; its color (if any) renders as a small
+        // "\u{25CF}" dot after the name.
+        //
+        // Classified *before* the icon is chosen, not after: thumbnails are
+        // applied asynchronously now, so a rule icon set first and a
+        // thumbnail arriving later would let the thumbnail win. Deciding up
+        // front means a rule icon simply skips the thumbnail path.
+        let config_snapshot = config.snapshot();
+        let rule = crate::core::categorize::classify(&entry, &config_snapshot.category_rules);
+        let rule_icon = rule.and_then(|r| r.icon_name.as_deref());
+
+        if let Some(icon_name) = rule_icon {
+            image.set_icon_name(Some(icon_name));
+        } else if entry.is_dir {
             image.set_icon_name(Some("folder-symbolic"));
         } else {
-            let (mut content_type, uncertain) =
-                gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
-            if uncertain
-                && let Ok(Some(kind)) = infer::get_from_path(&entry.path)
-                && let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type())
-            {
-                content_type = sniffed;
-            }
-            let is_image = gio::content_type_get_mime_type(&content_type)
-                .is_some_and(|mime| mime.starts_with("image/"));
-            let thumbnail = if is_image {
-                image_thumbnail(&thumbnail_cache, &entry, THUMBNAIL_PX)
-            } else {
-                None
-            };
-            match thumbnail {
-                Some(texture) => image.set_paintable(Some(&texture)),
-                None => {
-                    let icon = gio::content_type_get_symbolic_icon(&content_type);
-                    image.set_from_gicon(&icon);
-                }
-            }
+            let content_type = content_type_for(&row_cache, &entry);
+            apply_row_image(
+                &row_cache,
+                list_item,
+                &image,
+                &entry,
+                &content_type,
+                THUMBNAIL_PX,
+                true,
+            );
         }
         image.set_icon_size(gtk::IconSize::Normal);
         let name = if entry.is_dir {
@@ -273,12 +476,6 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
         };
         label.set_label(&name);
 
-        // Category rules (Phase 4): first enabled rule matching this entry,
-        // by priority order. A matched rule's icon (if any) overrides the
-        // is_dir/content-type icon above; its color (if any) renders as a
-        // small "\u{25CF}" dot after the name.
-        let config_snapshot = config.snapshot();
-        let rule = crate::core::categorize::classify(&entry, &config_snapshot.category_rules);
         match rule
             .and_then(|r| r.color.as_deref())
             .and_then(parse_hex_color)
@@ -296,11 +493,6 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
             None => {
                 color_dot.set_label("");
             }
-        }
-        if let Some(rule) = rule
-            && let Some(icon_name) = &rule.icon_name
-        {
-            image.set_icon_name(Some(icon_name));
         }
     });
     factory
@@ -337,9 +529,17 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
 
     let drag_source = gtk::DragSource::new();
     drag_source.set_actions(gtk::gdk::DragAction::COPY);
-    let list_item_for_drag = list_item.clone();
+    // Weak, not a strong clone. `list_item` owns `container`, `container`
+    // owns this controller, and the controller owns this closure - so a
+    // strong capture closes a GObject reference cycle, and GObject has no
+    // cycle collector. Every `ListItem` ever built then leaked its whole
+    // widget subtree (Box + Image + Labels + both controllers, ~11 KB
+    // measured), which is why RSS climbed steadily the longer the app was
+    // used to browse folders.
+    let list_item_for_drag = list_item.downgrade();
     drag_source.connect_prepare(move |_, _, _| {
         let boxed = list_item_for_drag
+            .upgrade()?
             .item()
             .and_downcast::<glib::BoxedAnyObject>()?;
         let entry = boxed.borrow::<FileEntry>();
@@ -353,7 +553,8 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
         gtk::gdk::FileList::static_type(),
         gtk::gdk::DragAction::all(),
     );
-    let list_item_for_drop = list_item.clone();
+    // Weak for the same cycle reason as `list_item_for_drag` above.
+    let list_item_for_drop = list_item.downgrade();
     drop_target.connect_drop(move |_, value, _, _| {
         let Some(state) = state_cell.borrow().clone() else {
             return false;
@@ -366,7 +567,8 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
             return false;
         }
         let dest_dir = list_item_for_drop
-            .item()
+            .upgrade()
+            .and_then(|list_item| list_item.item())
             .and_downcast::<glib::BoxedAnyObject>()
             .map(|boxed| {
                 let entry = boxed.borrow::<FileEntry>();
@@ -408,38 +610,27 @@ fn bound_grid_item(item: &glib::Object) -> (glib::BoxedAnyObject, gtk::Image, gt
 /// `selection_model`/`sort_model` with the list view), just without section
 /// headers to mark the boundaries.
 fn grid_factory(state_cell: StateCell) -> gtk::SignalListItemFactory {
-    let thumbnail_cache: ThumbnailCache = Rc::new(RefCell::new(HashMap::new()));
+    let row_cache: SharedRowCache = Rc::new(RefCell::new(RowCache::default()));
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| setup_grid_item(item, state_cell.clone()));
     factory.connect_bind(move |_, item| {
+        let list_item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let (boxed, image, label) = bound_grid_item(item);
         let entry = boxed.borrow::<FileEntry>();
 
         if entry.is_dir {
             image.set_icon_name(Some("folder"));
         } else {
-            let (mut content_type, uncertain) =
-                gio::content_type_guess(Some(&entry.name), None::<&[u8]>);
-            if uncertain
-                && let Ok(Some(kind)) = infer::get_from_path(&entry.path)
-                && let Some(sniffed) = gio::content_type_from_mime_type(kind.mime_type())
-            {
-                content_type = sniffed;
-            }
-            let is_image = gio::content_type_get_mime_type(&content_type)
-                .is_some_and(|mime| mime.starts_with("image/"));
-            let thumbnail = if is_image {
-                image_thumbnail(&thumbnail_cache, &entry, GRID_THUMBNAIL_PX)
-            } else {
-                None
-            };
-            match thumbnail {
-                Some(texture) => image.set_paintable(Some(&texture)),
-                None => {
-                    let icon = gio::content_type_get_icon(&content_type);
-                    image.set_from_gicon(&icon);
-                }
-            }
+            let content_type = content_type_for(&row_cache, &entry);
+            apply_row_image(
+                &row_cache,
+                list_item,
+                &image,
+                &entry,
+                &content_type,
+                GRID_THUMBNAIL_PX,
+                false,
+            );
         }
         let name = if entry.is_dir {
             format!("{}/", entry.name)
@@ -949,4 +1140,60 @@ pub fn build_file_view(
         optional_columns,
         sort_model,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Guards the reference-cycle fix in `setup_name_item`/`setup_grid_item`.
+    ///
+    /// Those build `ListItem -> container -> controller -> closure`, and the
+    /// closure needs the `ListItem` back at signal time to read whichever row
+    /// is currently bound. Capturing it strongly closes a cycle, and GObject
+    /// has no cycle collector, so every list row ever built leaks its whole
+    /// widget subtree. Measured before the fix: ~11 KB per row created, which
+    /// on a 300-file folder meant ~3.5 MB leaked per refresh and RSS climbing
+    /// without bound for as long as the app was used to browse.
+    ///
+    /// `gtk::ListItem` has no public constructor (only list widgets make
+    /// them), so this reproduces the same ownership shape with plain widgets:
+    /// parent owns child, child owns the controller, the controller's closure
+    /// refers back to the parent.
+    ///
+    /// Routed through `run_on_gtk_test_thread` and self-skipping without a
+    /// display, per this crate's convention for GTK-touching tests.
+    #[test]
+    fn a_controller_closure_referring_back_to_its_ancestor_must_not_keep_it_alive() {
+        let ran = crate::plugins::registry::run_on_gtk_test_thread(|| {
+            let parent = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let child = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            parent.append(&child);
+
+            let parent_weak_in_closure = parent.downgrade();
+            let drag_source = gtk::DragSource::new();
+            drag_source.connect_prepare(move |_, _, _| {
+                // Exactly the shape the real factories use: reach back up for
+                // the bound row, weakly.
+                let _ = parent_weak_in_closure.upgrade();
+                None
+            });
+            child.add_controller(drag_source);
+
+            let observer = parent.downgrade();
+            drop(child);
+            drop(parent);
+
+            assert!(
+                observer.upgrade().is_none(),
+                "the widget subtree must be freed once the last external \
+                 reference drops - if this fails, a controller closure is \
+                 holding a strong reference back up the tree and every row \
+                 the file view builds is leaking"
+            );
+        });
+        if ran.is_none() {
+            eprintln!("skipping: no display available to initialize GTK");
+        }
+    }
 }

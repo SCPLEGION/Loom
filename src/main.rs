@@ -41,12 +41,23 @@ fn main() -> glib::ExitCode {
         let index_db = crate::core::index_db::IndexDb::open_default()
             .ok()
             .map(std::rc::Rc::new);
+        // `Arc`, not `Rc`, unlike the two above: this one is read and
+        // written exclusively from tokio blocking tasks, so it has to be
+        // `Send + Sync` - see `core::path_index`'s doc comment for why it's
+        // the one database in this app that deliberately doesn't live on the
+        // GTK main thread.
+        let path_index = crate::core::path_index::PathIndexDb::open_default()
+            .ok()
+            .map(std::sync::Arc::new);
         ui::window::build_window(
             app,
             start_dir.clone(),
             config.clone(),
-            folder_db.clone(),
-            index_db.clone(),
+            crate::core::app_state::Stores {
+                folder_db,
+                index_db,
+                path_index,
+            },
         );
     });
 

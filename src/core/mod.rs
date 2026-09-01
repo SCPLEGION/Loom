@@ -11,6 +11,7 @@ pub mod index_db;
 pub mod indexer;
 pub mod network_locations;
 pub mod organize;
+pub mod path_index;
 pub mod runtime;
 pub mod theme;
 pub mod undo;

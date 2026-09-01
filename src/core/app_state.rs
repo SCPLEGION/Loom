@@ -14,6 +14,19 @@ pub enum ClipboardMode {
     Cut,
 }
 
+/// How many rows the SQL stage of a quick-open search hands to nucleo for
+/// scoring. Large enough that the ranked result list is indistinguishable
+/// from scoring the entire index (which only ever surfaces its top ~50),
+/// small enough that the fuzzy match itself stays microseconds rather than
+/// the hundreds of milliseconds it took over a million-entry in-memory Vec.
+const QUICK_OPEN_CANDIDATE_LIMIT: usize = 4096;
+
+/// How many config files' contents are written to `IndexDb` per main-loop
+/// turn by `AppState::replace_config_content`. The whole point is that no
+/// single turn is long enough to drop a frame - see that method's doc
+/// comment.
+const CONFIG_CONTENT_CHUNK: usize = 200;
+
 /// True if moving `src` into `dest_dir` is either a no-op (already there)
 /// or would require moving a directory into itself/one of its own
 /// descendants - both must be filtered out by `AppState::move_paths_into`
@@ -116,6 +129,15 @@ struct AppStateInner {
     status_label: gtk::Label,
     clipboard: RefCell<Option<(Vec<PathBuf>, ClipboardMode)>>,
     window: RefCell<Option<gtk::Window>>,
+    // This tab's `"win"` action group, set once by `ui::window::build_tab`
+    // right after construction (mirrors `window`/`toast_overlay`). Every
+    // `win.*` action lives here, *not* on the window's own `GActionMap` -
+    // so any code that needs to enable/disable an action or resync a
+    // stateful one (`sync_undo_actions`, `apply_group_for_current_dir`)
+    // must look it up here. Looking it up on `window` instead silently
+    // returns `None` forever, which is exactly the bug that left
+    // `win.undo`/`win.redo` permanently disabled.
+    action_group: RefCell<Option<gio::SimpleActionGroup>>,
     config: Rc<crate::core::config::ConfigStore>,
     bookmarks_list_box: RefCell<Option<gtk::ListBox>>,
     starred_list_box: RefCell<Option<gtk::ListBox>>,
@@ -151,12 +173,22 @@ struct AppStateInner {
         >,
     >,
     watched_dir: RefCell<Option<PathBuf>>,
-    // `Arc`, not `Rc`, is deliberate: search snapshots must be cheaply
-    // cloneable (O(1) refcount bump) and `Send` so they can cross into
-    // `tokio::task::spawn_blocking` for background fuzzy matching without
-    // cloning the actual Vec contents on every keystroke.
-    index: RefCell<std::sync::Arc<Vec<crate::core::indexer::IndexedPath>>>,
+    // `Arc`, not `Rc`: every access happens inside
+    // `tokio::task::spawn_blocking`, so this has to be `Send + Sync`. Shared
+    // by every tab (one index per process, built once) rather than per-tab,
+    // which is what it effectively was when each `AppState` built and held
+    // its own copy of the whole home directory.
+    path_index: Option<std::sync::Arc<crate::core::path_index::PathIndexDb>>,
     index_db: Option<Rc<crate::core::index_db::IndexDb>>,
+    // Bumped by every `replace_config_content` call; the idle-driven write
+    // loop it starts checks this before each chunk and abandons itself if a
+    // newer replace has begun. Without it, two overlapping index builds
+    // (easy to trigger: the Settings dialog reschedules one on each change)
+    // would interleave their chunks and the later build's `DELETE` would
+    // strand rows from the earlier one in the corpus. Same
+    // "generation counter guards a stale async continuation" idiom as
+    // `ui::preview_pane::PreviewController::generation`.
+    config_index_generation: std::cell::Cell<u64>,
     // Set by `navigate_and_select` (quick-open "reveal after navigating"),
     // consumed by `reload()`'s callback once the store for the target
     // directory is in its final state for that call.
@@ -184,14 +216,36 @@ struct AppStateInner {
     pending_plugin_events: RefCell<Vec<(crate::plugins::EventKind, crate::plugins::EventPayload)>>,
 }
 
+/// The app's three optional persistent stores, opened once in `main.rs` and
+/// handed to every tab together.
+///
+/// Grouped rather than passed as three separate parameters because they are
+/// always created together, always cloned together, and always optional for
+/// the same reason (any of them failing to open degrades one feature instead
+/// of stopping the app). They travel through `ui::window::build_window` ->
+/// `build_tab` -> `AppState::new` untouched.
+///
+/// Note the deliberately different smart pointers: `folder_db`/`index_db`
+/// are `Rc` because they are main-thread-only by contract, while
+/// `path_index` is `Arc` because it is only ever touched from tokio blocking
+/// tasks - see `core::path_index`'s doc comment.
+#[derive(Clone, Default)]
+pub struct Stores {
+    pub folder_db: Option<Rc<crate::core::folder_db::FolderDb>>,
+    pub index_db: Option<Rc<crate::core::index_db::IndexDb>>,
+    pub path_index: Option<std::sync::Arc<crate::core::path_index::PathIndexDb>>,
+}
+
 #[derive(Clone)]
 pub struct AppState(Rc<AppStateInner>);
 
 impl AppState {
     // One call site (`ui::window::build_tab`), which already assembles every
     // one of these from freshly-built widgets/config in a fixed order - a
-    // params struct would just move the same 15 fields one indirection
-    // away without reducing what the caller has to get right.
+    // params struct would just move the same fields one indirection away
+    // without reducing what the caller has to get right. The three
+    // persistent stores are the exception and *are* grouped (see `Stores`):
+    // those genuinely travel as a unit.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: gio::ListStore,
@@ -208,8 +262,7 @@ impl AppState {
         size_column: gtk::ColumnViewColumn,
         modified_column: gtk::ColumnViewColumn,
         sort_model: gtk::SortListModel,
-        folder_db: Option<Rc<crate::core::folder_db::FolderDb>>,
-        index_db: Option<Rc<crate::core::index_db::IndexDb>>,
+        stores: Stores,
     ) -> Self {
         let state = AppState(Rc::new(AppStateInner {
             current_dir: RefCell::new(start_dir),
@@ -224,6 +277,7 @@ impl AppState {
             status_label,
             clipboard: RefCell::new(None),
             window: RefCell::new(None),
+            action_group: RefCell::new(None),
             config,
             bookmarks_list_box: RefCell::new(None),
             starred_list_box: RefCell::new(None),
@@ -232,7 +286,7 @@ impl AppState {
             size_column,
             modified_column,
             sort_model,
-            folder_db,
+            folder_db: stores.folder_db,
             last_sorted_dir: RefCell::new(None),
             last_entries: RefCell::new(Vec::new()),
             last_group_by: std::cell::Cell::new(crate::core::folder_db::GroupBy::None),
@@ -240,8 +294,9 @@ impl AppState {
             applying_remembered_sort: std::cell::Cell::new(false),
             watcher: RefCell::new(None),
             watched_dir: RefCell::new(None),
-            index: RefCell::new(std::sync::Arc::new(Vec::new())),
-            index_db,
+            path_index: stores.path_index,
+            index_db: stores.index_db,
+            config_index_generation: std::cell::Cell::new(0),
             pending_select: RefCell::new(None),
             plugin_manager: RefCell::new(None),
             pending_plugin_events: RefCell::new(Vec::new()),
@@ -252,7 +307,11 @@ impl AppState {
         state.apply_group_for_current_dir();
         let dir = state.current_dir();
         state.start_watching(&dir);
-        state.build_index_now();
+        // Deliberately *not* `build_index_now()` here. The index is one
+        // shared, process-wide store now, so building it per `AppState`
+        // meant every new tab kicked off another full home-directory walk
+        // and another full rebuild of the same table.
+        // `ui::window::build_window` triggers the single build instead.
 
         if let Some(sorter) = state
             .0
@@ -385,15 +444,7 @@ impl AppState {
             self.apply_sort_for_current_dir();
         }
 
-        let action = self
-            .0
-            .window
-            .borrow()
-            .as_ref()
-            .and_then(|w| w.dynamic_cast_ref::<gio::ActionMap>())
-            .and_then(|action_map| action_map.lookup_action("group-by"))
-            .and_downcast::<gio::SimpleAction>();
-        if let Some(action) = action {
+        if let Some(action) = self.win_action("group-by") {
             let state_str = match group_by {
                 crate::core::folder_db::GroupBy::Date => "date",
                 crate::core::folder_db::GroupBy::None => "none",
@@ -467,6 +518,38 @@ impl AppState {
         *self.0.window.borrow_mut() = Some(window.clone().upcast());
     }
 
+    /// Records this tab's `"win"` action group - see the field's doc comment
+    /// on `AppStateInner`. Called once by `ui::window::build_tab`, in the
+    /// same "populate after construction" style as `set_window`/
+    /// `set_toast_overlay`.
+    pub fn set_action_group(&self, group: &gio::SimpleActionGroup) {
+        *self.0.action_group.borrow_mut() = Some(group.clone());
+    }
+
+    /// This tab's `"win"` action group, if `set_action_group` has run yet.
+    /// `ui::window::build_window` uses it to install the *selected* tab's
+    /// group on the window, which is what makes `app.set_accels_for_action
+    /// ("win.…")` accelerators resolve at all (they activate the named
+    /// action from the window root, which can't see a group inserted on a
+    /// descendant widget).
+    pub fn action_group(&self) -> Option<gio::SimpleActionGroup> {
+        self.0.action_group.borrow().clone()
+    }
+
+    /// Looks up one of this tab's `win.*` actions as a `SimpleAction`.
+    /// `None` before `set_action_group` has run (e.g. during the very first
+    /// `reload()`/`apply_group_for_current_dir` inside `AppState::new`) or
+    /// for an unknown name - every caller treats absence as "nothing to
+    /// sync yet", never as an error.
+    fn win_action(&self, name: &str) -> Option<gio::SimpleAction> {
+        self.0
+            .action_group
+            .borrow()
+            .as_ref()
+            .and_then(|group| group.lookup_action(name))
+            .and_downcast::<gio::SimpleAction>()
+    }
+
     /// The app's main window, if `set_window` has run yet - used by plugin
     /// dialogs (Phase 4) as their transient parent.
     pub fn window(&self) -> Option<gtk::Window> {
@@ -506,26 +589,17 @@ impl AppState {
     }
 
     /// Enables/disables the `win.undo`/`win.redo` actions to match current
-    /// stack state - same "look up the action on the window, set its state"
-    /// idiom `apply_group_for_current_dir` already uses for `win.group-by`.
+    /// stack state - same "look the action up in this tab's action group,
+    /// set its state" idiom `apply_group_for_current_dir` uses for
+    /// `win.group-by`. Both actions are created *disabled*
+    /// (`ui::window::build_tab`), so this is the only thing that ever turns
+    /// Ctrl+Z/Ctrl+Y on: resolving against the wrong action map here means
+    /// undo/redo never work at all, not merely that a menu item looks stale.
     pub fn sync_undo_actions(&self) {
-        let window_ref = self.0.window.borrow();
-        let Some(action_map) = window_ref
-            .as_ref()
-            .and_then(|w| w.dynamic_cast_ref::<gio::ActionMap>())
-        else {
-            return;
-        };
-        if let Some(undo_action) = action_map
-            .lookup_action("undo")
-            .and_downcast::<gio::SimpleAction>()
-        {
+        if let Some(undo_action) = self.win_action("undo") {
             undo_action.set_enabled(self.0.undo_stack.can_undo());
         }
-        if let Some(redo_action) = action_map
-            .lookup_action("redo")
-            .and_downcast::<gio::SimpleAction>()
-        {
+        if let Some(redo_action) = self.win_action("redo") {
             redo_action.set_enabled(self.0.undo_stack.can_redo());
         }
     }
@@ -1693,103 +1767,95 @@ impl AppState {
     pub fn build_index_now(&self) {
         let settings = self.0.config.snapshot().settings.clone();
         let roots = settings.index_roots.clone();
-        let config_extensions = settings.index_config_extensions.clone();
-        let max_config_bytes = settings.index_max_config_bytes;
+        let options = crate::core::indexer::IndexOptions::from_settings(&settings);
+        let path_index = self.0.path_index.clone();
 
         let (sender, receiver) = async_channel::unbounded::<crate::core::indexer::BuildResult>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let result =
-                crate::core::indexer::build_index(roots, config_extensions, max_config_bytes).await;
+            let result = crate::core::indexer::build_index(roots, options, path_index).await;
             let _ = sender.send(result).await;
         });
 
         let state = self.clone();
         glib::MainContext::default().spawn_local(async move {
             if let Ok(result) = receiver.recv().await {
-                let path_count = result.paths.len();
+                let path_count = result.path_count;
                 let config_count = result.config_files.len();
-                *state.0.index.borrow_mut() = std::sync::Arc::new(result.paths);
-                if let Some(db) = &state.0.index_db {
-                    db.replace_all(&result.config_files);
+                if result.truncated {
+                    tracing::warn!(
+                        "Index build hit the {} path cap (Settings: index_max_paths) - \
+                         quick open will not see everything under the index roots",
+                        path_count
+                    );
                 }
                 tracing::info!(
                     "Index build complete: {} paths, {} config files indexed",
                     path_count,
                     config_count
                 );
+                // The path list already went to disk in batches as the walk
+                // ran; only the config-file *contents* still need writing,
+                // and that goes in chunks so no single main-loop turn is
+                // long enough to be visible - see `replace_config_content`.
+                state.replace_config_content(result.config_files);
             }
         });
     }
 
     /// Keeps the index "live" for the currently open directory by
     /// piggybacking on the existing per-folder watcher rather than adding a
-    /// new recursive filesystem watch: drops this directory's stale
-    /// `IndexedPath` entries and replaces them with fresh ones built from
-    /// `entries` (the just-rescanned `FileEntry` list for `dir`).
+    /// new recursive filesystem watch: drops this directory's stale rows and
+    /// replaces them with fresh ones built from `entries` (the
+    /// just-rescanned `FileEntry` list for `dir`).
     ///
-    /// The filter step below scans the *entire* index, not just this one
-    /// folder's entries - with the default "whole home directory" index
-    /// scope that's potentially hundreds of thousands of items, so (unlike
-    /// most of `AppStateInner`'s state) this must NOT run synchronously on
-    /// the GTK main thread: doing so caused a visible stall on every single
-    /// directory navigation. `self.0.index` itself is still only ever
-    /// *written* on the main thread (inside the `spawn_local` below), just
-    /// not filtered/rebuilt there.
+    /// This used to filter and deep-clone the *entire* in-memory index to
+    /// remove one folder's worth of entries - hundreds of megabytes copied,
+    /// and the replaced copy then freed on the GTK main thread, on every
+    /// single navigation. It is now an indexed `DELETE ... WHERE parent = ?`
+    /// plus an insert of just this folder's files, and nothing about it
+    /// touches the main thread at all.
     fn patch_index_for_dir(&self, dir: &Path, entries: &[FileEntry]) {
-        let current = self.0.index.borrow().clone();
+        let Some(path_index) = self.0.path_index.clone() else {
+            return;
+        };
         let dir = dir.to_path_buf();
-        let new_entries: Vec<crate::core::indexer::IndexedPath> = entries
-            .iter()
-            .map(|entry| crate::core::indexer::IndexedPath {
-                path: entry.path.clone(),
-                display: entry.path.to_string_lossy().into_owned(),
-            })
-            .collect();
+        let paths: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
 
-        let (sender, receiver) =
-            async_channel::unbounded::<Vec<crate::core::indexer::IndexedPath>>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                let mut rebuilt: Vec<crate::core::indexer::IndexedPath> = current
-                    .iter()
-                    .filter(|p| p.path.parent() != Some(dir.as_path()))
-                    .cloned()
-                    .collect();
-                rebuilt.extend(new_entries);
-                rebuilt
-            })
-            .await;
+            let result = tokio::task::spawn_blocking(move || path_index.replace_dir(&dir, &paths))
+                .await
+                .map_err(|e| e.to_string());
             match result {
-                Ok(rebuilt) => {
-                    let _ = sender.send(rebuilt).await;
-                }
-                Err(e) => {
-                    tracing::error!("patch_index_for_dir task panicked: {e}");
-                }
-            }
-        });
-
-        let state = self.clone();
-        glib::MainContext::default().spawn_local(async move {
-            if let Ok(rebuilt) = receiver.recv().await {
-                *state.0.index.borrow_mut() = std::sync::Arc::new(rebuilt);
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("Failed to patch the path index: {e}"),
+                Err(e) => tracing::error!("patch_index_for_dir task panicked: {e}"),
             }
         });
     }
 
-    /// Fuzzy-searches the current path index for `query` in the background
-    /// (nucleo-matcher's `match_list` is explicitly documented as unsuitable
-    /// for large item counts on the calling thread, so it always runs inside
-    /// `tokio::task::spawn_blocking` via `RUNTIME`, never directly on the GTK
-    /// main thread) and invokes `on_results` with up to `limit` best-scoring
-    /// paths once matching completes.
+    /// Fuzzy-searches the path index for `query` in the background and
+    /// invokes `on_results` with up to `limit` best-scoring paths.
+    ///
+    /// Two stages, both inside one `spawn_blocking`: SQL narrows the index
+    /// down to at most `QUICK_OPEN_CANDIDATE_LIMIT` plausible rows (see
+    /// `PathIndexDb::search_candidates` for why that can't drop a row nucleo
+    /// would have matched), then nucleo scores and ranks exactly as it
+    /// always did - just over a bounded candidate set instead of a
+    /// million-entry `Vec` held in memory for the whole session.
+    ///
+    /// Never runs on the GTK main thread: nucleo-matcher's `match_list` is
+    /// explicitly documented as unsuitable for large item counts on the
+    /// calling thread, and the SQL stage scans an on-disk table.
     pub fn search_quick_open(
         &self,
         query: String,
         limit: usize,
         on_results: impl Fn(Vec<PathBuf>) + 'static,
     ) {
-        let snapshot = self.0.index.borrow().clone();
+        let Some(path_index) = self.0.path_index.clone() else {
+            on_results(Vec::new());
+            return;
+        };
 
         let (sender, receiver) = async_channel::unbounded::<Vec<PathBuf>>();
         crate::core::runtime::RUNTIME.spawn(async move {
@@ -1797,13 +1863,14 @@ impl AppState {
                 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
                 use nucleo_matcher::{Config as NucleoConfig, Matcher};
 
+                let candidates = path_index.search_candidates(&query, QUICK_OPEN_CANDIDATE_LIMIT);
                 let mut matcher = Matcher::new(NucleoConfig::DEFAULT);
                 let pattern = Pattern::parse(&query, CaseMatching::Smart, Normalization::Smart);
-                let matches = pattern.match_list(snapshot.iter(), &mut matcher);
+                let matches = pattern.match_list(candidates.iter(), &mut matcher);
                 matches
                     .into_iter()
                     .take(limit)
-                    .map(|(item, _score)| item.path.clone())
+                    .map(|(item, _score)| PathBuf::from(item))
                     .collect::<Vec<PathBuf>>()
             })
             .await
@@ -1824,6 +1891,71 @@ impl AppState {
             if let Ok(result) = receiver.recv().await {
                 on_results(result);
             }
+        });
+    }
+
+    /// Replaces the content-search corpus with `entries`, a few hundred rows
+    /// per main-loop turn.
+    ///
+    /// This used to be a single `IndexDb::replace_all` call straight from
+    /// the index-build continuation: one `DELETE` plus one `INSERT` per
+    /// config file - tens of thousands of rows, each up to
+    /// `index_max_config_bytes` of text - in one synchronous transaction on
+    /// the GTK main thread, and repeated once per open tab. That was the
+    /// single longest stall in the app.
+    ///
+    /// `IndexDb` still stays on the main thread (its documented threading
+    /// contract, unchanged - see `index_db.rs`); what changed is that the
+    /// work is spread across idle turns instead of done in one, so the main
+    /// loop keeps servicing input throughout. Each chunk is dropped as soon
+    /// as it is written, so the whole corpus is never resident alongside the
+    /// database's copy of it.
+    fn replace_config_content(&self, entries: Vec<crate::core::indexer::ConfigFileEntry>) {
+        let Some(db) = self.0.index_db.clone() else {
+            return;
+        };
+        if let Err(e) = db.begin_replace() {
+            tracing::warn!("Failed to start the content index replace: {}", e);
+            return;
+        }
+
+        let generation = self.0.config_index_generation.get() + 1;
+        self.0.config_index_generation.set(generation);
+        let state = self.clone();
+
+        // Reversed so each turn can `pop` its chunk off the end - `remove(0)`
+        // or `drain(..n)` would shift the remaining tens of thousands of
+        // entries every single turn.
+        let mut remaining = entries;
+        remaining.reverse();
+        let remaining = std::cell::RefCell::new(remaining);
+        glib::source::idle_add_local(move || {
+            // A newer replace has started and already cleared the table -
+            // continuing would write this build's rows back into the new
+            // build's corpus.
+            if state.0.config_index_generation.get() != generation {
+                return glib::ControlFlow::Break;
+            }
+            let mut chunk = Vec::with_capacity(CONFIG_CONTENT_CHUNK);
+            {
+                let mut remaining = remaining.borrow_mut();
+                for _ in 0..CONFIG_CONTENT_CHUNK {
+                    match remaining.pop() {
+                        Some(entry) => chunk.push(entry),
+                        None => break,
+                    }
+                }
+            }
+            if chunk.is_empty() {
+                if let Err(e) = db.finish_replace() {
+                    tracing::warn!("Failed to commit the content index replace: {}", e);
+                }
+                return glib::ControlFlow::Break;
+            }
+            if let Err(e) = db.insert_chunk(&chunk) {
+                tracing::warn!("Failed to write a content index chunk: {}", e);
+            }
+            glib::ControlFlow::Continue
         });
     }
 
@@ -1971,22 +2103,36 @@ impl AppState {
         // watcher-triggered reload of the *same* directory (dir unchanged)
         // is correctly distinguished from an actual navigation - the former
         // must not re-trigger sort-reapplication (would fight a just-clicked
-        // column sort) or a watcher restart (would pointlessly tear down and
-        // rebuild it).
+        // column sort).
         let is_new_dir = self.0.last_sorted_dir.borrow().as_deref() != Some(dir.as_path());
-        let needs_rewatch = self.0.watched_dir.borrow().as_deref() != Some(dir.as_path());
 
         let scan_dir = dir.clone();
-        let (sender, receiver) = async_channel::unbounded::<Vec<FileEntry>>();
+        // A `Result`, not a bare `Vec`: a failed scan (unreadable directory,
+        // deleted mid-navigation) used to send nothing at all, so the
+        // continuation below never ran and the view silently kept showing
+        // the *previous* directory - indistinguishable from the app hanging.
+        let (sender, receiver) = async_channel::unbounded::<Result<Vec<FileEntry>, String>>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            if let Ok(entries) = crate::core::fs_model::scan_directory(scan_dir).await {
-                let _ = sender.send(entries).await;
-            }
+            let result = crate::core::fs_model::scan_directory(scan_dir)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = sender.send(result).await;
         });
 
         let state = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            if let Ok(mut entries) = receiver.recv().await {
+            let Ok(scanned) = receiver.recv().await else {
+                return;
+            };
+            let entries = match scanned {
+                Ok(entries) => Some(entries),
+                Err(err) => {
+                    tracing::warn!("Failed to scan {:?}: {}", dir, err);
+                    state.show_toast(&format!("Couldn't open {}: {err}", dir.display()));
+                    None
+                }
+            };
+            if let Some(mut entries) = entries {
                 // read_dir order isn't stable across calls even when nothing
                 // changed, so compare sorted snapshots - otherwise every
                 // watcher-triggered reload (every debounce_ms, on any fs
@@ -2065,6 +2211,15 @@ impl AppState {
                         crate::plugins::EventPayload::Dir(dir.clone()),
                     );
                 }
+                // Re-checked here rather than alongside `is_new_dir` above:
+                // `AppState::new` calls `reload()` and *then*
+                // `start_watching()`, so a flag computed before the async
+                // hand-off is always stale by the time this runs and made
+                // startup tear down the just-created watcher and spawn a
+                // second receive loop for it. Reading `watched_dir` now
+                // still correctly skips the re-watch on a same-directory
+                // watcher refresh, which is what the flag was for.
+                let needs_rewatch = state.0.watched_dir.borrow().as_deref() != Some(dir.as_path());
                 if needs_rewatch {
                     state.start_watching(&dir);
                 }
