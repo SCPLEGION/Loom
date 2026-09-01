@@ -5,6 +5,7 @@ pub mod compress_password_dialog;
 pub mod connect_server_dialog;
 pub mod custom_action_dialog;
 pub mod dialogs;
+pub mod disk_usage_dialog;
 pub mod file_view;
 pub mod open_with_dialog;
 pub mod preview_pane;

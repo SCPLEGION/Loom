@@ -39,6 +39,23 @@ are local-SQLite, sub-millisecond, and are called synchronously on the main
 thread everywhere. Never move a `FolderDb`/`IndexDb`/`rusqlite::Connection`
 into a `RUNTIME.spawn(...)` closure.
 
+Note that "sub-millisecond" is the actual justification, not "it's
+SQLite" — so a bulk write against `IndexDb` still has to be broken up
+rather than done in one call. `AppState::replace_config_content` writes
+the content index a few hundred rows per `glib::idle_add_local` turn for
+exactly that reason; doing it in one transaction froze the UI for
+seconds.
+
+**Counter-exception, `core::path_index::PathIndexDb`:** the one database
+that deliberately does *not* live on the main thread. It holds a
+million-plus rows and its queries are scans, so it fails the
+"sub-millisecond" test the rule above is built on. It is `Mutex`-wrapped
+(making `Arc<PathIndexDb>` `Send + Sync`), every method is blocking, and
+every call site goes through `RUNTIME.spawn` +
+`tokio::task::spawn_blocking` + the `async_channel` bridge above. Follow
+that shape for any future store of comparable size; do **not** generalize
+it to `FolderDb`/`IndexDb`.
+
 ## Plugin registry reentrancy (`src/plugins/registry.rs`)
 
 `PluginRegistry::emit()` must **never** invoke a hook/menu-action/column

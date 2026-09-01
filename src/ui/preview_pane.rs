@@ -79,6 +79,45 @@ fn highlight_text(path: &Path, content: &str) -> Vec<PreviewSpan> {
     spans
 }
 
+/// Flattens `spans` into the full document text plus the tag ranges to apply
+/// over it, as `(color, start_char, end_char)` in document order.
+///
+/// This exists so the buffer can be filled with a single `set_text` followed
+/// by one `apply_tag` per *coloured run*. Applying spans one at a time -
+/// insert, re-fetch an iter at the old offset, re-fetch the end iter, apply -
+/// was four `TextBuffer` operations per span, and a 512 KB source file has on
+/// the order of 10^5 spans, all in one main-loop turn. Adjacent spans of the
+/// same colour are merged, which on real source files collapses long
+/// stretches of same-coloured punctuation and whitespace into single ranges.
+///
+/// Offsets are in **characters**, not bytes, because that is what
+/// `TextBuffer::iter_at_offset` takes. The running counter is carried across
+/// spans rather than recomputed from the accumulated string, which would make
+/// this quadratic in file size - precisely the cost being removed.
+fn flatten_spans(spans: Vec<PreviewSpan>) -> (String, Vec<(Rgb, i32, i32)>) {
+    let mut text = String::new();
+    let mut ranges: Vec<(Rgb, i32, i32)> = Vec::new();
+    let mut char_offset: i32 = 0;
+
+    for span in spans {
+        let start = char_offset;
+        text.push_str(&span.text);
+        char_offset += span.text.chars().count() as i32;
+        let end = char_offset;
+        if start == end {
+            continue;
+        }
+        match ranges.last_mut() {
+            Some((color, _, last_end)) if *color == span.color && *last_end == start => {
+                *last_end = end;
+            }
+            _ => ranges.push((span.color, start, end)),
+        }
+    }
+
+    (text, ranges)
+}
+
 pub struct PreviewController {
     stack: gtk::Stack,
     text_view: gtk::TextView,
@@ -163,21 +202,19 @@ impl PreviewController {
                 return;
             };
 
+            let (text, ranges) = flatten_spans(spans);
             let buffer = text_view.buffer();
-            buffer.set_text("");
-            let mut iter = buffer.end_iter();
-            for span in spans {
-                let start_offset = iter.offset();
-                buffer.insert(&mut iter, &span.text);
+            buffer.set_text(&text);
+            for (color, start, end) in ranges {
                 let tag = {
                     let mut cache = tag_cache.borrow_mut();
                     cache
-                        .entry(span.color)
+                        .entry(color)
                         .or_insert_with(|| {
                             let rgba = gtk::gdk::RGBA::new(
-                                span.color.0 as f32 / 255.0,
-                                span.color.1 as f32 / 255.0,
-                                span.color.2 as f32 / 255.0,
+                                color.0 as f32 / 255.0,
+                                color.1 as f32 / 255.0,
+                                color.2 as f32 / 255.0,
                                 1.0,
                             );
                             let tag = gtk::TextTag::builder().foreground_rgba(&rgba).build();
@@ -186,9 +223,11 @@ impl PreviewController {
                         })
                         .clone()
                 };
-                let start_iter = buffer.iter_at_offset(start_offset);
-                iter = buffer.end_iter();
-                buffer.apply_tag(&tag, &start_iter, &iter);
+                buffer.apply_tag(
+                    &tag,
+                    &buffer.iter_at_offset(start),
+                    &buffer.iter_at_offset(end),
+                );
             }
             stack.set_visible_child_name("text");
         });
@@ -267,5 +306,73 @@ mod tests {
     fn highlight_text_handles_empty_content() {
         let spans = highlight_text(Path::new("test.rs"), "");
         assert!(spans.is_empty());
+    }
+
+    fn span(text: &str, color: Rgb) -> PreviewSpan {
+        PreviewSpan {
+            text: text.to_string(),
+            color,
+        }
+    }
+
+    #[test]
+    fn flatten_spans_merges_adjacent_runs_of_the_same_color() {
+        let (text, ranges) = flatten_spans(vec![
+            span("let ", (1, 1, 1)),
+            span("x", (1, 1, 1)),
+            span(" = ", (2, 2, 2)),
+            span("1", (1, 1, 1)),
+        ]);
+
+        assert_eq!(text, "let x = 1");
+        assert_eq!(
+            ranges,
+            vec![((1, 1, 1), 0, 5), ((2, 2, 2), 5, 8), ((1, 1, 1), 8, 9)],
+            "same-colored neighbours must collapse into one range, \
+             but a color change must break the run"
+        );
+    }
+
+    #[test]
+    fn flatten_spans_offsets_are_in_characters_not_bytes() {
+        // `TextBuffer::iter_at_offset` counts characters; using byte offsets
+        // would land mid-codepoint and colour the wrong text on any file
+        // containing non-ASCII.
+        let (text, ranges) = flatten_spans(vec![
+            span("\u{00e9}\u{00e9}", (1, 1, 1)),
+            span("ab", (2, 2, 2)),
+        ]);
+
+        assert_eq!(text, "\u{00e9}\u{00e9}ab");
+        assert_eq!(ranges, vec![((1, 1, 1), 0, 2), ((2, 2, 2), 2, 4)]);
+    }
+
+    #[test]
+    fn flatten_spans_skips_empty_spans_and_handles_no_spans() {
+        let (text, ranges) = flatten_spans(vec![span("", (1, 1, 1)), span("a", (2, 2, 2))]);
+        assert_eq!(text, "a");
+        assert_eq!(ranges, vec![((2, 2, 2), 0, 1)]);
+
+        let (text, ranges) = flatten_spans(Vec::new());
+        assert!(text.is_empty());
+        assert!(ranges.is_empty());
+    }
+
+    /// The invariant that matters for the whole rewrite: the ranges must
+    /// tile the document exactly, with no gap and no overlap, or the preview
+    /// silently renders some text uncoloured or double-tagged.
+    #[test]
+    fn flatten_spans_ranges_tile_the_text_without_gaps_or_overlap() {
+        let content = "fn main() {\n    println!(\"hello\");\n}\n";
+        let (text, ranges) = flatten_spans(highlight_text(Path::new("test.rs"), content));
+
+        assert_eq!(text, content);
+        let mut expected_start = 0;
+        for (_, start, end) in &ranges {
+            assert_eq!(*start, expected_start);
+            assert!(end > start);
+            expected_start = *end;
+        }
+        assert_eq!(expected_start as usize, text.chars().count());
     }
 }

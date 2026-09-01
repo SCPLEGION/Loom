@@ -1,23 +1,11 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::core::path_index::{INSERT_BATCH_SIZE, PathIndexDb};
 
 // Pure data/background-work layer, no GTK/glib imports: same layering
 // discipline as fs_model.rs / file_ops.rs so this module is reusable from any
 // future view and safe to call from tokio tasks.
-
-/// A single indexed filesystem entry (file or directory), with its display
-/// string precomputed once at build time so repeated fuzzy-match calls don't
-/// pay for a lossy UTF-8 conversion on every search.
-#[derive(Debug, Clone)]
-pub struct IndexedPath {
-    pub path: PathBuf,
-    pub display: String,
-}
-
-impl AsRef<str> for IndexedPath {
-    fn as_ref(&self) -> &str {
-        &self.display
-    }
-}
 
 /// A small config-like file whose full text content was small enough to read
 /// and keep in the content-search index.
@@ -27,24 +15,88 @@ pub struct ConfigFileEntry {
     pub content: String,
 }
 
-/// Result of a full index build: the flat path list (for fuzzy quick-open)
-/// plus the subset of small config-like files with their content (for
-/// content search).
+/// Everything a full index build produces that isn't streamed straight to
+/// disk. The path list deliberately isn't here: it goes to `PathIndexDb` in
+/// batches as the walk runs (see `build_index_blocking`'s `on_paths`), so a
+/// million-path home directory never exists in memory all at once.
 #[derive(Debug, Clone, Default)]
 pub struct BuildResult {
-    pub paths: Vec<IndexedPath>,
     pub config_files: Vec<ConfigFileEntry>,
+    pub path_count: u64,
+    /// True when the walk stopped early because `IndexOptions::max_paths`
+    /// was reached - surfaced so the caller can say so rather than silently
+    /// presenting a partial index as complete.
+    pub truncated: bool,
 }
 
-/// Walks `roots` in the background (off the GTK main thread) and builds a
-/// flat index of every path plus the content of small config-like files.
+/// Bounds and filters for one index build, derived from `Settings`.
+#[derive(Debug, Clone)]
+pub struct IndexOptions {
+    /// Lowercased on construction so the per-entry comparison doesn't have
+    /// to normalize both sides.
+    pub config_extensions: Vec<String>,
+    pub max_config_bytes: u64,
+    pub exclude_names: Vec<String>,
+    pub max_paths: u64,
+    pub max_config_files: usize,
+    pub max_config_total_bytes: u64,
+}
+
+impl IndexOptions {
+    pub fn from_settings(settings: &crate::core::config::Settings) -> Self {
+        IndexOptions {
+            config_extensions: settings
+                .index_config_extensions
+                .iter()
+                .map(|e| e.to_lowercase())
+                .collect(),
+            max_config_bytes: settings.index_max_config_bytes,
+            exclude_names: settings.index_exclude_names.clone(),
+            max_paths: settings.index_max_paths,
+            max_config_files: settings.index_max_config_files,
+            max_config_total_bytes: settings.index_max_config_total_bytes,
+        }
+    }
+}
+
+/// Walks `roots` in the background (off the GTK main thread), streaming every
+/// path into `path_index` in batches and returning the small config files
+/// whose content goes into the separate content index.
 pub async fn build_index(
     roots: Vec<PathBuf>,
-    config_extensions: Vec<String>,
-    max_config_bytes: u64,
+    options: IndexOptions,
+    path_index: Option<Arc<PathIndexDb>>,
 ) -> BuildResult {
     match tokio::task::spawn_blocking(move || {
-        build_index_blocking(roots, config_extensions, max_config_bytes)
+        if let Some(db) = &path_index
+            && let Err(e) = db.begin_rebuild()
+        {
+            tracing::warn!("Failed to clear the path index before rebuild: {}", e);
+        }
+        let result = build_index_blocking(roots, &options, |batch| {
+            if let Some(db) = &path_index
+                && let Err(e) = db.insert_batch(&batch)
+            {
+                tracing::warn!("Failed to write a path index batch: {}", e);
+            }
+        });
+        // What actually landed on disk, logged from inside the blocking task
+        // where the COUNT is free to run.
+        //
+        // Deliberately *not* asserted equal to `result.path_count`: the two
+        // legitimately differ in both directions. `AppState::reload` patches
+        // the open directory's rows concurrently with this walk, which can
+        // add rows the walk hasn't reached yet (stored > walked) or
+        // `INSERT OR REPLACE` over ones it already wrote (stored < walked).
+        // Comparing them produced a warning on every single startup.
+        if let Some(db) = &path_index {
+            tracing::debug!(
+                "Path index holds {} rows after a walk of {} paths",
+                db.count(),
+                result.path_count
+            );
+        }
+        result
     })
     .await
     {
@@ -60,20 +112,23 @@ pub async fn build_index(
     }
 }
 
+/// The walk itself. `on_paths` receives every indexed path in batches of
+/// `INSERT_BATCH_SIZE` (plus a final short one) - taking a sink rather than
+/// returning a `Vec` is what keeps peak memory at one batch instead of the
+/// whole tree, and it keeps this function testable without a database.
 fn build_index_blocking(
     roots: Vec<PathBuf>,
-    config_extensions: Vec<String>,
-    max_config_bytes: u64,
+    options: &IndexOptions,
+    mut on_paths: impl FnMut(Vec<PathBuf>),
 ) -> BuildResult {
-    let config_extensions: Vec<String> =
-        config_extensions.iter().map(|e| e.to_lowercase()).collect();
-
     let mut result = BuildResult::default();
+    let mut batch: Vec<PathBuf> = Vec::with_capacity(INSERT_BATCH_SIZE);
+    let mut config_bytes_used: u64 = 0;
     // Iterative work-stack walk (not recursion) so a deep home directory
     // tree can't blow the stack.
     let mut work_stack: Vec<PathBuf> = roots;
 
-    while let Some(dir) = work_stack.pop() {
+    'walk: while let Some(dir) = work_stack.pop() {
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) => {
@@ -107,6 +162,11 @@ fn build_index_blocking(
                 continue;
             }
 
+            if result.path_count >= options.max_paths {
+                result.truncated = true;
+                break 'walk;
+            }
+
             // `entry.metadata()` is a real `fstatat()` syscall; `file_type()`
             // above (already fetched, for the symlink check) is normally
             // served straight from readdir's own d_type on Linux with no
@@ -122,30 +182,57 @@ fn build_index_blocking(
             // paths/sec) on the same real directory, same machine.
             let path = entry.path();
             let is_dir = file_type.is_dir();
-            let display = path.to_string_lossy().into_owned();
 
-            result.paths.push(IndexedPath {
-                path: path.clone(),
-                display,
-            });
+            result.path_count += 1;
+            batch.push(path.clone());
+            if batch.len() >= INSERT_BATCH_SIZE {
+                on_paths(std::mem::take(&mut batch));
+                batch.reserve(INSERT_BATCH_SIZE);
+            }
 
             if is_dir {
-                work_stack.push(path);
+                // Don't descend into hidden directories: on a real home
+                // directory these are almost entirely package-manager/app
+                // caches (`.cargo`, `.rustup`, `.npm`, `.cache`,
+                // `.local/share/Steam`, ...) whose subtrees can outnumber
+                // every other file in the home directory combined. Indexing
+                // all of `~` with no exclusion measured 1.68M paths / 58k
+                // config files read fully into memory on a real dev machine
+                // - enough to lag the UI and eventually get the process
+                // OOM-killed. The directory entry itself is still indexed
+                // above (so e.g. `.config` is still quick-open-able by
+                // name), just not walked into. `exclude_names` extends the
+                // same treatment to the *non*-hidden equivalents
+                // (`node_modules`, `target`, ...) - see
+                // `Settings::index_exclude_names`.
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let skip = name.starts_with('.')
+                    || options
+                        .exclude_names
+                        .iter()
+                        .any(|excluded| excluded == name.as_ref());
+                if !skip {
+                    work_stack.push(path);
+                }
                 continue;
             }
 
             let ext_matches = path
                 .extension()
                 .map(|e| e.to_string_lossy().to_lowercase())
-                .map(|e| config_extensions.contains(&e))
+                .map(|e| options.config_extensions.contains(&e))
                 .unwrap_or(false);
 
-            if !ext_matches {
+            if !ext_matches
+                || result.config_files.len() >= options.max_config_files
+                || config_bytes_used >= options.max_config_total_bytes
+            {
                 continue;
             }
 
             let fits_size_budget = match entry.metadata() {
-                Ok(m) => m.len() <= max_config_bytes,
+                Ok(m) => m.len() <= options.max_config_bytes,
                 Err(e) => {
                     tracing::debug!("Failed to get metadata for {:?}: {}", path, e);
                     continue;
@@ -154,6 +241,7 @@ fn build_index_blocking(
             if fits_size_budget {
                 match std::fs::read_to_string(&path) {
                     Ok(content) => {
+                        config_bytes_used += content.len() as u64;
                         result.config_files.push(ConfigFileEntry { path, content });
                     }
                     Err(_) => {
@@ -165,6 +253,10 @@ fn build_index_blocking(
         }
     }
 
+    if !batch.is_empty() {
+        on_paths(batch);
+    }
+
     result
 }
 
@@ -172,11 +264,135 @@ fn build_index_blocking(
 mod tests {
     use super::*;
 
+    fn test_options() -> IndexOptions {
+        IndexOptions {
+            config_extensions: Vec::new(),
+            max_config_bytes: 0,
+            exclude_names: Vec::new(),
+            max_paths: u64::MAX,
+            max_config_files: 0,
+            max_config_total_bytes: 0,
+        }
+    }
+
+    /// Runs a walk and collects everything the sink was handed, so the
+    /// assertions below can stay written in terms of "which paths were
+    /// indexed" without needing a database.
+    fn collect(roots: Vec<PathBuf>, options: &IndexOptions) -> (Vec<PathBuf>, BuildResult) {
+        let mut collected = Vec::new();
+        let result = build_index_blocking(roots, options, |batch| collected.extend(batch));
+        (collected, result)
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("loom_indexer_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn build_index_blocking_does_not_descend_into_hidden_directories() {
+        let dir = scratch_dir("hidden");
+        std::fs::create_dir_all(dir.join(".cache/nested")).unwrap();
+        std::fs::write(dir.join(".cache/nested/big.bin"), b"content").unwrap();
+        std::fs::write(dir.join("visible.txt"), b"content").unwrap();
+
+        let (paths, _) = collect(vec![dir.clone()], &test_options());
+
+        // The hidden directory itself is still indexed (quick-open can
+        // still find it by name)...
+        assert!(paths.contains(&dir.join(".cache")));
+        // ...but nothing inside it is - that subtree is never walked.
+        assert!(!paths.contains(&dir.join(".cache/nested/big.bin")));
+        assert!(paths.contains(&dir.join("visible.txt")));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_index_blocking_does_not_descend_into_excluded_directories() {
+        let dir = scratch_dir("excluded");
+        std::fs::create_dir_all(dir.join("node_modules/some-package")).unwrap();
+        std::fs::write(
+            dir.join("node_modules/some-package/index.js"),
+            b"module.exports = {}",
+        )
+        .unwrap();
+        std::fs::write(dir.join("app.js"), b"content").unwrap();
+
+        let options = IndexOptions {
+            exclude_names: vec!["node_modules".to_string()],
+            ..test_options()
+        };
+        let (paths, _) = collect(vec![dir.clone()], &options);
+
+        assert!(paths.contains(&dir.join("node_modules")));
+        assert!(!paths.contains(&dir.join("node_modules/some-package/index.js")));
+        assert!(paths.contains(&dir.join("app.js")));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_index_blocking_stops_at_max_paths_and_says_so() {
+        let dir = scratch_dir("cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.join(format!("file{i}.txt")), b"x").unwrap();
+        }
+
+        let options = IndexOptions {
+            max_paths: 5,
+            ..test_options()
+        };
+        let (paths, result) = collect(vec![dir.clone()], &options);
+
+        assert_eq!(result.path_count, 5);
+        assert_eq!(paths.len(), 5, "the sink must see exactly the capped count");
+        assert!(result.truncated, "hitting the cap must be reported");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn build_index_blocking_bounds_the_config_content_corpus() {
+        let dir = scratch_dir("configcap");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.join(format!("conf{i}.toml")), b"key = 1").unwrap();
+        }
+
+        let by_count = IndexOptions {
+            config_extensions: vec!["toml".to_string()],
+            max_config_bytes: 1024,
+            max_config_files: 3,
+            max_config_total_bytes: u64::MAX,
+            ..test_options()
+        };
+        let (_, result) = collect(vec![dir.clone()], &by_count);
+        assert_eq!(result.config_files.len(), 3);
+
+        // The byte budget is checked before reading the next file, so it
+        // stops once already-read content has exhausted it.
+        let by_bytes = IndexOptions {
+            config_extensions: vec!["toml".to_string()],
+            max_config_bytes: 1024,
+            max_config_files: usize::MAX,
+            max_config_total_bytes: 10,
+            ..test_options()
+        };
+        let (_, result) = collect(vec![dir.clone()], &by_bytes);
+        assert!(
+            result.config_files.len() < 10,
+            "the total-bytes budget must cut the corpus short"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn build_index_blocking_never_follows_symlinks_into_a_cycle() {
-        let dir =
-            std::env::temp_dir().join(format!("loom_indexer_cycle_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_dir("cycle");
         std::fs::create_dir_all(dir.join("real")).unwrap();
         std::fs::write(dir.join("real/file.txt"), b"content").unwrap();
         #[cfg(unix)]
@@ -185,13 +401,8 @@ mod tests {
         // Must terminate at all (a cyclic symlink followed into itself would
         // hang or grow the work stack unboundedly) and must still find the
         // one real file.
-        let result = build_index_blocking(vec![dir.clone()], vec![], 0);
-        assert!(
-            result
-                .paths
-                .iter()
-                .any(|p| p.path == dir.join("real/file.txt"))
-        );
+        let (paths, _) = collect(vec![dir.clone()], &test_options());
+        assert!(paths.contains(&dir.join("real/file.txt")));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -212,19 +423,25 @@ mod tests {
         let home = base_dirs.home_dir().to_path_buf();
         eprintln!("indexing {home:?} ...");
 
+        let options = IndexOptions::from_settings(&crate::core::config::Settings::default());
         let start = std::time::Instant::now();
-        let result = build_index_blocking(
-            vec![home],
-            vec!["toml".to_string(), "json".to_string()],
-            262_144,
-        );
+        // Counts batches instead of retaining them: the point of the
+        // streaming sink is that a real home directory's paths never all
+        // exist in memory at once, so the benchmark must not undo that.
+        let mut streamed = 0u64;
+        let result = build_index_blocking(vec![home], &options, |batch| {
+            streamed += batch.len() as u64;
+        });
         let elapsed = start.elapsed();
 
-        let paths_per_sec = result.paths.len() as f64 / elapsed.as_secs_f64();
+        let paths_per_sec = result.path_count as f64 / elapsed.as_secs_f64();
         eprintln!(
-            "indexed {} paths ({} config files matched) in {:.2}s ({:.0} paths/sec)",
-            result.paths.len(),
+            "indexed {} paths ({} streamed, {} config files matched, truncated: {}) \
+             in {:.2}s ({:.0} paths/sec)",
+            result.path_count,
+            streamed,
             result.config_files.len(),
+            result.truncated,
             elapsed.as_secs_f64(),
             paths_per_sec,
         );

@@ -619,8 +619,11 @@ mod tests {
             size_col,
             mod_col,
             sort_model,
-            None,
-            None,
+            // No persistent stores in tests: every call site treats all
+            // three as optional, so this exercises the "running without
+            // persistence" path rather than touching the user's real
+            // databases from a unit test.
+            crate::core::app_state::Stores::default(),
         ))
     }
 

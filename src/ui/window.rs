@@ -11,12 +11,16 @@ use libadwaita as adw;
 /// prefix for that tab's subtree) - `new-tab`/`close-tab` are therefore
 /// registered on `app` under `"app."` instead, since those two need to
 /// resolve identically no matter which tab has focus.
+///
+/// The *selected* tab's group is additionally installed on the window
+/// itself, kept in sync by `install_selected_tab_actions` below - see that
+/// function's doc comment for why the per-tab-widget group alone isn't
+/// enough for `app.set_accels_for_action("win.…")` to work.
 pub fn build_window(
     app: &adw::Application,
     start_dir: std::path::PathBuf,
     config: std::rc::Rc<crate::core::config::ConfigStore>,
-    folder_db: Option<std::rc::Rc<crate::core::folder_db::FolderDb>>,
-    index_db: Option<std::rc::Rc<crate::core::index_db::IndexDb>>,
+    stores: crate::core::app_state::Stores,
 ) -> adw::ApplicationWindow {
     let tab_view = adw::TabView::new();
     let tab_bar = adw::TabBar::builder().view(&tab_view).build();
@@ -45,23 +49,38 @@ pub fn build_window(
         app,
         &window,
         config.clone(),
-        folder_db.clone(),
-        index_db.clone(),
+        stores.clone(),
         start_dir.clone(),
         true,
     );
+    // Exactly once per process, not once per `AppState`: the quick-open
+    // index is a single shared store now, so having each tab build it meant
+    // every Ctrl+T kicked off a redundant full walk of the index roots and a
+    // redundant full rebuild of the same table.
+    first_tab_state.build_index_now();
+
     let first_page = tab_view.append(&first_tab_content);
     first_page.set_title(&tab_title(&start_dir));
-    tab_view.set_selected_page(&first_page);
     // SAFETY: `AppState` is `Rc`-based, single-threaded like the rest of
     // this app - qdata is GTK's own supported way to attach arbitrary Rust
     // data to a GObject's lifetime, freed automatically when the `TabPage`
     // is destroyed. This is what lets `new-tab` below read back "whichever
     // tab is currently selected"'s directory without a separate
     // `TabPage` <-> `AppState` map to keep in sync by hand.
+    //
+    // Set *before* `set_selected_page` so the `selected-page` handler wired
+    // up below (and `install_selected_tab_actions`) always finds a fully
+    // populated page.
     unsafe {
         first_page.set_data("app-state", first_tab_state);
     }
+    tab_view.set_selected_page(&first_page);
+
+    let window_for_tab_switch = window.clone();
+    tab_view.connect_selected_page_notify(move |view| {
+        install_selected_tab_actions(&window_for_tab_switch, view);
+    });
+    install_selected_tab_actions(&window, &tab_view);
 
     // `new-tab` opens at the currently *selected* tab's directory (reading
     // its `AppState` back via the qdata attached above), falling back to
@@ -76,8 +95,7 @@ pub fn build_window(
     let window_for_new_tab = window.clone();
     let tab_view_for_new_tab = tab_view.clone();
     let config_for_new_tab = config.clone();
-    let folder_db_for_new_tab = folder_db.clone();
-    let index_db_for_new_tab = index_db.clone();
+    let stores_for_new_tab = stores.clone();
     new_tab_action.connect_activate(move |_, _| {
         let start_dir = tab_view_for_new_tab
             .selected_page()
@@ -91,8 +109,7 @@ pub fn build_window(
             &app_for_new_tab,
             &window_for_new_tab,
             config_for_new_tab.clone(),
-            folder_db_for_new_tab.clone(),
-            index_db_for_new_tab.clone(),
+            stores_for_new_tab.clone(),
             start_dir.clone(),
             false,
         );
@@ -125,6 +142,32 @@ pub fn build_window(
     window
 }
 
+/// Installs the currently selected tab's `"win"` action group on the window
+/// itself, replacing whichever tab's group was there before.
+///
+/// This is what makes every `app.set_accels_for_action("win.…")` binding in
+/// `build_tab` actually fire. GTK installs application accelerators as a
+/// `GTK_SHORTCUT_SCOPE_GLOBAL` shortcut controller on the window, so the
+/// named action is activated *from the window root*, and action lookup
+/// walks the widget tree **upwards** only. A `"win"` group inserted on the
+/// tab's content root (which `build_tab` still does, for the popovers and
+/// header menus) is therefore invisible to accelerator dispatch: the menu
+/// entries worked, every keyboard shortcut silently did nothing.
+///
+/// Installing only the *selected* tab's group - rather than merging them -
+/// keeps the existing per-tab semantics: a shortcut acts on the tab you're
+/// looking at, exactly like the context menu already did.
+fn install_selected_tab_actions(window: &adw::ApplicationWindow, tab_view: &adw::TabView) {
+    // SAFETY: same contract as the `set_data("app-state", …)` call sites -
+    // `AppState` is `Rc`-based and single-threaded, and the qdata was
+    // written on this same thread before the page was ever selected.
+    let group = tab_view.selected_page().and_then(|page| unsafe {
+        page.data::<crate::core::app_state::AppState>("app-state")
+            .and_then(|ptr| ptr.as_ref().action_group())
+    });
+    window.insert_action_group("win", group.as_ref());
+}
+
 fn tab_title(dir: &std::path::Path) -> String {
     dir.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -150,8 +193,7 @@ fn build_tab(
     app: &adw::Application,
     window: &adw::ApplicationWindow,
     config: std::rc::Rc<crate::core::config::ConfigStore>,
-    folder_db: Option<std::rc::Rc<crate::core::folder_db::FolderDb>>,
-    index_db: Option<std::rc::Rc<crate::core::index_db::IndexDb>>,
+    stores: crate::core::app_state::Stores,
     start_dir: std::path::PathBuf,
     is_first_tab: bool,
 ) -> (gtk::Widget, crate::core::app_state::AppState) {
@@ -166,6 +208,7 @@ fn build_tab(
     main_menu.append(Some("Close Tab"), Some("app.close-tab"));
     let organize_section = gio::Menu::new();
     organize_section.append(Some("Organize Now"), Some("win.organize-now"));
+    organize_section.append(Some("Disk Usage\u{2026}"), Some("win.disk-usage"));
     main_menu.append_section(None, &organize_section);
     let quick_open_section = gio::Menu::new();
     quick_open_section.append(Some("Quick Open"), Some("win.quick-open"));
@@ -262,8 +305,7 @@ fn build_tab(
         size_column,
         modified_column,
         sort_model,
-        folder_db,
-        index_db,
+        stores,
     );
     *file_view_state_cell.borrow_mut() = Some(state.clone());
 
@@ -585,11 +627,21 @@ fn build_tab(
         &"list".to_variant(),
     );
     let view_stack_for_mode = view_stack.clone();
+    let column_view_for_mode = column_view.clone();
+    let grid_view_for_mode = grid_view.clone();
     view_mode_action.connect_activate(move |action, parameter| {
         let Some(value) = parameter.and_then(|v| v.str()) else {
             return;
         };
         view_stack_for_mode.set_visible_child_name(value);
+        // Keyboard focus follows the visible view - otherwise switching
+        // modes leaves focus on the now-hidden one and arrow keys stop
+        // doing anything until the user clicks a cell.
+        if value == "grid" {
+            grid_view_for_mode.grab_focus();
+        } else {
+            column_view_for_mode.grab_focus();
+        }
         action.set_state(&value.to_variant());
     });
     action_group.add_action(&view_mode_action);
@@ -746,6 +798,17 @@ fn build_tab(
     });
     action_group.add_action(&compress_with_password_action);
 
+    let disk_usage_action = gio::SimpleAction::new("disk-usage", None);
+    let state_disk_usage = state.clone();
+    let window_disk_usage = window.clone();
+    disk_usage_action.connect_activate(move |_, _| {
+        crate::ui::disk_usage_dialog::show_disk_usage(
+            Some(&window_disk_usage.clone().upcast::<gtk::Window>()),
+            state_disk_usage.clone(),
+        );
+    });
+    action_group.add_action(&disk_usage_action);
+
     let quick_open_action = gio::SimpleAction::new("quick-open", None);
     let state_quick_open = state.clone();
     let window_quick_open = window.clone();
@@ -813,6 +876,7 @@ fn build_tab(
 
     let organize_menu_section = gio::Menu::new();
     organize_menu_section.append(Some("Organize Now"), Some("win.organize-now"));
+    organize_menu_section.append(Some("Disk Usage\u{2026}"), Some("win.disk-usage"));
     context_menu.append_section(None, &organize_menu_section);
 
     let archive_section = gio::Menu::new();
@@ -919,6 +983,11 @@ fn build_tab(
 
     state.set_window(window);
     state.set_toast_overlay(&toast_overlay);
+    // Must happen before any `sync_undo_actions`/`apply_group_for_current_dir`
+    // call that's expected to have an effect: those resolve `win.undo`/
+    // `win.redo`/`win.group-by` through this group, and `win.undo`/`win.redo`
+    // are created *disabled* above, so without this they'd never turn on.
+    state.set_action_group(&action_group);
 
     if is_first_tab {
         // Plugin system: discover and load `~/.config/Loom/plugins/*.lua`
@@ -997,6 +1066,19 @@ fn build_tab(
 
     toolbar_view.insert_action_group("win", Some(&action_group));
 
+    // Focus the file list, not whatever header/toolbar widget happens to
+    // come first in the focus chain. Without this, arrow-key navigation,
+    // Enter-to-open and type-ahead do nothing until the user clicks a row,
+    // and any shortcut the focused `gtk::Entry` binds itself (Ctrl+C/X/V/A,
+    // Delete) gets consumed by the entry before reaching the window's
+    // accelerators. Deferred to an idle callback because the widgets aren't
+    // mapped yet at this point in `build_tab` and `grab_focus` on an
+    // unmapped widget is a no-op.
+    let column_view_for_focus = column_view.clone();
+    glib::source::idle_add_local_once(move || {
+        column_view_for_focus.grab_focus();
+    });
+
     (toolbar_view.upcast::<gtk::Widget>(), state)
 }
 
@@ -1017,4 +1099,70 @@ fn entry_from_path(path: &std::path::Path) -> Option<crate::core::fs_model::File
         uid: metadata.uid(),
         gid: metadata.gid(),
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// Pins down the GTK behavior `install_selected_tab_actions` exists to
+    /// work around, because it isn't obvious from the API and getting it
+    /// wrong silently breaks every keyboard shortcut in the app with no
+    /// error anywhere.
+    ///
+    /// `gtk_application_set_accels_for_action("win.…")` activates the named
+    /// action **from the window root**, and action lookup only ever walks
+    /// *up* the widget tree. So a `"win"` group inserted on a descendant
+    /// (which is what `build_tab` does, for the per-tab popovers and menus)
+    /// is reachable from that descendant but not from the window - menus
+    /// work, accelerators don't. Installing the selected tab's group on the
+    /// window too is what fixes it.
+    ///
+    /// Routed through `run_on_gtk_test_thread` and self-skipping without a
+    /// display, per this crate's convention for GTK-touching tests - see
+    /// that function's doc comment for why calling `gtk::init()` directly
+    /// would crash the whole test binary.
+    #[test]
+    fn win_actions_are_only_reachable_from_the_window_once_installed_on_it() {
+        let ran = crate::plugins::registry::run_on_gtk_test_thread(|| {
+            let fired = Rc::new(Cell::new(false));
+            let group = gio::SimpleActionGroup::new();
+            let action = gio::SimpleAction::new("delete", None);
+            let fired_for_action = fired.clone();
+            action.connect_activate(move |_, _| fired_for_action.set(true));
+            group.add_action(&action);
+
+            let child = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            child.insert_action_group("win", Some(&group));
+            let window = gtk::Window::new();
+            window.set_child(Some(&child));
+
+            // Reachable from the widget the group was inserted on...
+            assert!(
+                child.activate_action("win.delete", None).is_ok(),
+                "the tab's own subtree must still resolve win.* (context menus rely on this)"
+            );
+            assert!(fired.get());
+
+            // ...but NOT from the window root, which is where accelerator
+            // dispatch starts. This is the whole bug.
+            fired.set(false);
+            assert!(
+                window.activate_action("win.delete", None).is_err(),
+                "a win.* group on a descendant must not be reachable from the window - \
+                 if this ever starts passing, install_selected_tab_actions is redundant"
+            );
+            assert!(!fired.get());
+
+            // Installing it on the window as well is what makes the
+            // accelerator path work.
+            window.insert_action_group("win", Some(&group));
+            assert!(window.activate_action("win.delete", None).is_ok());
+            assert!(fired.get());
+        });
+        if ran.is_none() {
+            eprintln!("skipping: no display available to initialize GTK");
+        }
+    }
 }

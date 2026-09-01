@@ -93,6 +93,58 @@ pub struct Settings {
     // than the config format.
     #[serde(default)]
     pub theme: Option<String>,
+    // Directory names the quick-open indexer never descends into, on top of
+    // the blanket "skip hidden directories" rule. These are the non-hidden
+    // package-manager/build trees that dominate a developer's home
+    // directory - a single `node_modules` can hold more files than every
+    // document the user has ever created.
+    //
+    // `#[serde(default = ...)]` for the same reason as every field above,
+    // and it must be a *named* default rather than `#[serde(default)]`:
+    // deserializing an older config.json has to produce the real exclusion
+    // list, not an empty `Vec`, or the upgrade silently reintroduces the
+    // unbounded walk this exists to prevent.
+    #[serde(default = "default_index_exclude_names")]
+    pub index_exclude_names: Vec<String>,
+    // Hard ceiling on indexed paths. Not a tuning knob so much as a
+    // backstop: without it a pathological tree (a huge mounted share under
+    // an index root) grows the index without limit.
+    #[serde(default = "default_index_max_paths")]
+    pub index_max_paths: u64,
+    // Ceilings on the *content* index (the small config files whose text is
+    // searchable from Quick Open). Every stored byte is a byte the
+    // content-search `LIKE` scan has to walk, so these bound search latency
+    // as much as they bound disk use.
+    #[serde(default = "default_index_max_config_files")]
+    pub index_max_config_files: usize,
+    #[serde(default = "default_index_max_config_total_bytes")]
+    pub index_max_config_total_bytes: u64,
+}
+
+fn default_index_exclude_names() -> Vec<String> {
+    [
+        "node_modules",
+        "target",
+        "__pycache__",
+        "venv",
+        ".venv",
+        ".git",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn default_index_max_paths() -> u64 {
+    500_000
+}
+
+fn default_index_max_config_files() -> usize {
+    5_000
+}
+
+fn default_index_max_config_total_bytes() -> u64 {
+    32 * 1024 * 1024
 }
 
 impl Default for Settings {
@@ -122,6 +174,10 @@ impl Default for Settings {
             visible_columns: Vec::new(),
             network_history: Vec::new(),
             theme: None,
+            index_exclude_names: default_index_exclude_names(),
+            index_max_paths: default_index_max_paths(),
+            index_max_config_files: default_index_max_config_files(),
+            index_max_config_total_bytes: default_index_max_config_total_bytes(),
         }
     }
 }
