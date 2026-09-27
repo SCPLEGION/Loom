@@ -240,14 +240,38 @@ impl Default for Config {
     }
 }
 
-/// Resolves `~/.config/Loom/plugins` - the same `ProjectDirs` triple
-/// `ConfigStore::load_or_default` uses for `config.json`, just joined with
-/// `plugins` instead. Kept as a free function (rather than a `ConfigStore`
-/// method) so `PluginManager::load_all` can call it without needing a
-/// loaded `ConfigStore` in hand.
-pub fn plugins_dir() -> Option<PathBuf> {
+/// Resolves `~/.config/Loom` - the same `ProjectDirs` triple used
+/// throughout this codebase (`ConfigStore::load_or_default`,
+/// `FolderDb`/`IndexDb`'s data dir, `PathIndexDb`'s cache dir). Exposed as a
+/// free function so callers that just need the path - `plugins_dir` below,
+/// and `main.rs`'s `--config-dir`/`--data-dir`/`--cache-dir` QoL flags -
+/// don't need a loaded `ConfigStore` in hand.
+pub fn config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("io.github.scplegion", "", "Loom")
-        .map(|proj_dirs| proj_dirs.config_dir().join("plugins"))
+        .map(|proj_dirs| proj_dirs.config_dir().to_path_buf())
+}
+
+/// Resolves `~/.config/Loom/plugins`. Kept as a free function (rather than a
+/// `ConfigStore` method) so `PluginManager::load_all` can call it without
+/// needing a loaded `ConfigStore` in hand.
+pub fn plugins_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("plugins"))
+}
+
+/// Resolves the data directory `FolderDb`/`IndexDb` open their SQLite files
+/// in (`~/.local/share/Loom` on most Linux systems) - exposed for
+/// `main.rs`'s `--data-dir` QoL flag.
+pub fn data_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("io.github.scplegion", "", "Loom")
+        .map(|proj_dirs| proj_dirs.data_dir().to_path_buf())
+}
+
+/// Resolves the cache directory `PathIndexDb` opens its SQLite file in
+/// (`~/.cache/Loom` on most Linux systems) - exposed for `main.rs`'s
+/// `--cache-dir` QoL flag.
+pub fn cache_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("io.github.scplegion", "", "Loom")
+        .map(|proj_dirs| proj_dirs.cache_dir().to_path_buf())
 }
 
 pub struct ConfigStore {

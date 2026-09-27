@@ -231,6 +231,22 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
     scanning_box.append(&progress_label);
     scanning_box.append(&cancel_button);
 
+    // --- error state (the scan task itself failed, e.g. it panicked) ---
+    // Without this, a failed scan left `receiver.recv().await` resolving to
+    // an `Err` that the old code's `if let Ok(tree) = ...` silently
+    // swallowed: the progress tick kept polling forever and the dialog sat
+    // on the spinner page with no way out but to close it.
+    let error_status = adw::StatusPage::builder()
+        .icon_name("dialog-error-symbolic")
+        .title("Scan Failed")
+        .build();
+    let error_retry_button = gtk::Button::builder()
+        .label("Retry")
+        .halign(gtk::Align::Center)
+        .css_classes(vec!["suggested-action".to_string()])
+        .build();
+    error_status.set_child(Some(&error_retry_button));
+
     // --- result state ---
     let drawing_area = gtk::DrawingArea::builder()
         .hexpand(true)
@@ -273,6 +289,7 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
     let stack = gtk::Stack::new();
     stack.add_named(&scanning_box, Some("scanning"));
     stack.add_named(&result_paned, Some("result"));
+    stack.add_named(&error_status, Some("error"));
     stack.set_visible_child_name("scanning");
 
     let toolbar_view = adw::ToolbarView::new();
@@ -303,6 +320,29 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
         }
     });
     window.add_controller(key_controller);
+
+    // Tracks the in-flight scan's cancel flag and its progress-tick timer,
+    // so closing the window mid-scan can stop both instead of leaving them
+    // running in the background - see `start_scan` (where this is filled
+    // in) and the `close_request` handler right below.
+    type TickSlot = Rc<RefCell<Option<glib::SourceId>>>;
+    /// A type alias per this project's convention for `clippy::type_complexity`.
+    type ActiveScan = Rc<RefCell<Option<(Arc<ScanProgress>, TickSlot)>>>;
+    let active_scan: ActiveScan = Rc::new(RefCell::new(None));
+
+    let active_scan_for_close = active_scan.clone();
+    window.connect_close_request(move |_| {
+        if let Some((progress, tick_slot)) = active_scan_for_close.borrow_mut().take() {
+            progress.cancel();
+            // `.take()`, not a plain `.remove()`: if the scan's own result
+            // handler wins this race and already removed the source, doing
+            // it again here would panic (glib aborts on a double-remove).
+            if let Some(id) = tick_slot.borrow_mut().take() {
+                id.remove();
+            }
+        }
+        glib::Propagation::Proceed
+    });
 
     // --- drawing ---
     let view_for_draw = view.clone();
@@ -567,6 +607,8 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
         let refresh = refresh.clone();
         let root = root.clone();
         let apparent_toggle = apparent_toggle.clone();
+        let active_scan = active_scan.clone();
+        let error_status = error_status.clone();
         Rc::new(move || {
             stack.set_visible_child_name("scanning");
             let options = ScanOptions {
@@ -587,7 +629,7 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
                 progress_for_cancel.cancel();
             });
 
-            let (sender, receiver) = async_channel::unbounded::<UsageTree>();
+            let (sender, receiver) = async_channel::unbounded::<Result<UsageTree, String>>();
             let progress_for_task = progress.clone();
             let root_for_task = root.clone();
             crate::core::runtime::RUNTIME.spawn(async move {
@@ -595,12 +637,14 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
                     crate::core::disk_usage::scan(&root_for_task, &options, &progress_for_task)
                 })
                 .await;
-                match result {
-                    Ok(tree) => {
-                        let _ = sender.send(tree).await;
+                let outcome = match result {
+                    Ok(tree) => Ok(tree),
+                    Err(e) => {
+                        tracing::error!("disk usage scan task failed: {e}");
+                        Err(e.to_string())
                     }
-                    Err(e) => tracing::error!("disk usage scan task failed: {e}"),
-                }
+                };
+                let _ = sender.send(outcome).await;
             });
 
             // Counters are polled, not pushed: a scan touches ~170k
@@ -619,23 +663,48 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
                     glib::ControlFlow::Continue
                 });
 
+            // Shared with the window's `close_request` handler above, so
+            // closing the dialog mid-scan can cancel the walk and stop this
+            // timer instead of leaving both running in the background.
+            let tick_slot: TickSlot = Rc::new(RefCell::new(Some(tick)));
+            *active_scan.borrow_mut() = Some((progress.clone(), tick_slot.clone()));
+
             let view_for_result = view.clone();
             let stack_for_result = stack.clone();
             let refresh_for_result = refresh.clone();
             let cancel_button_for_result = cancel_button.clone();
+            let error_status_for_result = error_status.clone();
             glib::MainContext::default().spawn_local(async move {
-                if let Ok(tree) = receiver.recv().await {
-                    tick.remove();
-                    cancel_button_for_result.disconnect(cancel_handler);
-                    let root_index = tree.root;
-                    *view_for_result.borrow_mut() = Some(View {
-                        tree,
-                        focus: root_index,
-                        segments: Vec::new(),
-                        hover: None,
-                    });
-                    stack_for_result.set_visible_child_name("result");
-                    refresh_for_result();
+                let outcome = receiver.recv().await;
+                // `.take()`, not a plain `.remove()`: the `close_request`
+                // handler may have already taken (and removed) this same
+                // source if the window was closed while the scan was still
+                // running - removing an already-removed `SourceId` panics.
+                if let Some(id) = tick_slot.borrow_mut().take() {
+                    id.remove();
+                }
+                cancel_button_for_result.disconnect(cancel_handler);
+                match outcome {
+                    Ok(Ok(tree)) => {
+                        let root_index = tree.root;
+                        *view_for_result.borrow_mut() = Some(View {
+                            tree,
+                            focus: root_index,
+                            segments: Vec::new(),
+                            hover: None,
+                        });
+                        stack_for_result.set_visible_child_name("result");
+                        refresh_for_result();
+                    }
+                    Ok(Err(err)) => {
+                        error_status_for_result.set_description(Some(err.as_str()));
+                        stack_for_result.set_visible_child_name("error");
+                    }
+                    Err(_) => {
+                        error_status_for_result
+                            .set_description(Some("The scan task did not complete."));
+                        stack_for_result.set_visible_child_name("error");
+                    }
                 }
             });
         })
@@ -648,6 +717,9 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
     // re-runs the scan rather than trying to rescale existing numbers.
     let start_scan_for_toggle = start_scan.clone();
     apparent_toggle.connect_toggled(move |_| start_scan_for_toggle());
+
+    let start_scan_for_retry = start_scan.clone();
+    error_retry_button.connect_clicked(move |_| start_scan_for_retry());
 
     start_scan();
     window.present();

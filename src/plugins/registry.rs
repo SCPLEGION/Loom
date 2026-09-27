@@ -751,6 +751,12 @@ impl PluginApi {
 /// `lua_backend.rs`) serializes every test that touches the main loop,
 /// regardless of which backend (this registry directly, or a real `AppState`
 /// via the Lua bridge) is under test.
+///
+/// Always acquire it *inside* the closure handed to the shared test thread
+/// (`dispatch_to_shared_test_thread`/`run_on_gtk_test_thread`), never on the
+/// calling test thread before dispatching: a test that holds the lock while
+/// blocked waiting for the single shared thread deadlocks against a queued
+/// job that is itself waiting on the lock *on* that thread.
 #[cfg(test)]
 pub(crate) static GLIB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -837,32 +843,6 @@ where
     }
 }
 
-/// Dispatches exactly whatever is ready on the default main context right
-/// now, on the shared test thread - mirrors one turn of the real GTK main
-/// loop. Safe to call even when GTK was never initialized in this process.
-#[cfg(test)]
-pub(crate) fn pump_shared_test_main_context_once() {
-    dispatch_to_shared_test_thread(|| {
-        glib::MainContext::default().iteration(false);
-    });
-}
-
-/// Pumps the shared test thread's view of the default main context
-/// repeatedly until nothing is left ready, or `max_iterations` is hit (a
-/// safety bound against a genuine cascade, not a real limit for healthy
-/// code).
-#[cfg(test)]
-pub(crate) fn pump_shared_test_main_context_until_idle(max_iterations: usize) {
-    dispatch_to_shared_test_thread(move || {
-        let ctx = glib::MainContext::default();
-        for _ in 0..max_iterations {
-            if !ctx.iteration(false) {
-                break;
-            }
-        }
-    });
-}
-
 /// Runs `f` on the shared test thread (see `dispatch_to_shared_test_thread`),
 /// first confirming GTK is safe to use there - returning `Some(result)`, or
 /// `None` if GTK isn't usable at all (no display, or some other,
@@ -925,8 +905,10 @@ where
                         // `.acquire()`-ing/`.iteration()`-ing the same
                         // context again - including this module's own pure
                         // tests, which pump `glib::MainContext::default()`
-                        // via `pump_shared_test_main_context_once`/`_until_idle`
-                        // and don't touch GTK at all. Releasing it
+                        // directly (see `pump_until`/`pump_until_idle` in
+                        // `mod tests` below, both run via
+                        // `dispatch_to_shared_test_thread`) and don't touch
+                        // GTK at all. Releasing it
                         // immediately here restores normal acquire/release
                         // semantics for everyone; safe because nothing that
                         // runs through this function needs sustained
@@ -955,28 +937,53 @@ where
 mod tests {
     use super::*;
 
-    /// Dispatches exactly whatever is ready on the default main context right
-    /// now (our own scheduled idle callback, if any) without blocking to wait
-    /// for anything new - mirrors one turn of the real GTK main loop.
+    /// Runs main-loop turns (never blocking to wait for anything new) until
+    /// `done` returns true, or `max_iterations` is hit. Not a single
+    /// `iteration()`: the shared default context can still hold ready
+    /// sources left behind by earlier GTK-backed tests (`lua_backend.rs`'s
+    /// real `AppState`s), and one turn may dispatch one of those instead of
+    /// our own drain, so "exactly one turn" isn't a reliable proxy for
+    /// "exactly one drain pass".
     ///
-    /// Routed through `pump_shared_test_main_context_once` (the *same*
-    /// shared worker thread `lua_backend.rs`'s GTK tests use), not called
-    /// directly on this test's own `cargo test` worker thread - otherwise a
-    /// thread-affine future armed by one of those tests (e.g. a real
-    /// `AppState`'s filesystem-watcher loop) could get polled from here, on
-    /// a different thread, and trip `glib-rs`'s `ThreadGuard` into an
-    /// unrecoverable process abort. See `pump_shared_test_main_context_once`'s
-    /// doc comment for the full story.
-    fn pump_once() {
-        pump_shared_test_main_context_once();
+    /// Invariant: every caller of this function must itself be running
+    /// *inside* a `dispatch_to_shared_test_thread(...)` closure - i.e. the
+    /// whole body of the test, from constructing the `PluginRegistry` and
+    /// calling `emit` through to the final assertion, runs as one closure
+    /// dispatched to the shared test thread. `PluginRegistry::emit` schedules
+    /// its drain via `glib::source::idle_add_local_once`, which pins the
+    /// resulting source (via `glib-rs`'s `ThreadGuard`) to whichever OS
+    /// thread first creates it. Calling this function directly on the
+    /// test's own `cargo test` worker thread - while the registry that
+    /// scheduled the source was itself also created there - would still be
+    /// consistent by itself, but would break the instant any *other* test in
+    /// this crate (e.g. `lua_backend.rs`'s GTK-backed tests via
+    /// `run_on_gtk_test_thread`) needs the same shared default main context
+    /// pumped from the one thread it's pinned to. Keeping every pump inside
+    /// `dispatch_to_shared_test_thread` guarantees the source is always
+    /// created and dispatched on that same single shared thread, no matter
+    /// which test or file is involved. Pumping from the wrong thread trips
+    /// `ThreadGuard` into an unrecoverable process abort (`SIGABRT`), not
+    /// just a failed assertion.
+    fn pump_until(max_iterations: usize, done: impl Fn() -> bool) {
+        let ctx = glib::MainContext::default();
+        for _ in 0..max_iterations {
+            if done() || !ctx.iteration(false) {
+                break;
+            }
+        }
     }
 
     /// Pumps repeatedly until nothing is left ready, or `max_iterations` is
     /// hit (a safety bound, not a real limit - a healthy drain loop finishes
     /// in a handful of turns even for a deliberately large event batch). Same
-    /// shared-thread routing as `pump_once`, same reason.
+    /// shared-thread invariant as `pump_until`, same reason.
     fn pump_until_idle(max_iterations: usize) {
-        pump_shared_test_main_context_until_idle(max_iterations);
+        let ctx = glib::MainContext::default();
+        for _ in 0..max_iterations {
+            if !ctx.iteration(false) {
+                break;
+            }
+        }
     }
 
     fn sample_plugin(id: &str) -> PluginInfo {
@@ -993,263 +1000,277 @@ mod tests {
 
     #[test]
     fn emit_does_not_invoke_the_hook_synchronously() {
-        let _guard = glib_test_lock();
-        let registry = PluginRegistry::new();
-        let calls = Rc::new(Cell::new(0u32));
-        let calls_hook = calls.clone();
-        registry.register_hook(
-            "p".to_string(),
-            EventKind::DirChanged,
-            Box::new(move |_payload| {
-                calls_hook.set(calls_hook.get() + 1);
-                Ok(())
-            }),
-        );
+        dispatch_to_shared_test_thread(|| {
+            let _guard = glib_test_lock();
+            let registry = PluginRegistry::new();
+            let calls = Rc::new(Cell::new(0u32));
+            let calls_hook = calls.clone();
+            registry.register_hook(
+                "p".to_string(),
+                EventKind::DirChanged,
+                Box::new(move |_payload| {
+                    calls_hook.set(calls_hook.get() + 1);
+                    Ok(())
+                }),
+            );
 
-        registry.emit(
-            EventKind::DirChanged,
-            EventPayload::Dir(PathBuf::from("/tmp")),
-        );
-        assert_eq!(
-            calls.get(),
-            0,
-            "emit() must never invoke a hook synchronously"
-        );
+            registry.emit(
+                EventKind::DirChanged,
+                EventPayload::Dir(PathBuf::from("/tmp")),
+            );
+            assert_eq!(
+                calls.get(),
+                0,
+                "emit() must never invoke a hook synchronously"
+            );
 
-        pump_once();
-        assert_eq!(
-            calls.get(),
-            1,
-            "the hook should run once the main loop is pumped"
-        );
+            pump_until(100, || calls.get() > 0);
+            assert_eq!(
+                calls.get(),
+                1,
+                "the hook should run once the main loop is pumped"
+            );
+        });
     }
 
     #[test]
     fn hooks_only_fire_for_their_registered_event_kind() {
-        let _guard = glib_test_lock();
-        let registry = PluginRegistry::new();
-        let dir_changed_calls = Rc::new(Cell::new(0u32));
-        let renamed_calls = Rc::new(Cell::new(0u32));
-        {
-            let c = dir_changed_calls.clone();
-            registry.register_hook(
-                "p".into(),
+        dispatch_to_shared_test_thread(|| {
+            let _guard = glib_test_lock();
+            let registry = PluginRegistry::new();
+            let dir_changed_calls = Rc::new(Cell::new(0u32));
+            let renamed_calls = Rc::new(Cell::new(0u32));
+            {
+                let c = dir_changed_calls.clone();
+                registry.register_hook(
+                    "p".into(),
+                    EventKind::DirChanged,
+                    Box::new(move |_| {
+                        c.set(c.get() + 1);
+                        Ok(())
+                    }),
+                );
+            }
+            {
+                let c = renamed_calls.clone();
+                registry.register_hook(
+                    "p".into(),
+                    EventKind::FileRenamed,
+                    Box::new(move |_| {
+                        c.set(c.get() + 1);
+                        Ok(())
+                    }),
+                );
+            }
+
+            registry.emit(
                 EventKind::DirChanged,
-                Box::new(move |_| {
-                    c.set(c.get() + 1);
-                    Ok(())
-                }),
+                EventPayload::Dir(PathBuf::from("/tmp")),
             );
-        }
-        {
-            let c = renamed_calls.clone();
-            registry.register_hook(
-                "p".into(),
-                EventKind::FileRenamed,
-                Box::new(move |_| {
-                    c.set(c.get() + 1);
-                    Ok(())
-                }),
+            pump_until_idle(10);
+
+            assert_eq!(dir_changed_calls.get(), 1);
+            assert_eq!(
+                renamed_calls.get(),
+                0,
+                "a hook must not fire for an event kind it wasn't registered for"
             );
-        }
-
-        registry.emit(
-            EventKind::DirChanged,
-            EventPayload::Dir(PathBuf::from("/tmp")),
-        );
-        pump_until_idle(10);
-
-        assert_eq!(dir_changed_calls.get(), 1);
-        assert_eq!(
-            renamed_calls.get(),
-            0,
-            "a hook must not fire for an event kind it wasn't registered for"
-        );
+        });
     }
 
     #[test]
     fn reentrant_emit_from_inside_a_hook_does_not_panic_and_still_dispatches() {
-        let _guard = glib_test_lock();
-        let registry = PluginRegistry::new();
-        let second_calls = Rc::new(Cell::new(0u32));
-        let second_calls_hook = second_calls.clone();
+        dispatch_to_shared_test_thread(|| {
+            let _guard = glib_test_lock();
+            let registry = PluginRegistry::new();
+            let second_calls = Rc::new(Cell::new(0u32));
+            let second_calls_hook = second_calls.clone();
 
-        registry.register_hook("p".to_string(), EventKind::FilesDeleted, {
-            let registry = registry.clone();
-            Box::new(move |_payload| {
-                // Re-enters the registry from inside a hook callback - must
-                // not double-borrow `pending_events`/`hooks`.
-                registry.emit(EventKind::FileRenamed, EventPayload::None);
-                Ok(())
-            })
+            registry.register_hook("p".to_string(), EventKind::FilesDeleted, {
+                let registry = registry.clone();
+                Box::new(move |_payload| {
+                    // Re-enters the registry from inside a hook callback - must
+                    // not double-borrow `pending_events`/`hooks`.
+                    registry.emit(EventKind::FileRenamed, EventPayload::None);
+                    Ok(())
+                })
+            });
+            registry.register_hook(
+                "p".to_string(),
+                EventKind::FileRenamed,
+                Box::new(move |_payload| {
+                    second_calls_hook.set(second_calls_hook.get() + 1);
+                    Ok(())
+                }),
+            );
+
+            registry.emit(EventKind::FilesDeleted, EventPayload::Paths(vec![]));
+            pump_until_idle(10);
+
+            assert_eq!(
+                second_calls.get(),
+                1,
+                "an event emitted from inside a hook must still reach its own hooks"
+            );
         });
-        registry.register_hook(
-            "p".to_string(),
-            EventKind::FileRenamed,
-            Box::new(move |_payload| {
-                second_calls_hook.set(second_calls_hook.get() + 1);
-                Ok(())
-            }),
-        );
-
-        registry.emit(EventKind::FilesDeleted, EventPayload::Paths(vec![]));
-        pump_until_idle(10);
-
-        assert_eq!(
-            second_calls.get(),
-            1,
-            "an event emitted from inside a hook must still reach its own hooks"
-        );
     }
 
     #[test]
     fn drain_caps_events_processed_per_main_loop_turn_then_continues_on_the_next() {
-        let _guard = glib_test_lock();
-        let registry = PluginRegistry::new();
-        let calls = Rc::new(Cell::new(0u32));
-        let calls_hook = calls.clone();
-        registry.register_hook(
-            "p".to_string(),
-            EventKind::FileRenamed,
-            Box::new(move |_payload| {
-                calls_hook.set(calls_hook.get() + 1);
-                Ok(())
-            }),
-        );
+        dispatch_to_shared_test_thread(|| {
+            let _guard = glib_test_lock();
+            let registry = PluginRegistry::new();
+            let calls = Rc::new(Cell::new(0u32));
+            let calls_hook = calls.clone();
+            registry.register_hook(
+                "p".to_string(),
+                EventKind::FileRenamed,
+                Box::new(move |_payload| {
+                    calls_hook.set(calls_hook.get() + 1);
+                    Ok(())
+                }),
+            );
 
-        let total_events = MAX_EVENTS_PER_DRAIN + 10;
-        for _ in 0..total_events {
-            registry.emit(EventKind::FileRenamed, EventPayload::None);
-        }
+            let total_events = MAX_EVENTS_PER_DRAIN + 10;
+            for _ in 0..total_events {
+                registry.emit(EventKind::FileRenamed, EventPayload::None);
+            }
 
-        // One main-loop turn dispatches our single scheduled idle source,
-        // which processes at most MAX_EVENTS_PER_DRAIN before yielding.
-        pump_once();
-        assert_eq!(
-            calls.get(),
-            MAX_EVENTS_PER_DRAIN as u32,
-            "a single drain pass must not process more than the per-turn cap"
-        );
+            // Our single scheduled idle source processes at most
+            // MAX_EVENTS_PER_DRAIN before yielding; the drain it reschedules
+            // can't run in the same turn, so stopping at the first turn that
+            // made progress observes exactly one pass.
+            pump_until(100, || calls.get() > 0);
+            assert_eq!(
+                calls.get(),
+                MAX_EVENTS_PER_DRAIN as u32,
+                "a single drain pass must not process more than the per-turn cap"
+            );
 
-        // The remainder was left queued and a fresh drain rescheduled -
-        // further turns finish it off without losing any events.
-        pump_until_idle(10);
-        assert_eq!(calls.get(), total_events as u32);
+            // The remainder was left queued and a fresh drain rescheduled -
+            // further turns finish it off without losing any events.
+            pump_until_idle(10);
+            assert_eq!(calls.get(), total_events as u32);
+        });
     }
 
     #[test]
     fn hook_auto_disables_after_max_consecutive_errors() {
-        let _guard = glib_test_lock();
-        let registry = PluginRegistry::new();
-        registry.add_plugin(sample_plugin("flaky"));
-        let calls = Rc::new(Cell::new(0u32));
-        let calls_hook = calls.clone();
-        registry.register_hook(
-            "flaky".to_string(),
-            EventKind::DirChanged,
-            Box::new(move |_payload| {
-                calls_hook.set(calls_hook.get() + 1);
-                Err("boom".to_string())
-            }),
-        );
-
-        for _ in 0..(MAX_CONSECUTIVE_HOOK_ERRORS as usize + 5) {
-            registry.emit(
+        dispatch_to_shared_test_thread(|| {
+            let _guard = glib_test_lock();
+            let registry = PluginRegistry::new();
+            registry.add_plugin(sample_plugin("flaky"));
+            let calls = Rc::new(Cell::new(0u32));
+            let calls_hook = calls.clone();
+            registry.register_hook(
+                "flaky".to_string(),
                 EventKind::DirChanged,
-                EventPayload::Dir(PathBuf::from("/tmp")),
+                Box::new(move |_payload| {
+                    calls_hook.set(calls_hook.get() + 1);
+                    Err("boom".to_string())
+                }),
             );
-            pump_until_idle(10);
-        }
 
-        assert_eq!(
-            calls.get(),
-            MAX_CONSECUTIVE_HOOK_ERRORS,
-            "the hook must stop being invoked once it's auto-disabled"
-        );
-        let info = registry
-            .plugin_infos()
-            .into_iter()
-            .find(|p| p.id == "flaky")
-            .unwrap();
-        assert_eq!(info.last_error.as_deref(), Some("boom"));
+            for _ in 0..(MAX_CONSECUTIVE_HOOK_ERRORS as usize + 5) {
+                registry.emit(
+                    EventKind::DirChanged,
+                    EventPayload::Dir(PathBuf::from("/tmp")),
+                );
+                pump_until_idle(10);
+            }
+
+            assert_eq!(
+                calls.get(),
+                MAX_CONSECUTIVE_HOOK_ERRORS,
+                "the hook must stop being invoked once it's auto-disabled"
+            );
+            let info = registry
+                .plugin_infos()
+                .into_iter()
+                .find(|p| p.id == "flaky")
+                .unwrap();
+            assert_eq!(info.last_error.as_deref(), Some("boom"));
+        });
     }
 
     #[test]
     fn hook_error_count_resets_after_a_successful_call() {
-        let _guard = glib_test_lock();
-        let registry = PluginRegistry::new();
-        registry.add_plugin(sample_plugin("flaky2"));
-        let should_fail = Rc::new(Cell::new(true));
-        let calls = Rc::new(Cell::new(0u32));
-        let should_fail_hook = should_fail.clone();
-        let calls_hook = calls.clone();
-        registry.register_hook(
-            "flaky2".to_string(),
-            EventKind::DirChanged,
-            Box::new(move |_payload| {
-                calls_hook.set(calls_hook.get() + 1);
-                if should_fail_hook.get() {
-                    Err("boom".to_string())
-                } else {
-                    Ok(())
-                }
-            }),
-        );
+        dispatch_to_shared_test_thread(|| {
+            let _guard = glib_test_lock();
+            let registry = PluginRegistry::new();
+            registry.add_plugin(sample_plugin("flaky2"));
+            let should_fail = Rc::new(Cell::new(true));
+            let calls = Rc::new(Cell::new(0u32));
+            let should_fail_hook = should_fail.clone();
+            let calls_hook = calls.clone();
+            registry.register_hook(
+                "flaky2".to_string(),
+                EventKind::DirChanged,
+                Box::new(move |_payload| {
+                    calls_hook.set(calls_hook.get() + 1);
+                    if should_fail_hook.get() {
+                        Err("boom".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }),
+            );
 
-        let just_under_threshold = MAX_CONSECUTIVE_HOOK_ERRORS as usize - 1;
+            let just_under_threshold = MAX_CONSECUTIVE_HOOK_ERRORS as usize - 1;
 
-        // One short of the disable threshold.
-        for _ in 0..just_under_threshold {
+            // One short of the disable threshold.
+            for _ in 0..just_under_threshold {
+                registry.emit(
+                    EventKind::DirChanged,
+                    EventPayload::Dir(PathBuf::from("/tmp")),
+                );
+                pump_until_idle(10);
+            }
+            // A success resets the streak.
+            should_fail.set(false);
             registry.emit(
                 EventKind::DirChanged,
                 EventPayload::Dir(PathBuf::from("/tmp")),
             );
             pump_until_idle(10);
-        }
-        // A success resets the streak.
-        should_fail.set(false);
-        registry.emit(
-            EventKind::DirChanged,
-            EventPayload::Dir(PathBuf::from("/tmp")),
-        );
-        pump_until_idle(10);
-        should_fail.set(true);
+            should_fail.set(true);
 
-        // One short of the threshold again - if the reset hadn't happened,
-        // this alone would already have disabled the hook.
-        for _ in 0..just_under_threshold {
+            // One short of the threshold again - if the reset hadn't happened,
+            // this alone would already have disabled the hook.
+            for _ in 0..just_under_threshold {
+                registry.emit(
+                    EventKind::DirChanged,
+                    EventPayload::Dir(PathBuf::from("/tmp")),
+                );
+                pump_until_idle(10);
+            }
+            let expected_so_far = (just_under_threshold * 2 + 1) as u32;
+            assert_eq!(
+                calls.get(),
+                expected_so_far,
+                "a success between failure streaks must reset the counter, not disable the hook early"
+            );
+
+            // One more failure completes a fresh streak of MAX_CONSECUTIVE_HOOK_ERRORS.
             registry.emit(
                 EventKind::DirChanged,
                 EventPayload::Dir(PathBuf::from("/tmp")),
             );
             pump_until_idle(10);
-        }
-        let expected_so_far = (just_under_threshold * 2 + 1) as u32;
-        assert_eq!(
-            calls.get(),
-            expected_so_far,
-            "a success between failure streaks must reset the counter, not disable the hook early"
-        );
+            assert_eq!(calls.get(), expected_so_far + 1);
 
-        // One more failure completes a fresh streak of MAX_CONSECUTIVE_HOOK_ERRORS.
-        registry.emit(
-            EventKind::DirChanged,
-            EventPayload::Dir(PathBuf::from("/tmp")),
-        );
-        pump_until_idle(10);
-        assert_eq!(calls.get(), expected_so_far + 1);
-
-        // Now disabled - further emits must not reach it.
-        registry.emit(
-            EventKind::DirChanged,
-            EventPayload::Dir(PathBuf::from("/tmp")),
-        );
-        pump_until_idle(10);
-        assert_eq!(
-            calls.get(),
-            expected_so_far + 1,
-            "hook should be disabled now"
-        );
+            // Now disabled - further emits must not reach it.
+            registry.emit(
+                EventKind::DirChanged,
+                EventPayload::Dir(PathBuf::from("/tmp")),
+            );
+            pump_until_idle(10);
+            assert_eq!(
+                calls.get(),
+                expected_so_far + 1,
+                "hook should be disabled now"
+            );
+        });
     }
 
     #[test]

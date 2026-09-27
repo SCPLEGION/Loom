@@ -31,56 +31,100 @@
 @define-color red_bg      #1C0606;
 @define-color red_edge    #3B0D0D;
 
-/* libadwaita's own named colors - remapping these covers most widgets
-   that don't get an explicit rule below, including third-party/plugin
-   widgets this theme was never specifically written for. */
-@define-color window_bg_color @bg;
-@define-color window_fg_color @fg;
-@define-color view_bg_color @bg_2;
-@define-color view_fg_color @fg;
-@define-color headerbar_bg_color @bg_1;
-@define-color headerbar_fg_color @fg;
-@define-color headerbar_border_color @line;
-@define-color headerbar_backdrop_color @bg_1;
-@define-color sidebar_bg_color @bg_1;
-@define-color sidebar_fg_color @fg_sub;
-@define-color sidebar_backdrop_color @bg_1;
-@define-color popover_bg_color @bg_3;
-@define-color popover_fg_color @fg;
-@define-color card_bg_color @bg_1;
-@define-color card_fg_color @fg;
-@define-color dialog_bg_color @bg_1;
-@define-color dialog_fg_color @fg;
-@define-color accent_color @green;
-@define-color accent_bg_color @green_bg;
-@define-color accent_fg_color @green;
-@define-color destructive_color @red;
-@define-color destructive_bg_color @red_bg;
-@define-color destructive_fg_color @red;
-@define-color warning_color @amber;
-@define-color warning_bg_color @amber_bg;
-@define-color success_color @green;
-@define-color success_bg_color @green_bg;
-@define-color borders @line;
+/* libadwaita 1.6+ CSS variables - since the Adwaita stylesheet itself is
+   built on `var(--foo-color)`, THIS is what actually recolors the built-in
+   widgets (popovers, cards, dialogs, sidebars, toasts, preferences pages,
+   the secondary sidebar, ...) rather than just the handful of selectors
+   given explicit rules below. The @define-color names above stay in scope
+   for this file's own hand-written rules (`@green`, `@line_2`, ...); these
+   custom properties are the separate, parallel system libadwaita's own
+   stylesheet reads. Values reference the palette above so both systems
+   stay in sync from one source. */
+:root {
+  --accent-color: @green;
+  --accent-bg-color: @green_bg;
+  --accent-fg-color: @green;
+  --destructive-color: @red;
+  --destructive-bg-color: @red_bg;
+  --destructive-fg-color: @red;
+  --success-color: @green;
+  --success-bg-color: @green_bg;
+  --success-fg-color: @green;
+  --warning-color: @amber;
+  --warning-bg-color: @amber_bg;
+  --warning-fg-color: @amber;
+  --error-color: @red;
+  --error-bg-color: @red_bg;
+  --error-fg-color: @red;
+
+  --window-bg-color: @bg;
+  --window-fg-color: @fg;
+  --window-radius: 0px;
+  --border-color: @line_2;
+
+  --view-bg-color: @bg_2;
+  --view-fg-color: @fg;
+
+  --headerbar-bg-color: @bg_1;
+  --headerbar-fg-color: @fg;
+  --headerbar-border-color: @line;
+  --headerbar-backdrop-color: @bg_1;
+  --headerbar-shade-color: rgba(0, 0, 0, 0.36);
+  --headerbar-darker-shade-color: rgba(0, 0, 0, 0.5);
+
+  --sidebar-bg-color: @bg_1;
+  --sidebar-fg-color: @fg_sub;
+  --sidebar-backdrop-color: @bg_1;
+  --sidebar-border-color: @line;
+  --sidebar-shade-color: rgba(0, 0, 0, 0.36);
+
+  --secondary-sidebar-bg-color: @bg_1;
+  --secondary-sidebar-fg-color: @fg_sub;
+  --secondary-sidebar-backdrop-color: @bg_1;
+  --secondary-sidebar-border-color: @line;
+  --secondary-sidebar-shade-color: rgba(0, 0, 0, 0.36);
+
+  --card-bg-color: @bg_1;
+  --card-fg-color: @fg;
+  --card-shade-color: rgba(0, 0, 0, 0.36);
+
+  --dialog-bg-color: @bg_1;
+  --dialog-fg-color: @fg;
+
+  --popover-bg-color: @bg_3;
+  --popover-fg-color: @fg;
+  --popover-shade-color: rgba(0, 0, 0, 0.36);
+
+  --overview-bg-color: @bg_1;
+  --overview-fg-color: @fg;
+
+  --thumbnail-bg-color: @bg_3;
+  --thumbnail-fg-color: @fg;
+
+  --shade-color: rgba(0, 0, 0, 0.36);
+  --scrollbar-outline-color: rgba(0, 0, 0, 0.5);
+}
 
 * {
   font-family: "JetBrains Mono", "Courier New", monospace;
 }
 
-window,
-.background {
-  background-color: @bg;
-  color: @fg;
-}
-
 headerbar {
-  background-color: @bg_1;
-  color: @fg;
-  border-bottom: 1px solid @line;
+  /* background/fg/border now come from --headerbar-*-color above; only
+     the "no soft depth shadow" branding survives as an explicit rule. */
   box-shadow: none;
 }
 
-button {
+/* Bordered/sharp-corner branding applies to ordinary push buttons only -
+   `.flat`/`.circular`/`.image-button` (GTK's own class for an icon-only
+   button, applied automatically to e.g. the header bar's hamburger menu
+   and the back/forward/up toolbar buttons) and `.osd` buttons must stay
+   borderless, or every icon and header bar button in the app grows an
+   unwanted 1px box. `.suggested-action`/`.destructive-action` below repeat
+   the same exclusions plus their own class so they stay MORE specific
+   than this rule despite also matching it (both are ordinary, non-flat,
+   non-image buttons). */
+button:not(.flat):not(.circular):not(.image-button):not(.osd) {
   background-color: transparent;
   color: @fg_muted;
   border: 1px solid @line_2;
@@ -88,36 +132,33 @@ button {
   transition: background-color 80ms linear, border-color 80ms linear,
     color 80ms linear;
 }
-button:hover {
+button:not(.flat):not(.circular):not(.image-button):not(.osd):hover {
   border-color: @fg;
   color: @fg;
 }
-button:focus-visible {
+button:not(.flat):not(.circular):not(.image-button):not(.osd):focus-visible {
   border-color: @green;
 }
-button:active,
-button:checked {
+button:not(.flat):not(.circular):not(.image-button):not(.osd):active,
+button:not(.flat):not(.circular):not(.image-button):not(.osd):checked {
   background-color: @bg_2;
 }
-button.suggested-action {
+button.suggested-action:not(.flat):not(.circular):not(.image-button):not(.osd) {
   background-color: @green_bg;
   border-color: @green_edge;
   color: @green_2;
 }
-button.suggested-action:hover {
+button.suggested-action:not(.flat):not(.circular):not(.image-button):not(.osd):hover {
   background-color: #0d2919;
   border-color: @green;
   color: @green;
 }
-button.destructive-action {
+button.destructive-action:not(.flat):not(.circular):not(.image-button):not(.osd) {
   border-color: @red_edge;
   color: @red;
 }
-button.destructive-action:hover {
+button.destructive-action:not(.flat):not(.circular):not(.image-button):not(.osd):hover {
   border-color: @red;
-}
-button.flat {
-  border-color: transparent;
 }
 button.flat:hover {
   border-color: @line_2;
@@ -181,8 +222,12 @@ switch:checked slider {
   background-color: @green;
 }
 
-list,
-.view,
+/* Row hover/selection branding is scoped to the actual file browser
+   (columnview in list mode, listview backing it) - a bare `row` selector
+   would also repaint every `list.boxed-list > row` (adw::ActionRow rows
+   used throughout the dialogs: settings, bulk rename, recent files,
+   connect-to-server, ...), fighting the --card-bg-color/--view-bg-color
+   styling those now correctly pick up from the variables above. */
 columnview,
 columnview.view,
 listview {
@@ -198,21 +243,22 @@ columnview header {
   font-weight: bold;
   letter-spacing: 0.06em;
 }
-row {
+columnview row,
+listview row {
   transition: background-color 80ms linear;
 }
-row:hover {
+columnview row:hover,
+listview row:hover {
   background-color: @bg_2;
 }
-row:selected,
-columnview row:selected {
+columnview row:selected,
+listview row:selected {
   background-color: @green_bg;
   color: @fg;
 }
 
 .sidebar,
 .navigation-sidebar {
-  background-color: @bg_1;
   border-right: 1px solid @line;
 }
 
@@ -249,10 +295,13 @@ scrollbar slider:hover {
   background-color: @fg_muted;
 }
 
+/* Popover/menu background now comes from --popover-bg-color; the hard
+   1px edge and zero corner radius are this theme's own branding on top
+   of that (stock Adwaita would otherwise give popovers a soft shadow and
+   rounded corners derived from --popover-shade-color). */
 menu,
 popover.menu contents,
 popover contents {
-  background-color: @bg_3;
   border: 1px solid @line_2;
   border-radius: 0;
   box-shadow: none;

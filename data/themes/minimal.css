@@ -7,59 +7,119 @@
    brand". Optional (Settings > Appearance > Theme), never the default.
    ════════════════════════════════════════════════════════════ */
 
-@define-color bg       #1E1E1E;
-@define-color bg_1     #1A1A1A;
-@define-color bg_2     #242424;
-@define-color bg_3     #2A2A2A;
-@define-color line     #2C2C2C;
-@define-color line_2   #333333;
-@define-color fg       #E0E0E0;
-@define-color fg_sub   #A0A0A0;
-@define-color fg_muted #6E6E6E;
-@define-color accent   #8A8A8A;
-@define-color accent_bg #2E2E2E;
+@define-color bg            #1E1E1E;
+@define-color bg_1          #1A1A1A;
+@define-color bg_2          #242424;
+@define-color bg_3          #2A2A2A;
+@define-color line          #2C2C2C;
+@define-color line_2        #333333;
+@define-color fg            #E0E0E0;
+@define-color fg_sub        #A0A0A0;
+@define-color fg_muted      #6E6E6E;
+@define-color accent        #8A8A8A;
+@define-color accent_bg     #2E2E2E;
+@define-color destructive     #C4635C;
+@define-color destructive_bg  #3A2422;
+@define-color warning         #D8A657;
+@define-color warning_bg      #332A18;
+@define-color success         #7FB88F;
+@define-color success_bg      #22301F;
 
-@define-color window_bg_color @bg;
-@define-color window_fg_color @fg;
-@define-color view_bg_color @bg_2;
-@define-color view_fg_color @fg;
-@define-color headerbar_bg_color @bg_1;
-@define-color headerbar_fg_color @fg;
-@define-color headerbar_border_color @line;
-@define-color sidebar_bg_color @bg_1;
-@define-color sidebar_fg_color @fg_sub;
-@define-color popover_bg_color @bg_3;
-@define-color popover_fg_color @fg;
-@define-color card_bg_color @bg_1;
-@define-color card_fg_color @fg;
-@define-color accent_color @accent;
-@define-color accent_bg_color @accent_bg;
-@define-color accent_fg_color @fg;
-@define-color borders @line;
+/* libadwaita 1.6+ CSS variables - since the Adwaita stylesheet itself is
+   built on `var(--foo-color)`, THIS is what actually recolors the built-in
+   widgets (popovers, cards, dialogs, sidebars, toasts, preferences pages,
+   the secondary sidebar, ...) rather than just the handful of selectors
+   given explicit rules below. The @define-color names above stay in scope
+   for this file's own hand-written rules; these custom properties are the
+   separate, parallel system libadwaita's own stylesheet reads. */
+:root {
+  --accent-color: @accent;
+  --accent-bg-color: @accent_bg;
+  --accent-fg-color: @fg;
+  --destructive-color: @destructive;
+  --destructive-bg-color: @destructive_bg;
+  --destructive-fg-color: @fg;
+  --success-color: @success;
+  --success-bg-color: @success_bg;
+  --success-fg-color: @fg;
+  --warning-color: @warning;
+  --warning-bg-color: @warning_bg;
+  --warning-fg-color: @fg;
+  --error-color: @destructive;
+  --error-bg-color: @destructive_bg;
+  --error-fg-color: @fg;
 
-window,
-.background {
-  background-color: @bg;
-  color: @fg;
+  --window-bg-color: @bg;
+  --window-fg-color: @fg;
+  --window-radius: 8px;
+  --border-color: @line;
+
+  --view-bg-color: @bg_2;
+  --view-fg-color: @fg;
+
+  --headerbar-bg-color: @bg_1;
+  --headerbar-fg-color: @fg;
+  --headerbar-border-color: @line;
+  --headerbar-backdrop-color: @bg_1;
+  --headerbar-shade-color: rgba(0, 0, 0, 0.28);
+  --headerbar-darker-shade-color: rgba(0, 0, 0, 0.4);
+
+  --sidebar-bg-color: @bg_1;
+  --sidebar-fg-color: @fg_sub;
+  --sidebar-backdrop-color: @bg_1;
+  --sidebar-border-color: @line;
+  --sidebar-shade-color: rgba(0, 0, 0, 0.28);
+
+  --secondary-sidebar-bg-color: @bg_1;
+  --secondary-sidebar-fg-color: @fg_sub;
+  --secondary-sidebar-backdrop-color: @bg_1;
+  --secondary-sidebar-border-color: @line;
+  --secondary-sidebar-shade-color: rgba(0, 0, 0, 0.28);
+
+  --card-bg-color: @bg_1;
+  --card-fg-color: @fg;
+  --card-shade-color: rgba(0, 0, 0, 0.28);
+
+  --dialog-bg-color: @bg_1;
+  --dialog-fg-color: @fg;
+
+  --popover-bg-color: @bg_3;
+  --popover-fg-color: @fg;
+  --popover-shade-color: rgba(0, 0, 0, 0.28);
+
+  --overview-bg-color: @bg_1;
+  --overview-fg-color: @fg;
+
+  --thumbnail-bg-color: @bg_3;
+  --thumbnail-fg-color: @fg;
+
+  --shade-color: rgba(0, 0, 0, 0.28);
+  --scrollbar-outline-color: rgba(0, 0, 0, 0.4);
 }
 
 headerbar {
-  background-color: @bg_1;
-  color: @fg;
-  border-bottom: 1px solid @line;
+  /* background/fg/border now come from --headerbar-*-color above. */
   box-shadow: none;
 }
 
-button {
+/* Bordered branding applies to ordinary push buttons only - `.flat`,
+   `.circular` and `.image-button` (GTK's own class for an icon-only
+   button, applied automatically to e.g. the header bar's hamburger menu
+   and the back/forward/up toolbar buttons) and `.osd` buttons must stay
+   borderless, or every icon and header bar button in the app grows an
+   unwanted box. `.suggested-action` repeats the same exclusions plus its
+   own class so it stays MORE specific than this rule despite also
+   matching it (it's an ordinary, non-flat, non-image button too). */
+button:not(.flat):not(.circular):not(.image-button):not(.osd) {
   border-radius: 6px;
   border: 1px solid @line;
   background-color: transparent;
   transition: background-color 120ms ease;
 }
-button:hover {
+button:not(.flat):not(.circular):not(.image-button):not(.osd):hover {
   background-color: alpha(#ffffff, 0.06);
 }
-button.suggested-action {
+button.suggested-action:not(.flat):not(.circular):not(.image-button):not(.osd) {
   background-color: @accent_bg;
   color: @fg;
   border-color: @line_2;
@@ -121,19 +181,27 @@ switch:checked slider {
   background-color: @fg;
 }
 
-row {
+/* Row hover/selection branding is scoped to the actual file browser
+   (columnview in list mode, listview backing it) - a bare `row` selector
+   would also repaint every `list.boxed-list > row` (adw::ActionRow rows
+   used throughout the dialogs: settings, bulk rename, recent files,
+   connect-to-server, ...), fighting the --card-bg-color/--view-bg-color
+   styling those now correctly pick up from the variables above. */
+columnview row,
+listview row {
   transition: background-color 120ms ease;
 }
-row:hover {
+columnview row:hover,
+listview row:hover {
   background-color: alpha(#ffffff, 0.04);
 }
-row:selected {
+columnview row:selected,
+listview row:selected {
   background-color: alpha(#ffffff, 0.09);
 }
 
 .sidebar,
 .navigation-sidebar {
-  background-color: @bg_1;
   border-right: 1px solid @line;
 }
 

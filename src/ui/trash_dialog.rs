@@ -30,7 +30,17 @@ fn format_deleted_time(item: &trash::TrashItem) -> Option<String> {
 /// refetched from the real trash state rather than hand-patched - simpler
 /// to reason about, and correct even if something else (another app)
 /// changed the trash in the meantime.
-fn refresh_trash(list_box: gtk::ListBox, empty_label: gtk::Label, header_bar: adw::HeaderBar) {
+///
+/// `state` is threaded through purely to report per-action failures via
+/// `AppState::show_toast` - the same mechanism every other async command in
+/// this app (rename, move, extract, ...) uses to surface an error, rather
+/// than each dialog inventing its own `ToastOverlay`.
+fn refresh_trash(
+    list_box: gtk::ListBox,
+    empty_label: gtk::Label,
+    header_bar: adw::HeaderBar,
+    state: AppState,
+) {
     let (sender, receiver) = async_channel::unbounded::<Result<Vec<trash::TrashItem>, String>>();
     crate::core::runtime::RUNTIME.spawn(async move {
         let result = crate::core::file_ops::list_trash()
@@ -77,8 +87,9 @@ fn refresh_trash(list_box: gtk::ListBox, empty_label: gtk::Label, header_bar: ad
                 }
                 None => item.original_path().display().to_string(),
             };
+            let item_name = item.name.to_string_lossy().into_owned();
             let row = adw::ActionRow::builder()
-                .title(item.name.to_string_lossy().into_owned())
+                .title(item_name.clone())
                 .subtitle(subtitle)
                 .build();
 
@@ -89,9 +100,11 @@ fn refresh_trash(list_box: gtk::ListBox, empty_label: gtk::Label, header_bar: ad
                 .css_classes(vec!["flat".to_string()])
                 .build();
             let item_for_delete = item.clone();
+            let name_for_delete = item_name.clone();
             let list_box_for_delete = list_box.clone();
             let empty_label_for_delete = empty_label.clone();
             let header_bar_for_delete = header_bar.clone();
+            let state_for_delete = state.clone();
             delete_button.connect_clicked(move |button| {
                 button.set_sensitive(false);
                 let (sender, receiver) = async_channel::unbounded::<Result<(), String>>();
@@ -105,9 +118,24 @@ fn refresh_trash(list_box: gtk::ListBox, empty_label: gtk::Label, header_bar: ad
                 let list_box = list_box_for_delete.clone();
                 let empty_label = empty_label_for_delete.clone();
                 let header_bar = header_bar_for_delete.clone();
+                let state = state_for_delete.clone();
+                let name = name_for_delete.clone();
+                let button = button.clone();
                 glib::MainContext::default().spawn_local(async move {
-                    if let Ok(Ok(())) = receiver.recv().await {
-                        refresh_trash(list_box, empty_label, header_bar);
+                    match receiver.recv().await {
+                        Ok(Ok(())) => refresh_trash(list_box, empty_label, header_bar, state),
+                        Ok(Err(err)) => {
+                            button.set_sensitive(true);
+                            state.show_toast(&format!(
+                                "Couldn't delete \u{201c}{name}\u{201d}: {err}"
+                            ));
+                        }
+                        Err(_) => {
+                            button.set_sensitive(true);
+                            state.show_toast(&format!(
+                                "Couldn't delete \u{201c}{name}\u{201d}: the operation did not complete"
+                            ));
+                        }
                     }
                 });
             });
@@ -121,6 +149,8 @@ fn refresh_trash(list_box: gtk::ListBox, empty_label: gtk::Label, header_bar: ad
             let list_box_for_restore = list_box.clone();
             let empty_label_for_restore = empty_label.clone();
             let header_bar_for_restore = header_bar.clone();
+            let state_for_restore = state.clone();
+            let name_for_restore = item_name.clone();
             restore_button.connect_clicked(move |button| {
                 button.set_sensitive(false);
                 let (sender, receiver) = async_channel::unbounded::<Result<(), String>>();
@@ -134,9 +164,24 @@ fn refresh_trash(list_box: gtk::ListBox, empty_label: gtk::Label, header_bar: ad
                 let list_box = list_box_for_restore.clone();
                 let empty_label = empty_label_for_restore.clone();
                 let header_bar = header_bar_for_restore.clone();
+                let state = state_for_restore.clone();
+                let name = name_for_restore.clone();
+                let button = button.clone();
                 glib::MainContext::default().spawn_local(async move {
-                    if let Ok(Ok(())) = receiver.recv().await {
-                        refresh_trash(list_box, empty_label, header_bar);
+                    match receiver.recv().await {
+                        Ok(Ok(())) => refresh_trash(list_box, empty_label, header_bar, state),
+                        Ok(Err(err)) => {
+                            button.set_sensitive(true);
+                            state.show_toast(&format!(
+                                "Couldn't restore \u{201c}{name}\u{201d}: {err}"
+                            ));
+                        }
+                        Err(_) => {
+                            button.set_sensitive(true);
+                            state.show_toast(&format!(
+                                "Couldn't restore \u{201c}{name}\u{201d}: the operation did not complete"
+                            ));
+                        }
                     }
                 });
             });
@@ -221,13 +266,20 @@ pub fn show_trash(parent: Option<&gtk::Window>, state: AppState) {
     });
     window.add_controller(key_controller);
 
-    refresh_trash(list_box.clone(), empty_label.clone(), header_bar.clone());
+    refresh_trash(
+        list_box.clone(),
+        empty_label.clone(),
+        header_bar.clone(),
+        state.clone(),
+    );
 
-    empty_trash_button.connect_clicked(move |_| {
+    empty_trash_button.connect_clicked(move |button| {
         let window_for_confirm = state.window();
         let list_box = list_box.clone();
         let empty_label = empty_label.clone();
         let header_bar = header_bar.clone();
+        let state_for_confirm = state.clone();
+        let button = button.clone();
         crate::ui::dialogs::confirm(
             window_for_confirm.as_ref(),
             "Empty Trash?",
@@ -235,6 +287,7 @@ pub fn show_trash(parent: Option<&gtk::Window>, state: AppState) {
             "Empty Trash",
             true,
             move || {
+                button.set_sensitive(false);
                 let (sender, receiver) = async_channel::unbounded::<Result<usize, String>>();
                 crate::core::runtime::RUNTIME.spawn(async move {
                     let result = crate::core::file_ops::empty_trash()
@@ -245,9 +298,23 @@ pub fn show_trash(parent: Option<&gtk::Window>, state: AppState) {
                 let list_box = list_box.clone();
                 let empty_label = empty_label.clone();
                 let header_bar = header_bar.clone();
+                let state = state_for_confirm.clone();
+                let button = button.clone();
                 glib::MainContext::default().spawn_local(async move {
-                    if let Ok(Ok(_count)) = receiver.recv().await {
-                        refresh_trash(list_box, empty_label, header_bar);
+                    match receiver.recv().await {
+                        Ok(Ok(_count)) => {
+                            button.set_sensitive(true);
+                            refresh_trash(list_box, empty_label, header_bar, state);
+                        }
+                        Ok(Err(err)) => {
+                            button.set_sensitive(true);
+                            state.show_toast(&format!("Couldn't empty trash: {err}"));
+                        }
+                        Err(_) => {
+                            button.set_sensitive(true);
+                            state
+                                .show_toast("Couldn't empty trash: the operation did not complete");
+                        }
                     }
                 });
             },

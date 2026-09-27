@@ -126,6 +126,14 @@ struct AppStateInner {
     forward_button: gtk::Button,
     up_button: gtk::Button,
     address_entry: gtk::Entry,
+    // The directory the address bar text was last synced to. `reload()`
+    // uses this (not `address_entry.has_focus()` - a GTK4 gtk::Entry
+    // delegates keyboard focus to its internal GtkText child, so
+    // `has_focus()` is false the whole time the user is actually typing)
+    // to tell a real navigation (which must resync the bar) apart from a
+    // same-directory watcher-triggered reload (which must not clobber
+    // whatever the user is mid-typing).
+    address_bar_dir: RefCell<Option<PathBuf>>,
     status_label: gtk::Label,
     clipboard: RefCell<Option<(Vec<PathBuf>, ClipboardMode)>>,
     window: RefCell<Option<gtk::Window>>,
@@ -274,6 +282,7 @@ impl AppState {
             forward_button,
             up_button,
             address_entry,
+            address_bar_dir: RefCell::new(None),
             status_label,
             clipboard: RefCell::new(None),
             window: RefCell::new(None),
@@ -2090,7 +2099,28 @@ impl AppState {
 
     fn reload(&self) {
         let dir = self.0.current_dir.borrow().clone();
-        self.0.address_entry.set_text(&dir.display().to_string());
+        // `reload` runs on *every* watcher-triggered refresh (every
+        // `watcher_debounce_ms`, on any fs event in the watched dir) as well
+        // as on real navigation, so it can't just always resync the address
+        // bar - that would wipe out whatever the user is mid-typing there.
+        // A focus check doesn't work as the guard: a GTK4 gtk::Entry
+        // delegates keyboard focus to its internal GtkText child, so
+        // `address_entry.has_focus()` is false the whole time the user is
+        // actually typing. Instead we track the directory the address bar
+        // was last synced to (`address_bar_dir`): real navigation always
+        // changes `current_dir`, so it always updates both the bar and this
+        // field together; a same-directory watcher reload sees the field
+        // already matching `dir` and leaves the entry alone, so it never
+        // clobbers an in-progress edit. The text-equality check on top
+        // avoids resetting the entry's cursor/selection (`set_text` does
+        // that unconditionally) on a redundant sync.
+        if self.0.address_bar_dir.borrow().as_deref() != Some(dir.as_path()) {
+            let dir_text = dir.display().to_string();
+            if self.0.address_entry.text() != dir_text {
+                self.0.address_entry.set_text(&dir_text);
+            }
+            *self.0.address_bar_dir.borrow_mut() = Some(dir.clone());
+        }
         self.0
             .back_button
             .set_sensitive(!self.0.back_stack.borrow().is_empty());
@@ -2161,6 +2191,25 @@ impl AppState {
                     && state.0.last_group_by.get() == group_by
                     && state.0.last_compact_view.get() == compact_view;
 
+                // A watcher-triggered reload of the *same* directory used to
+                // silently drop the multi-selection: `store.remove_all()` +
+                // `extend_from_slice()` below always produces a fresh,
+                // unselected model, even when the fs event that triggered
+                // this reload had nothing to do with the selected rows.
+                // Snapshot the selected *paths* (not indices) here, before
+                // the store is touched, so they can be restored by identity
+                // afterwards - sort/insertion order into the store isn't
+                // guaranteed stable across a rescan, so matching by index
+                // would restore the wrong rows. Only for `!is_new_dir`: an
+                // actual navigation to a different directory should
+                // legitimately start with nothing selected.
+                let selection_to_restore: Option<std::collections::HashSet<PathBuf>> =
+                    if !is_new_dir {
+                        Some(state.selected_paths().into_iter().collect())
+                    } else {
+                        None
+                    };
+
                 if !unchanged {
                     // Plugin column values are cached per (column_id, path) -
                     // see `PluginRegistry::column_value`'s doc comment. Real
@@ -2191,6 +2240,28 @@ impl AppState {
                         .collect();
                     state.0.store.remove_all();
                     state.0.store.extend_from_slice(&objects);
+
+                    // Restore whatever was selected before this reload wiped
+                    // the store, matching by path rather than the index it
+                    // used to live at (see the `selection_to_restore` doc
+                    // comment above). `select_item(pos, false)` - not
+                    // unselecting the rest - so each match accumulates onto
+                    // the same multi-selection instead of clobbering the
+                    // previous one.
+                    if let Some(paths) = &selection_to_restore
+                        && !paths.is_empty()
+                    {
+                        let model = &state.0.selection_model;
+                        for i in 0..model.n_items() {
+                            if let Some(obj) = model.item(i)
+                                && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
+                                && paths.contains(&boxed.borrow::<FileEntry>().path)
+                            {
+                                model.select_item(i, false);
+                            }
+                        }
+                    }
+
                     *state.0.last_entries.borrow_mut() = entries.clone();
                     state.0.last_group_by.set(group_by);
                     state.0.last_compact_view.set(compact_view);

@@ -376,7 +376,13 @@ pub fn edit_theme(
             } else {
                 c.custom_themes.push(theme);
             }
-            c.settings.theme = Some(format!("custom:{id}"));
+            // A brand-new theme is applied straight away, but editing a saved
+            // theme that isn't the active one must not silently switch the
+            // whole app over to it.
+            let theme_key = format!("custom:{id}");
+            if existing_id.is_none() || c.settings.theme.as_deref() == Some(theme_key.as_str()) {
+                c.settings.theme = Some(theme_key);
+            }
         });
         crate::ui::theme::apply_theme(
             config_save.snapshot().settings.theme.as_deref(),

@@ -510,13 +510,19 @@ argument CLI, akcje GTK (`gio::SimpleAction`) i API pluginów Lua.
 
 ### 6.1 CLI / punkt wejścia (`src/main.rs`)
 ```
-loom [ŚCIEŻKA]
+loom [OPCJE] [ŚCIEŻKA]
 ```
-Jedyny opcjonalny argument pozycyjny — katalog startowy (domyślnie: katalog
-domowy użytkownika przez `directories::BaseDirs`). `main()` woła
-`app.run_with_args(&[])`, więc GApplication nie próbuje samo interpretować
-argv — parsowanie robione ręcznie przez `std::env::args()`. Zmienna
-środowiskowa `RUST_LOG` steruje poziomem logów (`tracing_subscriber`).
+Opcjonalny argument pozycyjny — katalog startowy (domyślnie: katalog domowy
+użytkownika przez `directories::BaseDirs`). `resolve_dir_arg` rozwija
+wiodący `~` (nie każdy launcher, np. `Exec=` w `.desktop`, robi to za nas),
+rozwiązuje ścieżki względne względem `cwd` procesu, a jeśli argument wskazuje
+plik zamiast katalogu — otwiera jego katalog nadrzędny zamiast się wywalać.
+Ścieżka, która nie istnieje, kończy się ostrzeżeniem na stderr i powrotem do
+`$HOME`, zamiast po cichu przekazać `AppState` katalog, którego `reload()`
+nie umie odczytać. `main()` woła `app.run_with_args(&[])`, więc GApplication
+nie próbuje samo interpretować argv — parsowanie robione ręcznie przez
+`std::env::args()` (`parse_start_dir`). Zmienna środowiskowa `RUST_LOG`
+steruje poziomem logów (`tracing_subscriber`).
 
 ### 6.2 Akcje GTK (skonsolidowana lista z `src/ui/window.rs`)
 
@@ -668,7 +674,19 @@ domyślnych. To świadomy, wielokrotnie powtarzany wzorzec w tym pliku.
   (włącznie z systemem pluginów) byłoby ciche.
 
 ### 7.4 Flagi CLI
-Brak flag — jedyny argument to opcjonalna ścieżka startowa (sekcja 6.1).
+Poza opcjonalną ścieżką startową (sekcja 6.1), QoL-owe skróty do katalogów
+aplikacji (każdy tworzy katalog przez `create_dir_all`, jeśli jeszcze nie
+istnieje — przydatne np. przy pierwszym `--plugins-dir`, zanim
+`PluginManager::load_all` sam go utworzy):
+- `--plugins-dir` — `~/.config/Loom/plugins` (`core::config::plugins_dir`)
+- `--config-dir` — `~/.config/Loom` (`core::config::config_dir`)
+- `--data-dir` — katalog danych `FolderDb`/`IndexDb` (`core::config::data_dir`)
+- `--cache-dir` — katalog cache `PathIndexDb` (`core::config::cache_dir`)
+- `-h`/`--help`, `-V`/`--version` — standardowe, kończą proces przed
+  utworzeniem `adw::Application`.
+
+Jeśli podano kilka flag/ścieżkę pozycyjną naraz, wygrywa ostatnia — bez
+błędu o konflikcie.
 
 ---
 

@@ -2,6 +2,63 @@ use gio::prelude::*;
 use gtk::prelude::*;
 use libadwaita as adw;
 
+/// True if the window's currently focused widget is (or is nested inside)
+/// a `GtkEditable` implementor (`gtk::Entry`/`gtk::SearchEntry`/
+/// `gtk::PasswordEntry`/`gtk::SpinButton`, all backed by an internal
+/// `gtk::Text`). GTK4 dispatches application-level accelerators in the
+/// *capture* phase, before the focused widget's own key controllers ever
+/// run - so a `win.*` accelerator bound to a key that also has native
+/// meaning inside a text entry (Ctrl+C/X/V, Ctrl+A, Ctrl+Z/Shift+Z,
+/// Delete/Shift+Delete) would otherwise steal that key from whatever the
+/// user is typing. Every accelerator handler that targets the file view's
+/// selection or the current directory must check this first.
+fn text_input_has_focus(window: &adw::ApplicationWindow) -> bool {
+    let mut widget = gtk::prelude::RootExt::focus(window);
+    while let Some(w) = widget {
+        if w.is::<gtk::Editable>() {
+            return true;
+        }
+        widget = w.parent();
+    }
+    false
+}
+
+/// Forwards one of `GtkText`'s own installed widget actions
+/// (`clipboard.copy`/`clipboard.cut`/`clipboard.paste`/
+/// `selection.select-all`/`text.undo`/`text.redo`) to whatever editable
+/// currently has focus, so guarding a `win.*` handler with
+/// `text_input_has_focus` doesn't silently swallow the key - the key still
+/// needs to reach the entry and do what it natively does there.
+fn forward_to_focused_editable(window: &adw::ApplicationWindow, action_name: &str) {
+    if let Some(widget) = gtk::prelude::RootExt::focus(window) {
+        let _ = widget.activate_action(action_name, None);
+    }
+}
+
+/// Deletes one character around the cursor of whatever editable currently
+/// has focus - forwarding for Delete/Shift+Delete, which (unlike
+/// copy/cut/paste/undo/redo/select-all above) `GtkText` does not expose as
+/// a named widget action; `GtkEditable`'s own selection/position/delete
+/// methods are the only way to reproduce native forward-delete behavior.
+fn forward_delete_to_focused_editable(window: &adw::ApplicationWindow, forward: bool) {
+    let Some(widget) = gtk::prelude::RootExt::focus(window) else {
+        return;
+    };
+    let Ok(editable) = widget.downcast::<gtk::Editable>() else {
+        return;
+    };
+    if editable.selection_bounds().is_some() {
+        editable.delete_selection();
+        return;
+    }
+    let pos = editable.position();
+    if forward {
+        editable.delete_text(pos, pos + 1);
+    } else if pos > 0 {
+        editable.delete_text(pos - 1, pos);
+    }
+}
+
 /// Builds the window shell: an `adw::TabView`/`adw::TabBar` holding one or
 /// more tabs, each an independent `build_tab` instance (own toolbar,
 /// sidebar, file view, `AppState` - see that function's doc comment for
@@ -326,8 +383,42 @@ fn build_tab(
 
     let state_address = state.clone();
     address_entry.connect_activate(move |entry| {
-        state_address.navigate_to(std::path::PathBuf::from(entry.text().as_str()));
+        let typed = entry.text();
+        let expanded = crate::core::paths::expand_tilde(typed.trim());
+        let target = if expanded.is_absolute() {
+            expanded
+        } else {
+            state_address.current_dir().join(expanded)
+        };
+        if target.is_file() {
+            state_address.navigate_and_select(target);
+        } else {
+            state_address.navigate_to(target);
+        }
     });
+
+    // Escape restores the address bar to the current directory and hands
+    // keyboard focus back to whichever file view is visible, discarding
+    // whatever was typed - same "cancel this edit" idiom as `quick_open`'s
+    // window-level Escape handler, just scoped to this one entry instead of
+    // a whole window.
+    let state_escape = state.clone();
+    let address_entry_escape = address_entry.clone();
+    let view_stack_escape = view_stack.clone();
+    let address_escape_controller = gtk::EventControllerKey::new();
+    address_escape_controller.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk::gdk::Key::Escape {
+            let dir_text = state_escape.current_dir().display().to_string();
+            address_entry_escape.set_text(&dir_text);
+            if let Some(child) = view_stack_escape.visible_child() {
+                child.grab_focus();
+            }
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    address_entry.add_controller(address_escape_controller);
 
     let (preview_widget, preview_controller) = crate::ui::preview_pane::build_preview_pane();
     let preview_controller = std::rc::Rc::new(preview_controller);
@@ -421,14 +512,22 @@ fn build_tab(
 
     let new_folder_action = gio::SimpleAction::new("new-folder", None);
     let state_new_folder = state.clone();
+    let window_new_folder = window.clone();
     new_folder_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_new_folder) {
+            return;
+        }
         state_new_folder.create_new_folder();
     });
     action_group.add_action(&new_folder_action);
 
     let rename_action = gio::SimpleAction::new("rename", None);
     let state_rename = state.clone();
+    let window_rename = window.clone();
     rename_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_rename) {
+            return;
+        }
         state_rename.rename_selected();
     });
     action_group.add_action(&rename_action);
@@ -437,6 +536,9 @@ fn build_tab(
     let state_bulk_rename = state.clone();
     let window_bulk_rename = window.clone();
     bulk_rename_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_bulk_rename) {
+            return;
+        }
         crate::ui::bulk_rename_dialog::show_bulk_rename(
             Some(&window_bulk_rename.clone().upcast::<gtk::Window>()),
             state_bulk_rename.clone(),
@@ -446,35 +548,60 @@ fn build_tab(
 
     let delete_action = gio::SimpleAction::new("delete", None);
     let state_delete = state.clone();
+    let window_delete = window.clone();
     delete_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_delete) {
+            forward_delete_to_focused_editable(&window_delete, true);
+            return;
+        }
         state_delete.delete_selected(false);
     });
     action_group.add_action(&delete_action);
 
     let delete_permanent_action = gio::SimpleAction::new("delete-permanent", None);
     let state_delete_permanent = state.clone();
+    let window_delete_permanent = window.clone();
     delete_permanent_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_delete_permanent) {
+            forward_delete_to_focused_editable(&window_delete_permanent, true);
+            return;
+        }
         state_delete_permanent.delete_selected(true);
     });
     action_group.add_action(&delete_permanent_action);
 
     let copy_action = gio::SimpleAction::new("copy", None);
     let state_copy = state.clone();
+    let window_copy = window.clone();
     copy_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_copy) {
+            forward_to_focused_editable(&window_copy, "clipboard.copy");
+            return;
+        }
         state_copy.set_clipboard(crate::core::app_state::ClipboardMode::Copy);
     });
     action_group.add_action(&copy_action);
 
     let cut_action = gio::SimpleAction::new("cut", None);
     let state_cut = state.clone();
+    let window_cut = window.clone();
     cut_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_cut) {
+            forward_to_focused_editable(&window_cut, "clipboard.cut");
+            return;
+        }
         state_cut.set_clipboard(crate::core::app_state::ClipboardMode::Cut);
     });
     action_group.add_action(&cut_action);
 
     let paste_action = gio::SimpleAction::new("paste", None);
     let state_paste = state.clone();
+    let window_paste = window.clone();
     paste_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_paste) {
+            forward_to_focused_editable(&window_paste, "clipboard.paste");
+            return;
+        }
         state_paste.paste();
     });
     action_group.add_action(&paste_action);
@@ -482,7 +609,12 @@ fn build_tab(
     let undo_action = gio::SimpleAction::new("undo", None);
     undo_action.set_enabled(false);
     let state_undo = state.clone();
+    let window_undo = window.clone();
     undo_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_undo) {
+            forward_to_focused_editable(&window_undo, "text.undo");
+            return;
+        }
         state_undo.undo();
     });
     action_group.add_action(&undo_action);
@@ -490,21 +622,35 @@ fn build_tab(
     let redo_action = gio::SimpleAction::new("redo", None);
     redo_action.set_enabled(false);
     let state_redo = state.clone();
+    let window_redo = window.clone();
     redo_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_redo) {
+            forward_to_focused_editable(&window_redo, "text.redo");
+            return;
+        }
         state_redo.redo();
     });
     action_group.add_action(&redo_action);
 
     let select_all_action = gio::SimpleAction::new("select-all", None);
     let selection_model_select_all = selection_model.clone();
+    let window_select_all = window.clone();
     select_all_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_select_all) {
+            forward_to_focused_editable(&window_select_all, "selection.select-all");
+            return;
+        }
         selection_model_select_all.select_all();
     });
     action_group.add_action(&select_all_action);
 
     let clear_selection_action = gio::SimpleAction::new("clear-selection", None);
     let selection_model_clear = selection_model.clone();
+    let window_clear_selection = window.clone();
     clear_selection_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_clear_selection) {
+            return;
+        }
         selection_model_clear.unselect_all();
     });
     action_group.add_action(&clear_selection_action);
@@ -552,6 +698,9 @@ fn build_tab(
     let state_properties = state.clone();
     let window_properties = window.clone();
     properties_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_properties) {
+            return;
+        }
         let paths = state_properties.selected_paths();
         let entry = if paths.len() == 1 {
             entry_from_path(&paths[0])
@@ -569,7 +718,11 @@ fn build_tab(
 
     let add_bookmark_action = gio::SimpleAction::new("add-bookmark", None);
     let state_add_bookmark = state.clone();
+    let window_add_bookmark = window.clone();
     add_bookmark_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_add_bookmark) {
+            return;
+        }
         let dir = state_add_bookmark.current_dir();
         let name = dir
             .file_name()
