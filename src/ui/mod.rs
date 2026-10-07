@@ -14,6 +14,7 @@ pub mod quick_open;
 pub mod recent_dialog;
 pub mod rename_drive_dialog;
 pub mod settings_dialog;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod theme;
 pub mod theme_dialog;

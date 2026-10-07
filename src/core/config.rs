@@ -119,6 +119,56 @@ pub struct Settings {
     pub index_max_config_files: usize,
     #[serde(default = "default_index_max_config_total_bytes")]
     pub index_max_config_total_bytes: u64,
+    // View toggles, all global (not per-folder) like `compact_view`. Each
+    // is newer than the config format, so `#[serde(default...)]` is
+    // load-bearing for the same reason as every field above.
+    //
+    // Dotfiles hidden by default, matching Nautilus/Thunar.
+    #[serde(default)]
+    pub show_hidden: bool,
+    // Directories sorted before files. A *named* default (true): an old
+    // config.json must keep today's behavior, not silently flip it.
+    #[serde(default = "default_folders_first")]
+    pub folders_first: bool,
+    // Zoom step for icon/thumbnail size; 0 = normal. Clamped to
+    // `ZOOM_MIN..=ZOOM_MAX` by `AppState::set_zoom_level`.
+    #[serde(default)]
+    pub zoom_level: i32,
+    // Terminal for "Open Terminal Here": a program name/path, optionally
+    // followed by fixed arguments, split on whitespace into argv and run
+    // with the directory as working dir (no shell, so no quoting). `None`
+    // auto-detects - see `core::terminal`. Newer than the config format, so
+    // `#[serde(default)]` is load-bearing.
+    #[serde(default)]
+    pub terminal_command: Option<String>,
+    // Window geometry, saved on close-request. 0 = never saved (use the
+    // built-in default size). All newer than the config format, so
+    // `#[serde(default)]` is load-bearing.
+    #[serde(default)]
+    pub window_width: i32,
+    #[serde(default)]
+    pub window_height: i32,
+    #[serde(default)]
+    pub window_maximized: bool,
+    // Reopen last session's tabs at startup (unless a CLI path was given).
+    // A *named* default (true) so an old config.json gets the feature on.
+    #[serde(default = "default_restore_session")]
+    pub restore_session: bool,
+    #[serde(default)]
+    pub session_tabs: Vec<PathBuf>,
+    #[serde(default)]
+    pub session_active_tab: usize,
+}
+
+fn default_restore_session() -> bool {
+    true
+}
+
+pub const ZOOM_MIN: i32 = -2;
+pub const ZOOM_MAX: i32 = 3;
+
+fn default_folders_first() -> bool {
+    true
 }
 
 fn default_index_exclude_names() -> Vec<String> {
@@ -178,6 +228,16 @@ impl Default for Settings {
             index_max_paths: default_index_max_paths(),
             index_max_config_files: default_index_max_config_files(),
             index_max_config_total_bytes: default_index_max_config_total_bytes(),
+            show_hidden: false,
+            folders_first: true,
+            zoom_level: 0,
+            terminal_command: None,
+            window_width: 0,
+            window_height: 0,
+            window_maximized: false,
+            restore_session: true,
+            session_tabs: Vec::new(),
+            session_active_tab: 0,
         }
     }
 }
@@ -366,5 +426,25 @@ impl ConfigStore {
                 e
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod view_setting_tests {
+    use super::*;
+
+    /// A config.json written before the view toggles existed must still
+    /// parse, with `folders_first` keeping its historical `true`.
+    #[test]
+    fn config_without_view_settings_gets_their_defaults() {
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        let map = value.as_object_mut().unwrap();
+        for key in ["show_hidden", "folders_first", "zoom_level"] {
+            map.remove(key);
+        }
+        let settings: Settings = serde_json::from_value(value).unwrap();
+        assert!(!settings.show_hidden);
+        assert!(settings.folders_first);
+        assert_eq!(settings.zoom_level, 0);
     }
 }

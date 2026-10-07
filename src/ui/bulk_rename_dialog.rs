@@ -1,7 +1,9 @@
 //! Bulk rename tool - Thunar's signature feature. Renames every currently
 //! selected file/folder in one operation, with a live preview and two
-//! modes: literal find & replace across the full name, or sequential
-//! numbering with a `{n}` placeholder. Renames execute as a single
+//! modes: find & replace (literal or regex with `$1` captures) across the
+//! full name, or sequential numbering with a `{n}` placeholder. Both modes
+//! share a case transform (stem only) and optional prefix/suffix. Renames
+//! execute as a single
 //! undoable batch via `AppState::bulk_rename` / `UndoOp::Batch`.
 
 use std::cell::RefCell;
@@ -12,12 +14,14 @@ use gtk::prelude::*;
 use libadwaita as adw;
 
 use crate::core::app_state::AppState;
+use crate::core::rename_name::{self, CaseTransform};
 
 #[derive(Clone)]
 enum RenameMode {
     FindReplace {
         find: String,
         replace: String,
+        use_regex: bool,
     },
     Numbering {
         pattern: String,
@@ -26,10 +30,23 @@ enum RenameMode {
     },
 }
 
+/// Case/prefix/suffix options applied after the mode-specific rewrite.
+#[derive(Clone, Default)]
+struct NameOptions {
+    case: CaseTransform,
+    prefix: String,
+    suffix: String,
+}
+
 /// Computes each path's proposed new file name (not full path - the caller
 /// joins it back onto the parent dir before renaming). Pure function, no
-/// I/O, so the preview can recompute on every keystroke.
-fn compute_new_names(paths: &[PathBuf], mode: &RenameMode) -> Vec<String> {
+/// I/O, so the preview can recompute on every keystroke. `Err` is an
+/// invalid-regex message.
+fn compute_new_names(
+    paths: &[PathBuf],
+    mode: &RenameMode,
+    options: &NameOptions,
+) -> Result<Vec<String>, String> {
     paths
         .iter()
         .enumerate()
@@ -38,14 +55,12 @@ fn compute_new_names(paths: &[PathBuf], mode: &RenameMode) -> Vec<String> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            match mode {
-                RenameMode::FindReplace { find, replace } => {
-                    if find.is_empty() {
-                        old_name
-                    } else {
-                        old_name.replace(find.as_str(), replace.as_str())
-                    }
-                }
+            let renamed = match mode {
+                RenameMode::FindReplace {
+                    find,
+                    replace,
+                    use_regex,
+                } => rename_name::find_replace(&old_name, find, replace, *use_regex)?,
                 RenameMode::Numbering {
                     pattern,
                     start,
@@ -66,6 +81,21 @@ fn compute_new_names(paths: &[PathBuf], mode: &RenameMode) -> Vec<String> {
                         _ => stem_pattern,
                     }
                 }
+            };
+            // Leave untouched names alone so "(unchanged)" still shows when
+            // every option is at its default.
+            if options.case == CaseTransform::Keep
+                && options.prefix.is_empty()
+                && options.suffix.is_empty()
+            {
+                Ok(renamed)
+            } else {
+                Ok(rename_name::decorate(
+                    &renamed,
+                    options.case,
+                    &options.prefix,
+                    &options.suffix,
+                ))
             }
         })
         .collect()
@@ -154,8 +184,13 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
         .margin_end(8)
         .margin_top(8)
         .build();
+    let regex_check = gtk::CheckButton::with_label("Regex");
+    regex_check.set_tooltip_text(Some(
+        "Regular expression; use $1 in the replacement for captures",
+    ));
     find_replace_box.append(&find_entry);
     find_replace_box.append(&replace_entry);
+    find_replace_box.append(&regex_check);
 
     // --- Numbering controls ---
     let pattern_entry = gtk::Entry::builder()
@@ -180,6 +215,28 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
     numbering_box.append(&gtk::Label::new(Some("Digits:")));
     numbering_box.append(&padding_spin);
     numbering_box.set_visible(false);
+
+    // --- Options shared by both modes ---
+    let case_dropdown =
+        gtk::DropDown::from_strings(&["Keep case", "lowercase", "UPPERCASE", "Title Case"]);
+    let prefix_entry = gtk::Entry::builder()
+        .placeholder_text("Prefix")
+        .hexpand(true)
+        .build();
+    let suffix_entry = gtk::Entry::builder()
+        .placeholder_text("Suffix (before extension)")
+        .hexpand(true)
+        .build();
+    let options_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(8)
+        .build();
+    options_box.append(&case_dropdown);
+    options_box.append(&prefix_entry);
+    options_box.append(&suffix_entry);
 
     {
         let find_replace_box = find_replace_box.clone();
@@ -226,6 +283,7 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
     content_box.append(&mode_dropdown);
     content_box.append(&find_replace_box);
     content_box.append(&numbering_box);
+    content_box.append(&options_box);
     content_box.append(&status_label);
     content_box.append(&scrolled);
     content_box.append(&rename_button);
@@ -245,8 +303,8 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
     toolbar_view.set_content(Some(&content_box));
 
     let window = adw::Window::builder()
-        .default_width(560)
-        .default_height(480)
+        .default_width(640)
+        .default_height(520)
         .modal(true)
         .content(&toolbar_view)
         .build();
@@ -277,6 +335,10 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
         let pattern_entry = pattern_entry.clone();
         let start_spin = start_spin.clone();
         let padding_spin = padding_spin.clone();
+        let regex_check = regex_check.clone();
+        let case_dropdown = case_dropdown.clone();
+        let prefix_entry = prefix_entry.clone();
+        let suffix_entry = suffix_entry.clone();
         let preview_listbox = preview_listbox.clone();
         let status_label = status_label.clone();
         let rename_button = rename_button.clone();
@@ -292,10 +354,32 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
                 RenameMode::FindReplace {
                     find: find_entry.text().to_string(),
                     replace: replace_entry.text().to_string(),
+                    use_regex: regex_check.is_active(),
                 }
             };
+            let options = NameOptions {
+                case: match case_dropdown.selected() {
+                    1 => CaseTransform::Lower,
+                    2 => CaseTransform::Upper,
+                    3 => CaseTransform::Title,
+                    _ => CaseTransform::Keep,
+                },
+                prefix: prefix_entry.text().to_string(),
+                suffix: suffix_entry.text().to_string(),
+            };
 
-            let new_names = compute_new_names(&paths, &mode);
+            let new_names = match compute_new_names(&paths, &mode, &options) {
+                Ok(names) => names,
+                Err(msg) => {
+                    // Invalid regex: inline error, no stale preview, no Apply.
+                    clear_listbox(&preview_listbox);
+                    status_label.set_label(&format!("Invalid regular expression: {msg}"));
+                    status_label.set_visible(true);
+                    rename_button.set_sensitive(false);
+                    *pending_names.borrow_mut() = None;
+                    return;
+                }
+            };
 
             clear_listbox(&preview_listbox);
             for (path, new_name) in paths.iter().zip(&new_names) {
@@ -331,13 +415,27 @@ pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
 
     update_preview();
 
-    for entry in [&find_entry, &replace_entry, &pattern_entry] {
+    for entry in [
+        &find_entry,
+        &replace_entry,
+        &pattern_entry,
+        &prefix_entry,
+        &suffix_entry,
+    ] {
         let update_preview = update_preview.clone();
         entry.connect_changed(move |_| update_preview());
     }
     {
         let update_preview = update_preview.clone();
         mode_dropdown.connect_selected_notify(move |_| update_preview());
+    }
+    {
+        let update_preview = update_preview.clone();
+        regex_check.connect_toggled(move |_| update_preview());
+    }
+    {
+        let update_preview = update_preview.clone();
+        case_dropdown.connect_selected_notify(move |_| update_preview());
     }
     {
         let update_preview = update_preview.clone();
@@ -398,8 +496,9 @@ mod tests {
         let mode = RenameMode::FindReplace {
             find: "IMG".to_string(),
             replace: "Photo".to_string(),
+            use_regex: false,
         };
-        let names = compute_new_names(&paths, &mode);
+        let names = compute_new_names(&paths, &mode, &NameOptions::default()).unwrap();
         assert_eq!(names, vec!["Photo_001.jpg", "Photo_002.jpg"]);
     }
 
@@ -409,8 +508,9 @@ mod tests {
         let mode = RenameMode::FindReplace {
             find: String::new(),
             replace: "X".to_string(),
+            use_regex: false,
         };
-        let names = compute_new_names(&paths, &mode);
+        let names = compute_new_names(&paths, &mode, &NameOptions::default()).unwrap();
         // An empty `find` must never trigger Rust's "insert between every
         // character" `str::replace("", ...)` behavior - that would turn
         // "a.txt" into "XaX.XtXxXtX" instead of leaving it untouched.
@@ -429,7 +529,7 @@ mod tests {
             start: 1,
             padding: 3,
         };
-        let names = compute_new_names(&paths, &mode);
+        let names = compute_new_names(&paths, &mode, &NameOptions::default()).unwrap();
         assert_eq!(
             names,
             vec!["vacation_001.jpg", "vacation_002.jpg", "vacation_003.jpg"]
@@ -444,7 +544,7 @@ mod tests {
             start: 5,
             padding: 2,
         };
-        let names = compute_new_names(&paths, &mode);
+        let names = compute_new_names(&paths, &mode, &NameOptions::default()).unwrap();
         assert_eq!(names, vec!["file05.txt", "file06.txt"]);
     }
 
@@ -456,8 +556,48 @@ mod tests {
             start: 1,
             padding: 1,
         };
-        let names = compute_new_names(&paths, &mode);
+        let names = compute_new_names(&paths, &mode, &NameOptions::default()).unwrap();
         assert_eq!(names, vec!["doc_1"]);
+    }
+
+    #[test]
+    fn regex_find_replace_with_captures() {
+        let paths = vec![PathBuf::from("/x/IMG_0042.jpg")];
+        let mode = RenameMode::FindReplace {
+            find: r"IMG_(\d+)".to_string(),
+            replace: "Photo-$1".to_string(),
+            use_regex: true,
+        };
+        let names = compute_new_names(&paths, &mode, &NameOptions::default()).unwrap();
+        assert_eq!(names, vec!["Photo-0042.jpg"]);
+    }
+
+    #[test]
+    fn invalid_regex_is_an_error() {
+        let paths = vec![PathBuf::from("/x/a.txt")];
+        let mode = RenameMode::FindReplace {
+            find: "(".to_string(),
+            replace: String::new(),
+            use_regex: true,
+        };
+        assert!(compute_new_names(&paths, &mode, &NameOptions::default()).is_err());
+    }
+
+    #[test]
+    fn options_apply_after_mode_and_keep_extension_case() {
+        let paths = vec![PathBuf::from("/x/My File.JPG")];
+        let mode = RenameMode::FindReplace {
+            find: String::new(),
+            replace: String::new(),
+            use_regex: false,
+        };
+        let options = NameOptions {
+            case: CaseTransform::Upper,
+            prefix: "pre_".to_string(),
+            suffix: "_v2".to_string(),
+        };
+        let names = compute_new_names(&paths, &mode, &options).unwrap();
+        assert_eq!(names, vec!["pre_MY FILE_v2.JPG"]);
     }
 
     #[test]

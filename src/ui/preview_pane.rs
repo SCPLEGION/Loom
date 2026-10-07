@@ -12,10 +12,11 @@ use std::sync::OnceLock;
 use gio::prelude::*;
 use gtk::prelude::*;
 
-// Text files above this size aren't highlighted/previewed - keeps the
-// (CPU-bound, off-main-thread but still real) highlighting cost bounded
-// regardless of what the user selects.
-const PREVIEW_MAX_TEXT_BYTES: u64 = 512 * 1024;
+// Only the first this-many bytes of a text file are highlighted/previewed -
+// keeps the (CPU-bound, off-main-thread but still real) highlighting cost
+// bounded regardless of what the user selects. Shared with the info line's
+// "first 512 KB" note.
+use crate::core::preview_info::{self, PREVIEW_MAX_TEXT_BYTES};
 
 type Rgb = (u8, u8, u8);
 type TagCache = Rc<RefCell<HashMap<Rgb, gtk::TextTag>>>;
@@ -122,6 +123,8 @@ pub struct PreviewController {
     stack: gtk::Stack,
     text_view: gtk::TextView,
     picture: gtk::Picture,
+    // Compact metadata line under the preview ("1920 x 1080 . PNG . 2.3 MB").
+    info_label: gtk::Label,
     tag_cache: TagCache,
     // Bumped on every `show()` call; an in-flight async highlight result
     // checks it before applying itself, so rapid selection changes (e.g.
@@ -140,10 +143,38 @@ impl PreviewController {
 
         let Some(path) = path else {
             self.stack.set_visible_child_name("empty");
+            self.set_info("");
             return;
         };
         if path.is_dir() {
             self.stack.set_visible_child_name("empty");
+            self.set_info("Counting\u{2026}");
+            // One cheap read_dir, but still a syscall per entry on a slow or
+            // network mount - never on the main thread.
+            let (sender, receiver) = async_channel::unbounded::<Option<usize>>();
+            crate::core::runtime::RUNTIME.spawn(async move {
+                let count = tokio::task::spawn_blocking(move || {
+                    std::fs::read_dir(&path).ok().map(|rd| rd.count())
+                })
+                .await
+                .ok()
+                .flatten();
+                let _ = sender.send(count).await;
+            });
+            let info_label = self.info_label.clone();
+            let generation = self.generation.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let Ok(count) = receiver.recv().await else {
+                    return;
+                };
+                if generation.get() != my_generation {
+                    return;
+                }
+                set_info_label(
+                    &info_label,
+                    &count.map(preview_info::folder_summary).unwrap_or_default(),
+                );
+            });
             return;
         }
 
@@ -156,30 +187,53 @@ impl PreviewController {
         let mime = gio::content_type_get_mime_type(&content_type);
         let is_image = mime.as_deref().is_some_and(|m| m.starts_with("image/"));
         let is_text = mime.as_deref().is_some_and(|m| m.starts_with("text/"));
+        let other_info =
+            preview_info::other_summary(mime.as_deref().unwrap_or(content_type.as_str()), size);
 
         if is_image {
             match gtk::gdk::Texture::from_filename(&path) {
                 Ok(texture) => {
                     self.picture.set_paintable(Some(&texture));
                     self.stack.set_visible_child_name("image");
+                    // `file_info` reads only the header, so it is fine on the
+                    // main thread; fall back to the already-decoded texture.
+                    let (format, width, height) = match gtk::gdk_pixbuf::Pixbuf::file_info(&path) {
+                        Some((format, w, h)) => (format.name().map(|n| n.to_string()), w, h),
+                        None => (None, texture.width(), texture.height()),
+                    };
+                    let format = format.unwrap_or_else(|| {
+                        path.extension()
+                            .map(|e| e.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    });
+                    self.set_info(&preview_info::image_summary(width, height, &format, size));
                 }
-                Err(_) => self.stack.set_visible_child_name("empty"),
+                Err(_) => {
+                    self.stack.set_visible_child_name("empty");
+                    self.set_info(&other_info);
+                }
             }
             return;
         }
 
-        if !is_text || size == 0 || size > PREVIEW_MAX_TEXT_BYTES {
+        if !is_text || size == 0 {
             self.stack.set_visible_child_name("empty");
+            self.set_info(&other_info);
             return;
         }
+        self.set_info("");
 
-        let (sender, receiver) = async_channel::unbounded::<Option<Vec<PreviewSpan>>>();
+        let truncated = size > PREVIEW_MAX_TEXT_BYTES;
+        let (sender, receiver) = async_channel::unbounded::<Option<(Vec<PreviewSpan>, String)>>();
         let path_for_task = path.clone();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let result = tokio::fs::read(&path_for_task).await.ok().map(|bytes| {
-                let content = String::from_utf8_lossy(&bytes).into_owned();
-                highlight_text(&path_for_task, &content)
-            });
+            let result = read_head(&path_for_task, PREVIEW_MAX_TEXT_BYTES)
+                .await
+                .map(|bytes| {
+                    let info = preview_info::text_summary(&bytes, truncated, size);
+                    let content = String::from_utf8_lossy(&bytes).into_owned();
+                    (highlight_text(&path_for_task, &content), info)
+                });
             let _ = sender.send(result).await;
         });
 
@@ -187,8 +241,9 @@ impl PreviewController {
         let stack = self.stack.clone();
         let tag_cache = self.tag_cache.clone();
         let generation = self.generation.clone();
+        let info_label = self.info_label.clone();
         glib::MainContext::default().spawn_local(async move {
-            let Ok(spans) = receiver.recv().await else {
+            let Ok(result) = receiver.recv().await else {
                 return;
             };
             // A newer `show()` call has since superseded this request -
@@ -197,10 +252,12 @@ impl PreviewController {
             if generation.get() != my_generation {
                 return;
             }
-            let Some(spans) = spans else {
+            let Some((spans, info)) = result else {
                 stack.set_visible_child_name("empty");
+                set_info_label(&info_label, &other_info);
                 return;
             };
+            set_info_label(&info_label, &info);
 
             let (text, ranges) = flatten_spans(spans);
             let buffer = text_view.buffer();
@@ -232,6 +289,25 @@ impl PreviewController {
             stack.set_visible_child_name("text");
         });
     }
+
+    fn set_info(&self, text: &str) {
+        set_info_label(&self.info_label, text);
+    }
+}
+
+/// An empty string hides the line so "no preview" doesn't leave a blank strip.
+fn set_info_label(label: &gtk::Label, text: &str) {
+    label.set_label(text);
+    label.set_visible(!text.is_empty());
+}
+
+/// Reads at most `max` bytes from the start of `path`.
+async fn read_head(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut buf = Vec::new();
+    file.take(max).read_to_end(&mut buf).await.ok()?;
+    Some(buf)
 }
 
 /// Builds the preview panel widget plus its controller. The widget is a
@@ -265,15 +341,32 @@ pub fn build_preview_pane() -> (gtk::Widget, PreviewController) {
     stack.add_named(&picture, Some("image"));
     stack.set_visible_child_name("empty");
 
+    let info_label = gtk::Label::builder()
+        .halign(gtk::Align::Start)
+        .margin_start(8)
+        .margin_end(8)
+        .margin_top(4)
+        .margin_bottom(6)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(vec!["dim-label".to_string(), "caption".to_string()])
+        .visible(false)
+        .build();
+
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    stack.set_vexpand(true);
+    container.append(&stack);
+    container.append(&info_label);
+
     let controller = PreviewController {
         stack: stack.clone(),
         text_view,
         picture,
+        info_label,
         tag_cache: Rc::new(RefCell::new(HashMap::new())),
         generation: Rc::new(Cell::new(0)),
     };
 
-    (stack.upcast::<gtk::Widget>(), controller)
+    (container.upcast::<gtk::Widget>(), controller)
 }
 
 #[cfg(test)]

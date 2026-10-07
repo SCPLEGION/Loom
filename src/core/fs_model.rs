@@ -176,6 +176,90 @@ pub fn format_size(bytes: u64) -> String {
         format!("{:.1} {}", size, UNITS[unit_idx])
     }
 }
+/// Name order used by the Name column: natural, case-insensitive, optionally
+/// with directories grouped before files (`folders_first`).
+pub fn compare_by_name(a: &FileEntry, b: &FileEntry, folders_first: bool) -> std::cmp::Ordering {
+    let folders = if folders_first {
+        b.is_dir.cmp(&a.is_dir)
+    } else {
+        std::cmp::Ordering::Equal
+    };
+    folders.then_with(|| natord::compare_ignore_case(&a.name, &b.name))
+}
+
+/// Lowercase extension used as the Type sort key ("" for folders and for
+/// names without one, including dotfiles like `.bashrc`).
+pub fn type_sort_key(entry: &FileEntry) -> String {
+    if entry.is_dir {
+        return String::new();
+    }
+    Path::new(&entry.name)
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Type column order: lowercase extension, then natural name order.
+/// Folders keep their usual placement (first when `folders_first`).
+pub fn compare_by_type(a: &FileEntry, b: &FileEntry, folders_first: bool) -> std::cmp::Ordering {
+    let folders = if folders_first {
+        b.is_dir.cmp(&a.is_dir)
+    } else {
+        std::cmp::Ordering::Equal
+    };
+    folders
+        .then_with(|| type_sort_key(a).cmp(&type_sort_key(b)))
+        .then_with(|| natord::compare_ignore_case(&a.name, &b.name))
+}
+
+/// Free bytes on the filesystem holding `dir`, or `None` if it can't be
+/// determined (some virtual/network filesystems don't report it). Blocking:
+/// call from `spawn_blocking`, never the GTK main thread. `gio` is used as a
+/// plain utility here (no widgets), which the layering rule allows.
+pub fn free_space_blocking(dir: &Path) -> Option<u64> {
+    use gio::prelude::*;
+    let info = gio::File::for_path(dir)
+        .query_filesystem_info("filesystem::free", gio::Cancellable::NONE)
+        .ok()?;
+    info.has_attribute("filesystem::free")
+        .then(|| info.attribute_uint64("filesystem::free"))
+}
+
+/// Status bar text. With nothing selected: "N items". With a selection:
+/// "S of N selected (...)", where the parenthesis lists a folder/file
+/// breakdown only when folders are involved, then the combined size of the
+/// selected files. `free` appends the current filesystem's free space.
+pub fn status_text(
+    total: u32,
+    selected_dirs: u32,
+    selected_files: u32,
+    selected_bytes: u64,
+    free: Option<u64>,
+) -> String {
+    let selected = selected_dirs + selected_files;
+    let mut text = if selected == 0 {
+        format!("{total} items")
+    } else if selected_dirs == 0 {
+        format!(
+            "{selected} of {total} selected ({})",
+            format_size(selected_bytes)
+        )
+    } else {
+        let plural =
+            |n: u32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut parts = vec![plural(selected_dirs, "folder", "folders")];
+        if selected_files > 0 {
+            parts.push(plural(selected_files, "file", "files"));
+            parts.push(format_size(selected_bytes));
+        }
+        format!("{selected} of {total} selected ({})", parts.join(", "))
+    };
+    if let Some(free) = free {
+        text.push_str(&format!(" \u{2014} {} free", format_size(free)));
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +303,64 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&missing);
         assert!(scan_directory_blocking(&missing).is_err());
+    }
+
+    fn entry(name: &str, is_dir: bool) -> FileEntry {
+        FileEntry {
+            name: name.to_string(),
+            path: PathBuf::from(name),
+            is_dir,
+            size: 0,
+            modified: None,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+        }
+    }
+
+    #[test]
+    fn type_sort_orders_by_extension_then_name() {
+        let mut v = [
+            entry("b.TXT", false),
+            entry("a.txt", false),
+            entry("z.md", false),
+            entry("dir", true),
+            entry("noext", false),
+        ];
+        v.sort_by(|a, b| compare_by_type(a, b, true));
+        let names: Vec<_> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["dir", "noext", "z.md", "a.txt", "b.TXT"]);
+    }
+
+    #[test]
+    fn folders_first_can_be_turned_off() {
+        let mut v = [entry("b", false), entry("a", true), entry("c", true)];
+        v.sort_by(|a, b| compare_by_name(a, b, false));
+        assert_eq!(v[0].name, "a");
+        assert_eq!(v[1].name, "b");
+        v.sort_by(|a, b| compare_by_name(a, b, true));
+        assert_eq!(v[2].name, "b");
+    }
+
+    #[test]
+    fn status_text_breaks_down_selected_folders() {
+        assert_eq!(status_text(40, 0, 0, 0, None), "40 items");
+        assert_eq!(
+            status_text(40, 0, 3, 1024, None),
+            "3 of 40 selected (1.0 KB)"
+        );
+        assert_eq!(
+            status_text(40, 2, 1, 1024, None),
+            "3 of 40 selected (2 folders, 1 file, 1.0 KB)"
+        );
+        assert_eq!(
+            status_text(5, 1, 0, 0, Some(2048)),
+            "1 of 5 selected (1 folder) \u{2014} 2.0 KB free"
+        );
+    }
+
+    #[test]
+    fn free_space_of_the_temp_dir_is_reported() {
+        assert!(free_space_blocking(&std::env::temp_dir()).is_some());
     }
 }

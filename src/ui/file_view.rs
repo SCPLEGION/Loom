@@ -334,6 +334,29 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
     });
     container.add_controller(drag_source);
 
+    // Middle-click on a folder opens it in a new tab. Weak list item for the
+    // same cycle reason as the drag source above; reads the row's *current*
+    // entry at click time since rows are recycled.
+    let list_item_for_middle = list_item.downgrade();
+    let middle_click = gtk::GestureClick::new();
+    middle_click.set_button(2);
+    middle_click.connect_pressed(move |gesture, _, _, _| {
+        let Some(boxed) = list_item_for_middle
+            .upgrade()
+            .and_then(|li| li.item())
+            .and_downcast::<glib::BoxedAnyObject>()
+        else {
+            return;
+        };
+        let entry = boxed.borrow::<FileEntry>();
+        if entry.is_dir
+            && let Some(widget) = gesture.widget()
+        {
+            let _ = widget.activate_action("app.open-tab-at", Some(&entry.path.to_variant()));
+        }
+    });
+    container.add_controller(middle_click);
+
     // Drop-to-move support: dropping files onto a folder row moves them
     // into that folder; dropping onto a non-folder row falls back to the
     // current directory, same as the general-background drop target
@@ -427,6 +450,27 @@ fn apply_row_density(widget: &impl IsA<gtk::Widget>, compact: bool) {
     widget.set_margin_bottom(margin);
 }
 
+/// Icon size in px for a zoom step, relative to a base size. Grid view uses
+/// 25% of the base per step; list view (see `list_icon_px`) only a few px.
+fn grid_icon_px(zoom: i32) -> i32 {
+    (GRID_THUMBNAIL_PX * (4 + zoom) / 4).max(32)
+}
+
+/// List-view icon size: modest steps around the normal/compact baseline.
+/// `-1` (themed default) is kept when nothing needs overriding, so zoom 0
+/// renders exactly as before.
+fn list_icon_px(zoom: i32, compact: bool) -> i32 {
+    if zoom == 0 {
+        return if compact { 14 } else { -1 };
+    }
+    let base = if compact { 14 } else { 16 };
+    (base + 3 * zoom).max(10)
+}
+
+fn config_snapshot_zoom(config: &ConfigStore) -> i32 {
+    config.snapshot().settings.zoom_level
+}
+
 fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalListItemFactory {
     let row_cache: SharedRowCache = Rc::new(RefCell::new(RowCache::default()));
     let factory = gtk::SignalListItemFactory::new();
@@ -436,7 +480,7 @@ fn name_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalLi
         let (boxed, image, label, color_dot) = bound_name_item(item);
         let entry = boxed.borrow::<FileEntry>();
         let compact = config.snapshot().settings.compact_view;
-        image.set_pixel_size(if compact { 14 } else { -1 });
+        image.set_pixel_size(list_icon_px(config_snapshot_zoom(&config), compact));
         apply_row_density(&label, compact);
 
         // Category rules (Phase 4): first enabled rule matching this entry,
@@ -549,6 +593,29 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
     });
     container.add_controller(drag_source);
 
+    // Middle-click on a folder opens it in a new tab. Weak list item for the
+    // same cycle reason as the drag source above; reads the row's *current*
+    // entry at click time since rows are recycled.
+    let list_item_for_middle = list_item.downgrade();
+    let middle_click = gtk::GestureClick::new();
+    middle_click.set_button(2);
+    middle_click.connect_pressed(move |gesture, _, _, _| {
+        let Some(boxed) = list_item_for_middle
+            .upgrade()
+            .and_then(|li| li.item())
+            .and_downcast::<glib::BoxedAnyObject>()
+        else {
+            return;
+        };
+        let entry = boxed.borrow::<FileEntry>();
+        if entry.is_dir
+            && let Some(widget) = gesture.widget()
+        {
+            let _ = widget.activate_action("app.open-tab-at", Some(&entry.path.to_variant()));
+        }
+    });
+    container.add_controller(middle_click);
+
     let drop_target = gtk::DropTarget::new(
         gtk::gdk::FileList::static_type(),
         gtk::gdk::DragAction::all(),
@@ -609,14 +676,23 @@ fn bound_grid_item(item: &glib::Object) -> (glib::BoxedAnyObject, gtk::Image, gt
 /// here: rows still render in date-bucket order (grid view shares
 /// `selection_model`/`sort_model` with the list view), just without section
 /// headers to mark the boundaries.
-fn grid_factory(state_cell: StateCell) -> gtk::SignalListItemFactory {
+fn grid_factory(config: Rc<ConfigStore>, state_cell: StateCell) -> gtk::SignalListItemFactory {
     let row_cache: SharedRowCache = Rc::new(RefCell::new(RowCache::default()));
+    // Thumbnails are decoded at the zoomed size, so a zoom change must drop
+    // the cached textures or old-size ones would be shown stretched/shrunk.
+    let last_zoom = std::cell::Cell::new(config_snapshot_zoom(&config));
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| setup_grid_item(item, state_cell.clone()));
     factory.connect_bind(move |_, item| {
         let list_item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let (boxed, image, label) = bound_grid_item(item);
         let entry = boxed.borrow::<FileEntry>();
+        let zoom = config_snapshot_zoom(&config);
+        if last_zoom.replace(zoom) != zoom {
+            row_cache.borrow_mut().thumbnails.clear();
+        }
+        let icon_px = grid_icon_px(zoom);
+        image.set_pixel_size(icon_px);
 
         if entry.is_dir {
             image.set_icon_name(Some("folder"));
@@ -628,7 +704,7 @@ fn grid_factory(state_cell: StateCell) -> gtk::SignalListItemFactory {
                 &image,
                 &entry,
                 &content_type,
-                GRID_THUMBNAIL_PX,
+                icon_px,
                 false,
             );
         }
@@ -769,17 +845,36 @@ fn to_gtk_ordering(ordering: std::cmp::Ordering) -> gtk::Ordering {
 // pub(crate), not private: core::app_state::apply_group_for_current_dir needs
 // to reconstruct these when restoring column-click sorting after "group by
 // date" is turned back off (see that function's doc comment).
-pub(crate) fn default_sorter() -> gtk::CustomSorter {
-    gtk::CustomSorter::new(|a, b| {
+//
+// `folders_first` is captured at construction; `AppState::set_folders_first`
+// rebuilds the sorters when the setting flips.
+pub(crate) fn default_sorter(folders_first: bool) -> gtk::CustomSorter {
+    gtk::CustomSorter::new(move |a, b| {
         let boxed_a = a.downcast_ref::<glib::BoxedAnyObject>().unwrap();
         let boxed_b = b.downcast_ref::<glib::BoxedAnyObject>().unwrap();
         let entry_a = boxed_a.borrow::<FileEntry>();
         let entry_b = boxed_b.borrow::<FileEntry>();
-        let ordering = match entry_b.is_dir.cmp(&entry_a.is_dir) {
-            std::cmp::Ordering::Equal => natord::compare_ignore_case(&entry_a.name, &entry_b.name),
-            other => other,
-        };
-        to_gtk_ordering(ordering)
+        to_gtk_ordering(crate::core::fs_model::compare_by_name(
+            &entry_a,
+            &entry_b,
+            folders_first,
+        ))
+    })
+}
+
+/// Sorter for the optional Type column: lowercase extension, then natural
+/// name order (see `fs_model::compare_by_type`).
+pub(crate) fn type_sorter(folders_first: bool) -> gtk::CustomSorter {
+    gtk::CustomSorter::new(move |a, b| {
+        let boxed_a = a.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+        let boxed_b = b.downcast_ref::<glib::BoxedAnyObject>().unwrap();
+        let entry_a = boxed_a.borrow::<FileEntry>();
+        let entry_b = boxed_b.borrow::<FileEntry>();
+        to_gtk_ordering(crate::core::fs_model::compare_by_type(
+            &entry_a,
+            &entry_b,
+            folders_first,
+        ))
     })
 }
 
@@ -825,8 +920,8 @@ fn date_bucket_rank(label: &str) -> u8 {
 /// directly by `AppState::apply_group_for_current_dir` while grouped,
 /// bypassing the live `column_view.sorter()` link (column-click sorting is
 /// disabled for the duration - see that function's doc comment).
-pub(crate) fn group_sorter() -> gtk::CustomSorter {
-    gtk::CustomSorter::new(|a, b| {
+pub(crate) fn group_sorter(folders_first: bool) -> gtk::CustomSorter {
+    gtk::CustomSorter::new(move |a, b| {
         let boxed_a = a.downcast_ref::<glib::BoxedAnyObject>().unwrap();
         let boxed_b = b.downcast_ref::<glib::BoxedAnyObject>().unwrap();
         let entry_a = boxed_a.borrow::<FileEntry>();
@@ -840,15 +935,9 @@ pub(crate) fn group_sorter() -> gtk::CustomSorter {
             entry_b.modified,
             now,
         ));
-        let ordering =
-            rank_a
-                .cmp(&rank_b)
-                .then_with(|| match entry_b.is_dir.cmp(&entry_a.is_dir) {
-                    std::cmp::Ordering::Equal => {
-                        natord::compare_ignore_case(&entry_a.name, &entry_b.name)
-                    }
-                    other => other,
-                });
+        let ordering = rank_a.cmp(&rank_b).then_with(|| {
+            crate::core::fs_model::compare_by_name(&entry_a, &entry_b, folders_first)
+        });
         to_gtk_ordering(ordering)
     })
 }
@@ -994,7 +1083,9 @@ pub fn build_file_view(
         .expand(true)
         .build();
     name_column.set_id(Some("name"));
-    name_column.set_sorter(Some(&default_sorter()));
+    name_column.set_sorter(Some(&default_sorter(
+        config.snapshot().settings.folders_first,
+    )));
 
     let size_column = gtk::ColumnViewColumn::builder()
         .title("Size")
@@ -1016,10 +1107,8 @@ pub fn build_file_view(
 
     // Optional Type/Permissions/Owner/Group columns (View > Columns), hidden
     // unless the id is in `Settings.visible_columns` - global, not
-    // per-folder, matching `compact_view`. Deliberately no `.set_sorter(...)`
-    // (v1 scope, same as the plugin columns above): only the three built-in
-    // columns are wired into `default_sorter`/`size_sorter`/`modified_sorter`
-    // and `AppState::handle_sort_change`.
+    // per-folder, matching `compact_view`. Only "type" gets a sorter (it
+    // backs `SortColumn::Type`); Permissions/Owner/Group stay display-only.
     let visible_columns = config.snapshot().settings.visible_columns.clone();
     let optional_column_specs: [(&'static str, &str, gtk::SignalListItemFactory); 4] = [
         ("type", "Type", type_factory(config.clone())),
@@ -1039,6 +1128,9 @@ pub fn build_file_view(
             .visible(visible_columns.iter().any(|v| v == id))
             .build();
         column.set_id(Some(id));
+        if id == "type" {
+            column.set_sorter(Some(&type_sorter(config.snapshot().settings.folders_first)));
+        }
         column_view.append_column(&column);
         optional_columns.push((id, column));
     }
@@ -1091,7 +1183,7 @@ pub fn build_file_view(
     // preserves the current selection since it's the same model.
     let grid_view = gtk::GridView::builder()
         .model(&selection_model)
-        .factory(&grid_factory(state_cell.clone()))
+        .factory(&grid_factory(config.clone(), state_cell.clone()))
         .build();
     let grid_scrolled = gtk::ScrolledWindow::builder()
         .child(&grid_view)

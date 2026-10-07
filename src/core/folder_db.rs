@@ -8,6 +8,7 @@ pub enum SortColumn {
     Name,
     Size,
     Modified,
+    Type,
 }
 
 impl SortColumn {
@@ -16,6 +17,7 @@ impl SortColumn {
             SortColumn::Name => "name",
             SortColumn::Size => "size",
             SortColumn::Modified => "modified",
+            SortColumn::Type => "type",
         }
     }
 
@@ -24,6 +26,7 @@ impl SortColumn {
             "name" => Some(SortColumn::Name),
             "size" => Some(SortColumn::Size),
             "modified" => Some(SortColumn::Modified),
+            "type" => Some(SortColumn::Type),
             _ => None,
         }
     }
@@ -245,5 +248,24 @@ impl FolderDb {
         ) {
             tracing::warn!("Failed to persist folder group-by state for {:?}: {}", folder, e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_column_string_roundtrips() {
+        for col in [
+            SortColumn::Name,
+            SortColumn::Size,
+            SortColumn::Modified,
+            SortColumn::Type,
+        ] {
+            assert_eq!(SortColumn::from_str(col.as_str()), Some(col));
+        }
+        assert_eq!(SortColumn::Type.as_str(), "type");
+        assert_eq!(SortColumn::from_str("bogus"), None);
     }
 }

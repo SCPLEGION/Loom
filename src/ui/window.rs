@@ -1,6 +1,10 @@
 use gio::prelude::*;
 use gtk::prelude::*;
 use libadwaita as adw;
+use libadwaita::prelude::AdwDialogExt;
+
+/// How many closed tabs `Ctrl+Shift+T` can bring back.
+const MAX_CLOSED_TABS: usize = 10;
 
 /// True if the window's currently focused widget is (or is nested inside)
 /// a `GtkEditable` implementor (`gtk::Entry`/`gtk::SearchEntry`/
@@ -76,9 +80,33 @@ fn forward_delete_to_focused_editable(window: &adw::ApplicationWindow, forward: 
 pub fn build_window(
     app: &adw::Application,
     start_dir: std::path::PathBuf,
+    restore_allowed: bool,
     config: std::rc::Rc<crate::core::config::ConfigStore>,
     stores: crate::core::app_state::Stores,
 ) -> adw::ApplicationWindow {
+    // Last session's tabs, only when no directory was requested on the
+    // command line and the user hasn't turned the feature off. Directories
+    // that vanished since are dropped; if none survive we fall back to the
+    // normal start dir. Each entry keeps its original index so the saved
+    // active tab can be mapped onto the survivors.
+    let initial_settings = config.snapshot().settings.clone();
+    let restored: Vec<(usize, std::path::PathBuf)> =
+        if restore_allowed && initial_settings.restore_session {
+            initial_settings
+                .session_tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.is_dir())
+                .map(|(i, p)| (i, p.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let start_dir = restored
+        .first()
+        .map(|(_, p)| p.clone())
+        .unwrap_or(start_dir);
+
     let tab_view = adw::TabView::new();
     let tab_bar = adw::TabBar::builder().view(&tab_view).build();
 
@@ -88,16 +116,45 @@ pub fn build_window(
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .default_width(1000)
-        .default_height(700)
+        .default_width(if initial_settings.window_width > 0 {
+            initial_settings.window_width
+        } else {
+            1000
+        })
+        .default_height(if initial_settings.window_height > 0 {
+            initial_settings.window_height
+        } else {
+            700
+        })
         .content(&window_toolbar_view)
         .build();
+    if initial_settings.window_maximized {
+        window.maximize();
+    }
 
     // Confirms every close-page request immediately - a file manager has no
     // "unsaved changes" concept to prompt about. Without a handler here,
     // AdwTabView leaves the page waiting on a confirmation that never
     // arrives and the tab never actually closes.
+    //
+    // Also remembers the closed tab's directory (bounded, newest last) for
+    // `app.reopen-closed-tab`.
+    let closed_tabs: std::rc::Rc<std::cell::RefCell<Vec<std::path::PathBuf>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let closed_tabs_for_close = closed_tabs.clone();
     tab_view.connect_close_page(move |view, page| {
+        // SAFETY: same qdata contract as the other `app-state` readers.
+        let dir = unsafe {
+            page.data::<crate::core::app_state::AppState>("app-state")
+                .map(|ptr| ptr.as_ref().current_dir())
+        };
+        if let Some(dir) = dir {
+            let mut stack = closed_tabs_for_close.borrow_mut();
+            stack.push(dir);
+            if stack.len() > MAX_CLOSED_TABS {
+                stack.remove(0);
+            }
+        }
         view.close_page_finish(page, true);
         glib::Propagation::Stop
     });
@@ -117,7 +174,7 @@ pub fn build_window(
     first_tab_state.build_index_now();
 
     let first_page = tab_view.append(&first_tab_content);
-    first_page.set_title(&tab_title(&start_dir));
+    attach_tab_labels(&first_page, &first_tab_state, &start_dir);
     // SAFETY: `AppState` is `Rc`-based, single-threaded like the rest of
     // this app - qdata is GTK's own supported way to attach arbitrary Rust
     // data to a GObject's lifetime, freed automatically when the `TabPage`
@@ -147,12 +204,33 @@ pub fn build_window(
     // (`is_first_tab` below): they bind to one `AppState` at load time, so
     // the Lua API's `navigate`/`current_dir`/etc. calls always act on that
     // one tab's state regardless of which tab is focused when a hook fires.
+    let open_tab: std::rc::Rc<dyn Fn(std::path::PathBuf)> = {
+        let app = app.clone();
+        let window = window.clone();
+        let tab_view = tab_view.clone();
+        let config = config.clone();
+        let stores = stores.clone();
+        std::rc::Rc::new(move |start_dir: std::path::PathBuf| {
+            let (content, state) = build_tab(
+                &app,
+                &window,
+                config.clone(),
+                stores.clone(),
+                start_dir.clone(),
+                false,
+            );
+            let page = tab_view.append(&content);
+            attach_tab_labels(&page, &state, &start_dir);
+            unsafe {
+                page.set_data("app-state", state);
+            }
+            tab_view.set_selected_page(&page);
+        })
+    };
+
     let new_tab_action = gio::SimpleAction::new("new-tab", None);
-    let app_for_new_tab = app.clone();
-    let window_for_new_tab = window.clone();
     let tab_view_for_new_tab = tab_view.clone();
-    let config_for_new_tab = config.clone();
-    let stores_for_new_tab = stores.clone();
+    let open_tab_for_new = open_tab.clone();
     new_tab_action.connect_activate(move |_, _| {
         let start_dir = tab_view_for_new_tab
             .selected_page()
@@ -162,22 +240,60 @@ pub fn build_window(
             })
             .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
             .unwrap_or_else(|| std::path::PathBuf::from("/"));
-        let (content, state) = build_tab(
-            &app_for_new_tab,
-            &window_for_new_tab,
-            config_for_new_tab.clone(),
-            stores_for_new_tab.clone(),
-            start_dir.clone(),
-            false,
-        );
-        let page = tab_view_for_new_tab.append(&content);
-        page.set_title(&tab_title(&start_dir));
-        unsafe {
-            page.set_data("app-state", state);
-        }
-        tab_view_for_new_tab.set_selected_page(&page);
+        open_tab_for_new(start_dir);
     });
     app.add_action(&new_tab_action);
+
+    // Opens a tab at an explicit directory (the path travels as a
+    // bytestring variant so non-UTF-8 names survive). Backs "Open in New
+    // Tab" and middle-click on a folder.
+    let open_tab_at_action =
+        gio::SimpleAction::new("open-tab-at", Some(glib::VariantTy::BYTE_STRING));
+    let open_tab_for_at = open_tab.clone();
+    open_tab_at_action.connect_activate(move |_, parameter| {
+        if let Some(dir) = parameter.and_then(|v| v.get::<std::path::PathBuf>()) {
+            open_tab_for_at(dir);
+        }
+    });
+    app.add_action(&open_tab_at_action);
+
+    let reopen_tab_action = gio::SimpleAction::new("reopen-closed-tab", None);
+    let open_tab_for_reopen = open_tab.clone();
+    reopen_tab_action.connect_activate(move |_, _| {
+        // Pop in its own statement so the `RefMut` is released before
+        // `open_tab` runs (it doesn't touch the stack, but stay safe).
+        let dir = closed_tabs.borrow_mut().pop();
+        if let Some(dir) = dir {
+            open_tab_for_reopen(dir);
+        }
+    });
+    app.add_action(&reopen_tab_action);
+
+    let next_tab_action = gio::SimpleAction::new("next-tab", None);
+    let tab_view_for_next = tab_view.clone();
+    next_tab_action.connect_activate(move |_, _| cycle_tab(&tab_view_for_next, 1));
+    app.add_action(&next_tab_action);
+
+    let prev_tab_action = gio::SimpleAction::new("prev-tab", None);
+    let tab_view_for_prev = tab_view.clone();
+    prev_tab_action.connect_activate(move |_, _| cycle_tab(&tab_view_for_prev, -1));
+    app.add_action(&prev_tab_action);
+
+    // Alt+1..Alt+8 jump to that tab; 9 always means "last tab", browser
+    // style, whatever the tab count.
+    let goto_tab_action = gio::SimpleAction::new("goto-tab", Some(glib::VariantTy::INT32));
+    let tab_view_for_goto = tab_view.clone();
+    goto_tab_action.connect_activate(move |_, parameter| {
+        let Some(n) = parameter.and_then(|v| v.get::<i32>()) else {
+            return;
+        };
+        let count = tab_view_for_goto.n_pages();
+        let index = if n >= 9 { count - 1 } else { n - 1 };
+        if (0..count).contains(&index) {
+            tab_view_for_goto.set_selected_page(&tab_view_for_goto.nth_page(index));
+        }
+    });
+    app.add_action(&goto_tab_action);
 
     let close_tab_action = gio::SimpleAction::new("close-tab", None);
     let tab_view_for_close = tab_view.clone();
@@ -192,9 +308,75 @@ pub fn build_window(
     });
     app.add_action(&close_tab_action);
 
-    app.set_accels_for_action("app.new-tab", &["<Ctrl>t"]);
-    app.set_accels_for_action("app.close-tab", &["<Ctrl>w"]);
+    // Restored tabs beyond the first, then the remembered active one.
+    for (_, dir) in restored.iter().skip(1) {
+        open_tab(dir.clone());
+    }
+    if restored.len() > 1 {
+        let active = restored
+            .iter()
+            .position(|(i, _)| *i == initial_settings.session_active_tab)
+            .unwrap_or(0) as i32;
+        tab_view.set_selected_page(&tab_view.nth_page(active));
+    }
 
+    let shortcuts_action = gio::SimpleAction::new("show-shortcuts", None);
+    let window_for_shortcuts = window.clone();
+    shortcuts_action.connect_activate(move |_, _| {
+        crate::ui::shortcuts::build_dialog().present(Some(&window_for_shortcuts));
+    });
+    app.add_action(&shortcuts_action);
+
+    let about_action = gio::SimpleAction::new("about", None);
+    let window_for_about = window.clone();
+    about_action.connect_activate(move |_, _| {
+        let about = adw::AboutDialog::new();
+        about.set_application_name("Loom");
+        about.set_application_icon("io.github.scplegion.Loom");
+        about.set_version(env!("CARGO_PKG_VERSION"));
+        about.set_developer_name("SCPLEGION");
+        about.set_developers(&["SCPLEGION"]);
+        about.set_license_type(gtk::License::Gpl30);
+        about.set_website(env!("CARGO_PKG_REPOSITORY"));
+        about.present(Some(&window_for_about));
+    });
+    app.add_action(&about_action);
+
+    // Every accelerator comes from one table, which also feeds the F1 dialog.
+    crate::ui::shortcuts::register(app);
+
+    // Persist window geometry and the open tabs. Size is only recorded
+    // while not maximized, so un-maximizing later restores a sane size.
+    let config_for_close = config.clone();
+    let tab_view_for_close_request = tab_view.clone();
+    window.connect_close_request(move |window| {
+        let maximized = window.is_maximized();
+        let (width, height) = (window.width(), window.height());
+        let tabs: Vec<std::path::PathBuf> = (0..tab_view_for_close_request.n_pages())
+            .filter_map(|i| {
+                let page = tab_view_for_close_request.nth_page(i);
+                // SAFETY: same qdata contract as the other `app-state` readers.
+                unsafe {
+                    page.data::<crate::core::app_state::AppState>("app-state")
+                        .map(|ptr| ptr.as_ref().current_dir())
+                }
+            })
+            .collect();
+        let active = tab_view_for_close_request
+            .selected_page()
+            .map(|p| tab_view_for_close_request.page_position(&p) as usize)
+            .unwrap_or(0);
+        config_for_close.update(|cfg| {
+            cfg.settings.window_maximized = maximized;
+            if !maximized && width > 0 && height > 0 {
+                cfg.settings.window_width = width;
+                cfg.settings.window_height = height;
+            }
+            cfg.settings.session_tabs = tabs;
+            cfg.settings.session_active_tab = active;
+        });
+        glib::Propagation::Proceed
+    });
     window.present();
     window
 }
@@ -223,6 +405,39 @@ fn install_selected_tab_actions(window: &adw::ApplicationWindow, tab_view: &adw:
             .and_then(|ptr| ptr.as_ref().action_group())
     });
     window.insert_action_group("win", group.as_ref());
+}
+
+/// Selects the tab `delta` positions away from the current one, wrapping.
+fn cycle_tab(tab_view: &adw::TabView, delta: i32) {
+    let count = tab_view.n_pages();
+    if count < 2 {
+        return;
+    }
+    let current = tab_view
+        .selected_page()
+        .map(|p| tab_view.page_position(&p))
+        .unwrap_or(0);
+    let next = (current + delta).rem_euclid(count);
+    tab_view.set_selected_page(&tab_view.nth_page(next));
+}
+
+/// Sets a tab's title and full-path tooltip now and keeps both in step with
+/// the tab's navigation. The callback holds the page weakly: the `AppState`
+/// lives in the page's qdata, so a strong reference would be a cycle.
+fn attach_tab_labels(
+    page: &adw::TabPage,
+    state: &crate::core::app_state::AppState,
+    dir: &std::path::Path,
+) {
+    page.set_title(&tab_title(dir));
+    page.set_tooltip(&dir.display().to_string());
+    let weak = page.downgrade();
+    state.set_on_dir_changed(move |dir| {
+        if let Some(page) = weak.upgrade() {
+            page.set_title(&tab_title(dir));
+            page.set_tooltip(&dir.display().to_string());
+        }
+    });
 }
 
 fn tab_title(dir: &std::path::Path) -> String {
@@ -278,6 +493,8 @@ fn build_tab(
     main_menu.append_section(None, &network_section);
     let settings_section = gio::Menu::new();
     settings_section.append(Some("Settings"), Some("win.open-settings"));
+    settings_section.append(Some("Keyboard Shortcuts"), Some("app.show-shortcuts"));
+    settings_section.append(Some("About Loom"), Some("app.about"));
     main_menu.append_section(None, &settings_section);
     let menu_button = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
@@ -300,6 +517,13 @@ fn build_tab(
         optional_columns,
         sort_model,
     ) = crate::ui::file_view::build_file_view(config.clone());
+    // The "Type" header is the only UI offering a by-type sort, so
+    // `AppState` needs a handle on it (it restores remembered sorts).
+    let type_column = optional_columns
+        .iter()
+        .find(|(id, _)| *id == "type")
+        .map(|(_, column)| column.clone())
+        .expect("build_file_view always creates the type column");
     let (nav_box, back_button, forward_button, up_button, address_entry) =
         crate::ui::toolbar::build_navigation_bar();
 
@@ -321,6 +545,16 @@ fn build_tab(
     density_section.append(Some("Compact View"), Some("win.compact-view"));
     density_section.append(Some("Show Preview"), Some("win.show-preview"));
     view_menu.append_section(None, &density_section);
+    let visibility_section = gio::Menu::new();
+    visibility_section.append(Some("Show Hidden Files"), Some("win.show-hidden"));
+    visibility_section.append(Some("Folders First"), Some("win.folders-first"));
+    visibility_section.append(Some("Filter in Folder"), Some("win.filter"));
+    view_menu.append_section(None, &visibility_section);
+    let zoom_section = gio::Menu::new();
+    zoom_section.append(Some("Zoom In"), Some("win.zoom-in"));
+    zoom_section.append(Some("Zoom Out"), Some("win.zoom-out"));
+    zoom_section.append(Some("Reset Zoom"), Some("win.zoom-reset"));
+    view_menu.append_section(None, &zoom_section);
     // Optional columns (Type/Permissions/Owner/Group), hidden by default -
     // toggled from a submenu rather than the flat density_section above so
     // the main View menu doesn't grow four extra rows most users never
@@ -361,6 +595,7 @@ fn build_tab(
         name_column,
         size_column,
         modified_column,
+        type_column,
         sort_model,
         stores,
     );
@@ -383,19 +618,49 @@ fn build_tab(
 
     let state_address = state.clone();
     address_entry.connect_activate(move |entry| {
-        let typed = entry.text();
-        let expanded = crate::core::paths::expand_tilde(typed.trim());
-        let target = if expanded.is_absolute() {
-            expanded
-        } else {
-            state_address.current_dir().join(expanded)
-        };
+        let target = crate::core::path_complete::parse_address_input(
+            &entry.text(),
+            &state_address.current_dir(),
+        );
         if target.is_file() {
+            // A file path: show its folder with the file selected.
             state_address.navigate_and_select(target);
-        } else {
+        } else if target.is_dir() {
             state_address.navigate_to(target);
+        } else {
+            state_address.show_toast(&format!("Path not found: {}", target.display()));
+            entry.set_text(&state_address.current_dir().display().to_string());
         }
     });
+
+    // Tab completes the typed path to the longest common prefix of the
+    // matching subdirectories. Capture phase so the entry's own focus-move
+    // on Tab never gets a say.
+    let state_complete = state.clone();
+    let address_complete_controller = gtk::EventControllerKey::new();
+    address_complete_controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    address_complete_controller.connect_key_pressed(move |controller, keyval, _, modifiers| {
+        let plain = !modifiers.intersects(
+            gtk::gdk::ModifierType::CONTROL_MASK
+                | gtk::gdk::ModifierType::ALT_MASK
+                | gtk::gdk::ModifierType::SHIFT_MASK,
+        );
+        if keyval != gtk::gdk::Key::Tab || !plain {
+            return glib::Propagation::Proceed;
+        }
+        if let Some(entry) = controller.widget().and_downcast::<gtk::Entry>() {
+            let typed = entry.text().to_string();
+            let dir =
+                crate::core::path_complete::completion_dir(&typed, &state_complete.current_dir());
+            let names = crate::core::path_complete::list_subdir_names(&dir);
+            if let Some(completed) = crate::core::path_complete::complete(&typed, &names) {
+                entry.set_text(&completed);
+                entry.set_position(-1);
+            }
+        }
+        glib::Propagation::Stop
+    });
+    address_entry.add_controller(address_complete_controller);
 
     // Escape restores the address bar to the current directory and hands
     // keyboard focus back to whichever file view is visible, discarding
@@ -429,6 +694,7 @@ fn build_tab(
 
     let state_selection = state.clone();
     let preview_controller_selection = preview_controller.clone();
+    let action_group_selection = action_group.clone();
     selection_model.connect_selection_changed(move |_, _, _| {
         state_selection.update_status();
         let paths = state_selection.selected_paths();
@@ -437,6 +703,19 @@ fn build_tab(
         } else {
             None
         };
+        // "Open in New Tab" only applies to exactly one selected folder.
+        if let Some(action) = action_group_selection
+            .lookup_action("open-in-new-tab")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(single.as_ref().is_some_and(|p| p.is_dir()));
+        }
+        if let Some(action) = action_group_selection
+            .lookup_action("select-same-type")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(single.is_some());
+        }
         preview_controller_selection.show(single);
     });
 
@@ -481,9 +760,67 @@ fn build_tab(
 
     let sidebar = crate::ui::sidebar::build_sidebar(state.clone());
 
+    // Ctrl+F filter bar above the file view. `connect_entry` lets the bar
+    // own Escape/search-mode bookkeeping for the entry; clearing the filter
+    // when it closes is handled below.
+    let filter_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Filter this folder")
+        .hexpand(true)
+        .build();
+    let filter_bar = gtk::SearchBar::builder()
+        .show_close_button(true)
+        .child(&filter_entry)
+        .build();
+    filter_bar.connect_entry(&filter_entry);
+
+    // Empty-state placeholder floated over the file view. Not targetable so
+    // drops/clicks on the (empty) background still reach the view beneath.
+    let empty_page = adw::StatusPage::builder()
+        .icon_name("folder-symbolic")
+        .title("Folder is empty")
+        .visible(false)
+        .can_target(false)
+        .build();
+    let file_overlay = gtk::Overlay::new();
+    file_overlay.set_child(Some(&scrolled_file_view));
+    file_overlay.add_overlay(&empty_page);
+    let file_area = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    file_area.append(&filter_bar);
+    file_area.append(&file_overlay);
+    file_overlay.set_vexpand(true);
+
+    state.set_empty_page(empty_page);
+    state.set_filter_widgets(filter_bar.clone(), filter_entry.clone());
+    let state_filter_changed = state.clone();
+    filter_entry.connect_search_changed(move |entry| {
+        state_filter_changed.set_filter(&entry.text());
+    });
+    let filter_bar_stop = filter_bar.clone();
+    filter_entry.connect_stop_search(move |_| filter_bar_stop.set_search_mode(false));
+    let state_filter_closed = state.clone();
+    let filter_entry_closed = filter_entry.clone();
+    let view_stack_closed = view_stack.clone();
+    filter_bar.connect_search_mode_enabled_notify(move |bar| {
+        if bar.is_search_mode() {
+            return;
+        }
+        // Closing the bar drops the filter. Only hand focus back to the file
+        // view if the entry actually had it - a navigation also closes the
+        // bar and must not steal focus from, say, the address bar.
+        let had_focus = bar.root().and_then(|root| root.focus()).is_some_and(|w| {
+            w == *filter_entry_closed.upcast_ref::<gtk::Widget>()
+                || w.is_ancestor(&filter_entry_closed)
+        });
+        filter_entry_closed.set_text("");
+        state_filter_closed.set_filter("");
+        if had_focus && let Some(child) = view_stack_closed.visible_child() {
+            child.grab_focus();
+        }
+    });
+
     let content_paned = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .start_child(&scrolled_file_view)
+        .start_child(&file_area)
         .end_child(&preview_widget)
         .position(700)
         .resize_start_child(true)
@@ -520,6 +857,94 @@ fn build_tab(
         state_new_folder.create_new_folder();
     });
     action_group.add_action(&new_folder_action);
+
+    let new_file_action = gio::SimpleAction::new("new-file", None);
+    let state_new_file = state.clone();
+    let window_new_file = window.clone();
+    new_file_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_new_file) {
+            return;
+        }
+        state_new_file.create_new_file();
+    });
+    action_group.add_action(&new_file_action);
+
+    let duplicate_action = gio::SimpleAction::new("duplicate", None);
+    let state_duplicate = state.clone();
+    let window_duplicate = window.clone();
+    duplicate_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_duplicate) {
+            return;
+        }
+        state_duplicate.duplicate_selected();
+    });
+    action_group.add_action(&duplicate_action);
+
+    let copy_path_action = gio::SimpleAction::new("copy-path", None);
+    let state_copy_path = state.clone();
+    let window_copy_path = window.clone();
+    copy_path_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_copy_path) {
+            return;
+        }
+        state_copy_path.copy_selection_text(false);
+    });
+    action_group.add_action(&copy_path_action);
+
+    let copy_name_action = gio::SimpleAction::new("copy-name", None);
+    let state_copy_name = state.clone();
+    let window_copy_name = window.clone();
+    copy_name_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_copy_name) {
+            return;
+        }
+        state_copy_name.copy_selection_text(true);
+    });
+    action_group.add_action(&copy_name_action);
+
+    let open_terminal_action = gio::SimpleAction::new("open-terminal", None);
+    let state_open_terminal = state.clone();
+    let window_open_terminal = window.clone();
+    open_terminal_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_open_terminal) {
+            return;
+        }
+        state_open_terminal.open_terminal_here();
+    });
+    action_group.add_action(&open_terminal_action);
+
+    let create_link_action = gio::SimpleAction::new("create-link", None);
+    let state_create_link = state.clone();
+    let window_create_link = window.clone();
+    create_link_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_create_link) {
+            return;
+        }
+        state_create_link.create_links_selected();
+    });
+    action_group.add_action(&create_link_action);
+
+    let copy_to_action = gio::SimpleAction::new("copy-to", None);
+    let state_copy_to = state.clone();
+    let window_copy_to = window.clone();
+    copy_to_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_copy_to) {
+            return;
+        }
+        state_copy_to.transfer_selected_to(false);
+    });
+    action_group.add_action(&copy_to_action);
+
+    let move_to_action = gio::SimpleAction::new("move-to", None);
+    let state_move_to = state.clone();
+    let window_move_to = window.clone();
+    move_to_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_move_to) {
+            return;
+        }
+        state_move_to.transfer_selected_to(true);
+    });
+    action_group.add_action(&move_to_action);
 
     let rename_action = gio::SimpleAction::new("rename", None);
     let state_rename = state.clone();
@@ -644,10 +1069,56 @@ fn build_tab(
     });
     action_group.add_action(&select_all_action);
 
+    let select_pattern_action = gio::SimpleAction::new("select-pattern", None);
+    let state_select_pattern = state.clone();
+    let window_select_pattern = window.clone();
+    select_pattern_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_select_pattern) {
+            return;
+        }
+        let state = state_select_pattern.clone();
+        crate::ui::dialogs::prompt_pattern(
+            Some(&window_select_pattern.clone().upcast::<gtk::Window>()),
+            move |patterns, add| state.select_by_pattern(&patterns, add),
+        );
+    });
+    action_group.add_action(&select_pattern_action);
+
+    let invert_selection_action = gio::SimpleAction::new("invert-selection", None);
+    let state_invert = state.clone();
+    let window_invert = window.clone();
+    invert_selection_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_invert) {
+            return;
+        }
+        state_invert.invert_selection();
+    });
+    action_group.add_action(&invert_selection_action);
+
+    let select_same_type_action = gio::SimpleAction::new("select-same-type", None);
+    select_same_type_action.set_enabled(false);
+    let state_same_type = state.clone();
+    let window_same_type = window.clone();
+    select_same_type_action.connect_activate(move |_, _| {
+        if text_input_has_focus(&window_same_type) {
+            return;
+        }
+        state_same_type.select_same_type();
+    });
+    action_group.add_action(&select_same_type_action);
+
     let clear_selection_action = gio::SimpleAction::new("clear-selection", None);
     let selection_model_clear = selection_model.clone();
     let window_clear_selection = window.clone();
+    let filter_bar_escape = filter_bar.clone();
     clear_selection_action.connect_activate(move |_, _| {
+        // Escape is an app accelerator, so it reaches here before the filter
+        // entry's own handler would see it: close (and thereby clear) the
+        // filter bar first.
+        if filter_bar_escape.is_search_mode() && text_input_has_focus(&window_clear_selection) {
+            filter_bar_escape.set_search_mode(false);
+            return;
+        }
         if text_input_has_focus(&window_clear_selection) {
             return;
         }
@@ -702,6 +1173,13 @@ fn build_tab(
             return;
         }
         let paths = state_properties.selected_paths();
+        if paths.len() > 1 {
+            crate::ui::properties_dialog::show_properties_multi(
+                Some(&window_properties.clone().upcast::<gtk::Window>()),
+                &paths,
+            );
+            return;
+        }
         let entry = if paths.len() == 1 {
             entry_from_path(&paths[0])
         } else {
@@ -802,8 +1280,11 @@ fn build_tab(
     // Stateful boolean "compact-view" action: a boolean-stateful action
     // renders as a checkable menu item automatically in a PopoverMenu, no
     // special menu-building needed beyond the plain `append` above.
-    let compact_view_action =
-        gio::SimpleAction::new_stateful("compact-view", None, &false.to_variant());
+    let compact_view_action = gio::SimpleAction::new_stateful(
+        "compact-view",
+        None,
+        &state.config().snapshot().settings.compact_view.to_variant(),
+    );
     let state_compact_view = state.clone();
     compact_view_action.connect_activate(move |action, _parameter| {
         let current = action
@@ -884,6 +1365,88 @@ fn build_tab(
         });
         action_group.add_action(&action);
     }
+
+    // Stateful boolean "show-hidden" / "folders-first" actions, same idiom as
+    // compact-view, but initialised from the persisted setting. The
+    // AppState setters apply them to every open tab and resync each tab's
+    // action state.
+    let initial_settings = state.config().snapshot().settings.clone();
+    let show_hidden_action = gio::SimpleAction::new_stateful(
+        "show-hidden",
+        None,
+        &initial_settings.show_hidden.to_variant(),
+    );
+    let state_show_hidden = state.clone();
+    show_hidden_action.connect_activate(move |action, _parameter| {
+        let current = action
+            .state()
+            .and_then(|v| v.get::<bool>())
+            .unwrap_or(false);
+        state_show_hidden.set_show_hidden(!current);
+    });
+    action_group.add_action(&show_hidden_action);
+
+    let folders_first_action = gio::SimpleAction::new_stateful(
+        "folders-first",
+        None,
+        &initial_settings.folders_first.to_variant(),
+    );
+    let state_folders_first = state.clone();
+    folders_first_action.connect_activate(move |action, _parameter| {
+        let current = action.state().and_then(|v| v.get::<bool>()).unwrap_or(true);
+        state_folders_first.set_folders_first(!current);
+    });
+    action_group.add_action(&folders_first_action);
+
+    // Ctrl+F: reveal the in-folder filter bar and focus its entry.
+    let filter_action = gio::SimpleAction::new("filter", None);
+    let filter_bar_open = filter_bar.clone();
+    let filter_entry_open = filter_entry.clone();
+    filter_action.connect_activate(move |_, _| {
+        filter_bar_open.set_search_mode(true);
+        filter_entry_open.grab_focus();
+        filter_entry_open.select_region(0, -1);
+    });
+    action_group.add_action(&filter_action);
+
+    // Zoom (icon/thumbnail size), shared across tabs via the config.
+    for (name, delta) in [("zoom-in", 1), ("zoom-out", -1)] {
+        let zoom_action = gio::SimpleAction::new(name, None);
+        let state_zoom = state.clone();
+        zoom_action.connect_activate(move |_, _| state_zoom.zoom_by(delta));
+        action_group.add_action(&zoom_action);
+    }
+    let zoom_reset_action = gio::SimpleAction::new("zoom-reset", None);
+    let state_zoom_reset = state.clone();
+    zoom_reset_action.connect_activate(move |_, _| state_zoom_reset.set_zoom_level(0));
+    action_group.add_action(&zoom_reset_action);
+
+    // Ctrl+scroll over the file view zooms. Capture phase so the
+    // ScrolledWindow doesn't consume the wheel first; smooth-scroll deltas
+    // are accumulated so one trackpad swipe is a step or two, not a dive to
+    // the zoom limit.
+    let state_wheel = state.clone();
+    let wheel_accum = std::rc::Rc::new(std::cell::Cell::new(0.0f64));
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+    wheel.connect_scroll(move |controller, _dx, dy| {
+        if !controller
+            .current_event_state()
+            .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+        {
+            return glib::Propagation::Proceed;
+        }
+        let total = wheel_accum.get() + dy;
+        if total.abs() >= 1.0 {
+            // Wheel up (negative dy) zooms in.
+            state_wheel.zoom_by(if total < 0.0 { 1 } else { -1 });
+            wheel_accum.set(0.0);
+        } else {
+            wheel_accum.set(total);
+        }
+        glib::Propagation::Stop
+    });
+    view_stack.add_controller(wheel);
 
     let open_settings_action = gio::SimpleAction::new("open-settings", None);
     let state_settings = state.clone();
@@ -973,37 +1536,113 @@ fn build_tab(
     });
     action_group.add_action(&quick_open_action);
 
-    // App-level accelerators: idempotent to call once per tab (same
-    // action-name -> keybinding mapping every time), but only actually
-    // needs to run once. Left here rather than hoisted to `build_window`
-    // so `build_tab` stays a single self-contained unit - redundant calls
-    // on tab 2+ are harmless.
-    app.set_accels_for_action("win.new-folder", &["<Ctrl><Shift>n"]);
-    app.set_accels_for_action("win.rename", &["F2"]);
-    app.set_accels_for_action("win.bulk-rename", &["<Ctrl>F2"]);
-    app.set_accels_for_action("win.delete", &["Delete"]);
-    app.set_accels_for_action("win.delete-permanent", &["<Shift>Delete"]);
-    app.set_accels_for_action("win.copy", &["<Ctrl>c"]);
-    app.set_accels_for_action("win.cut", &["<Ctrl>x"]);
-    app.set_accels_for_action("win.paste", &["<Ctrl>v"]);
-    app.set_accels_for_action("win.undo", &["<Ctrl>z"]);
-    app.set_accels_for_action("win.redo", &["<Ctrl><Shift>z", "<Ctrl>y"]);
-    app.set_accels_for_action("win.select-all", &["<Ctrl>a"]);
-    app.set_accels_for_action("win.clear-selection", &["Escape"]);
-    app.set_accels_for_action("win.refresh", &["F5"]);
-    app.set_accels_for_action("win.properties", &["<Alt>Return"]);
-    app.set_accels_for_action("win.add-bookmark", &["<Ctrl>d"]);
-    app.set_accels_for_action("win.open-settings", &["<Ctrl>comma"]);
-    app.set_accels_for_action("win.quick-open", &["<Ctrl>k"]);
+    // History/navigation actions. These are plain forwards to `AppState`;
+    // no `text_input_has_focus` guard since none of these keys mean anything
+    // inside a text entry.
+    let go_back_action = gio::SimpleAction::new("go-back", None);
+    let state_go_back = state.clone();
+    go_back_action.connect_activate(move |_, _| state_go_back.go_back());
+    action_group.add_action(&go_back_action);
+
+    let go_forward_action = gio::SimpleAction::new("go-forward", None);
+    let state_go_forward = state.clone();
+    go_forward_action.connect_activate(move |_, _| state_go_forward.go_forward());
+    action_group.add_action(&go_forward_action);
+
+    let go_up_action = gio::SimpleAction::new("go-up", None);
+    let state_go_up = state.clone();
+    go_up_action.connect_activate(move |_, _| state_go_up.go_up());
+    action_group.add_action(&go_up_action);
+
+    let go_home_action = gio::SimpleAction::new("go-home", None);
+    let state_go_home = state.clone();
+    go_home_action.connect_activate(move |_, _| {
+        if let Some(dirs) = directories::BaseDirs::new() {
+            state_go_home.navigate_to(dirs.home_dir().to_path_buf());
+        }
+    });
+    action_group.add_action(&go_home_action);
+
+    let focus_location_action = gio::SimpleAction::new("focus-location", None);
+    let address_entry_focus = address_entry.clone();
+    focus_location_action.connect_activate(move |_, _| {
+        address_entry_focus.grab_focus();
+        address_entry_focus.select_region(0, -1);
+    });
+    action_group.add_action(&focus_location_action);
+
+    // Only meaningful for a single selected folder; its enabled state is
+    // kept in sync from the selection-changed handler above.
+    let open_in_new_tab_action = gio::SimpleAction::new("open-in-new-tab", None);
+    open_in_new_tab_action.set_enabled(false);
+    let state_open_in_tab = state.clone();
+    let app_open_in_tab = app.clone();
+    open_in_new_tab_action.connect_activate(move |_, _| {
+        let paths = state_open_in_tab.selected_paths();
+        if let [path] = paths.as_slice()
+            && path.is_dir()
+        {
+            gio::prelude::ActionGroupExt::activate_action(
+                &app_open_in_tab,
+                "open-tab-at",
+                Some(&path.to_variant()),
+            );
+        }
+    });
+    action_group.add_action(&open_in_new_tab_action);
+
+    // Backspace = up, but only from the file views: it's attached to them
+    // (bubble phase) rather than registered as an accelerator, so address
+    // bar / dialog entries keep their normal Backspace.
+    for view in [
+        column_view.clone().upcast::<gtk::Widget>(),
+        grid_view.clone().upcast::<gtk::Widget>(),
+    ] {
+        let state_backspace = state.clone();
+        let backspace = gtk::EventControllerKey::new();
+        backspace.connect_key_pressed(move |_, keyval, _, modifiers| {
+            let plain = !modifiers.intersects(
+                gtk::gdk::ModifierType::CONTROL_MASK
+                    | gtk::gdk::ModifierType::ALT_MASK
+                    | gtk::gdk::ModifierType::SHIFT_MASK,
+            );
+            if keyval == gtk::gdk::Key::BackSpace && plain {
+                state_backspace.go_up();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        view.add_controller(backspace);
+    }
+
+    // Mouse side buttons (8 = back, 9 = forward) anywhere over the tab.
+    // Capture phase so a row/entry that claims clicks can't swallow them.
+    let state_mouse_nav = state.clone();
+    let mouse_nav = gtk::GestureClick::new();
+    mouse_nav.set_button(0);
+    mouse_nav.set_propagation_phase(gtk::PropagationPhase::Capture);
+    mouse_nav.connect_pressed(move |gesture, _, _, _| match gesture.current_button() {
+        8 => state_mouse_nav.go_back(),
+        9 => state_mouse_nav.go_forward(),
+        _ => {}
+    });
+    toolbar_view.add_controller(mouse_nav);
 
     let context_menu = gio::Menu::new();
     context_menu.append(Some("Open"), Some("win.open"));
+    context_menu.append(Some("Open in New Tab"), Some("win.open-in-new-tab"));
     context_menu.append(Some("Open With\u{2026}"), Some("win.open-with"));
 
     let clipboard_section = gio::Menu::new();
     clipboard_section.append(Some("Cut"), Some("win.cut"));
     clipboard_section.append(Some("Copy"), Some("win.copy"));
     clipboard_section.append(Some("Paste"), Some("win.paste"));
+    clipboard_section.append(Some("Duplicate"), Some("win.duplicate"));
+    clipboard_section.append(Some("Copy To\u{2026}"), Some("win.copy-to"));
+    clipboard_section.append(Some("Move To\u{2026}"), Some("win.move-to"));
+    clipboard_section.append(Some("Copy Path"), Some("win.copy-path"));
+    clipboard_section.append(Some("Copy Name"), Some("win.copy-name"));
     context_menu.append_section(None, &clipboard_section);
 
     let undo_redo_section = gio::Menu::new();
@@ -1018,8 +1657,23 @@ fn build_tab(
     modify_section.append(Some("Delete Permanently"), Some("win.delete-permanent"));
     context_menu.append_section(None, &modify_section);
 
+    let selection_section = gio::Menu::new();
+    selection_section.append(
+        Some("Select by Pattern\u{2026}"),
+        Some("win.select-pattern"),
+    );
+    selection_section.append(Some("Invert Selection"), Some("win.invert-selection"));
+    selection_section.append(
+        Some("Select All of Same Type"),
+        Some("win.select-same-type"),
+    );
+    context_menu.append_section(None, &selection_section);
+
     let new_section = gio::Menu::new();
     new_section.append(Some("New Folder"), Some("win.new-folder"));
+    new_section.append(Some("New File"), Some("win.new-file"));
+    new_section.append(Some("Create Link"), Some("win.create-link"));
+    new_section.append(Some("Open Terminal Here"), Some("win.open-terminal"));
     context_menu.append_section(None, &new_section);
 
     let properties_section = gio::Menu::new();

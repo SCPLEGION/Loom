@@ -19,7 +19,7 @@ sell the project, it's meant to say plainly where it stands.
 | Feature | This app | Thunar | Nautilus |
 |---|---|---|---|
 | Tabs | Yes (new tab opens at the currently-selected tab's directory) | Yes, mature | Yes, mature |
-| Bulk rename | Yes (find/replace, sequential numbering, undoable as one batch) | Yes - this is Thunar's signature feature, more mature (regex support, more patterns) | Basic (select multiple, rename with a numbered pattern) - less capable than Thunar's or this app's |
+| Bulk rename | Yes (find/replace with optional regex and `$1` captures, sequential numbering with start/padding, case transform, prefix/suffix, live preview, undoable as one batch) | Yes - this is Thunar's signature feature, more mature (regex support, more patterns) | Basic (select multiple, rename with a numbered pattern) - less capable than Thunar's or this app's |
 | Real image thumbnails | Yes, built in (`gdk_pixbuf`, no daemon) | Yes, but requires `tumblerd` running separately | Yes, built in |
 | Grid/icon view | Yes | Yes | Yes |
 | Archive extract | Yes - `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz`/`.tbz2`, `.7z`, `.rar` (via the system's `unrar` tool - RAR is proprietary, so unlike the other five formats this one shells out rather than using a Rust decoder, and has no decompression-bomb guard of its own since `unrar` controls its own extraction) | Yes, via file-roller/xarchiver | Yes, via libarchive |

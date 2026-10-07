@@ -601,9 +601,14 @@ mod tests {
             _state_cell,
             _grid_view,
             _stack,
-            _optional_columns,
+            optional_columns,
             sort_model,
         ) = crate::ui::file_view::build_file_view(config.clone());
+        let type_col = optional_columns
+            .iter()
+            .find(|(id, _)| *id == "type")
+            .map(|(_, column)| column.clone())
+            .expect("type column exists");
         Some(AppState::new(
             store,
             selection_model,
@@ -618,6 +623,7 @@ mod tests {
             name_col,
             size_col,
             mod_col,
+            type_col,
             sort_model,
             // No persistent stores in tests: every call site treats all
             // three as optional, so this exercises the "running without

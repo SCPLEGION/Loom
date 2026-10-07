@@ -21,6 +21,162 @@ pub async fn create_unique_folder(parent: PathBuf) -> std::io::Result<PathBuf> {
     .expect("create_unique_folder task panicked")
 }
 
+/// Creates an empty "New File" (then "New File (1)", ...) in `parent`.
+/// Uses `create_new` (O_EXCL) so a file that appears between the probe and
+/// the create is never clobbered - the loop just moves on to the next name.
+pub async fn create_unique_file(parent: PathBuf) -> std::io::Result<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        let mut name = "New File".to_string();
+        let mut n = 1u32;
+        loop {
+            let candidate = parent.join(&name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(_) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    name = format!("New File ({})", n);
+                    n += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    })
+    .await
+    .expect("create_unique_file task panicked")
+}
+
+/// Creates an empty file at the exact path, failing if it exists - used to
+/// redo a file creation.
+pub async fn create_file_exact(path: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map(|_| ())
+    })
+    .await
+    .expect("create_file_exact task panicked")
+}
+
+/// Splits a file name into `(stem, extension-with-dot)` for the "(copy)"
+/// suffix: only the last extension counts (`archive.tar.gz` ->
+/// `archive.tar` + `.gz`), directories never have one, and a leading dot
+/// alone (`.bashrc`) is part of the stem.
+fn split_copy_name(name: &str, is_dir: bool) -> (&str, &str) {
+    if is_dir {
+        return (name, "");
+    }
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => name.split_at(i),
+        _ => (name, ""),
+    }
+}
+
+/// `name (suffix).ext` for attempt `n` (1 -> `name (copy).ext`, 2 ->
+/// `name (copy 2).ext`). `suffix` is the label, e.g. `"copy"` or `"link"`.
+pub fn suffixed_name(name: &str, is_dir: bool, suffix: &str, n: u32) -> String {
+    let (stem, ext) = split_copy_name(name, is_dir);
+    if n <= 1 {
+        format!("{stem} ({suffix}){ext}")
+    } else {
+        format!("{stem} ({suffix} {n}){ext}")
+    }
+}
+
+/// First `suffixed_name` in `dir` that doesn't exist yet (dangling symlinks
+/// count as existing).
+fn unique_suffixed_path(dir: &Path, name: &str, is_dir: bool, suffix: &str) -> PathBuf {
+    (1u32..)
+        .map(|n| dir.join(suffixed_name(name, is_dir, suffix, n)))
+        .find(|p| p.symlink_metadata().is_err())
+        .expect("unbounded range")
+}
+
+/// Duplicates each path next to itself as `name (copy).ext` (recursively
+/// for folders). Returns the `(source, copy)` pairs created so the caller
+/// can build an undo entry; on error the copies made so far are kept.
+pub async fn duplicate_paths(
+    sources: Vec<PathBuf>,
+) -> (Vec<(PathBuf, PathBuf)>, Option<std::io::Error>) {
+    tokio::task::spawn_blocking(move || {
+        let mut done = Vec::new();
+        for src in sources {
+            let (Some(parent), Some(name)) = (src.parent(), src.file_name()) else {
+                continue;
+            };
+            let dst = unique_suffixed_path(
+                parent,
+                &name.to_string_lossy(),
+                src.symlink_metadata().is_ok_and(|m| m.is_dir()),
+                "copy",
+            );
+            if let Err(e) = copy_recursive(&src, &dst) {
+                return (done, Some(e));
+            }
+            done.push((src, dst));
+        }
+        (done, None)
+    })
+    .await
+    .expect("duplicate_paths task panicked")
+}
+
+/// Copies `src` to the exact path `dst` - used to redo a duplicate.
+pub async fn copy_exact(src: PathBuf, dst: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || copy_recursive(&src, &dst))
+        .await
+        .expect("copy_exact task panicked")
+}
+
+/// Creates a symlink `link` -> `target` - used to redo a link creation.
+pub async fn symlink_exact(target: PathBuf, link: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || std::os::unix::fs::symlink(&target, &link))
+        .await
+        .expect("symlink_exact task panicked")
+}
+
+/// Creates `name (link)` symlinks in `dir`, one per source, each pointing
+/// at the source's absolute path. Returns the `(target, link)` pairs
+/// created; on error the links made so far are kept.
+pub async fn create_links(
+    sources: Vec<PathBuf>,
+    dir: PathBuf,
+) -> (Vec<(PathBuf, PathBuf)>, Option<std::io::Error>) {
+    tokio::task::spawn_blocking(move || {
+        let mut done = Vec::new();
+        for src in sources {
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            let target = if src.is_absolute() {
+                src.clone()
+            } else {
+                match std::fs::canonicalize(&src) {
+                    Ok(p) => p,
+                    Err(e) => return (done, Some(e)),
+                }
+            };
+            let link = unique_suffixed_path(
+                &dir,
+                &name.to_string_lossy(),
+                src.symlink_metadata().is_ok_and(|m| m.is_dir()),
+                "link",
+            );
+            if let Err(e) = std::os::unix::fs::symlink(&target, &link) {
+                return (done, Some(e));
+            }
+            done.push((target, link));
+        }
+        (done, None)
+    })
+    .await
+    .expect("create_links task panicked")
+}
+
 pub async fn rename(path: PathBuf, new_name: String) -> std::io::Result<PathBuf> {
     tokio::task::spawn_blocking(move || {
         let parent = path.parent().ok_or_else(|| {
@@ -170,7 +326,9 @@ pub async fn create_dir_exact(path: PathBuf) -> std::io::Result<()> {
 pub async fn delete_permanently(paths: Vec<PathBuf>) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
         for path in &paths {
-            if path.is_dir() {
+            // symlink_metadata: a symlink to a directory must be unlinked,
+            // never descended into (undo of "Create Link" relies on this).
+            if path.symlink_metadata()?.is_dir() {
                 std::fs::remove_dir_all(path)?;
             } else {
                 std::fs::remove_file(path)?;
@@ -260,6 +418,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn copy_names_follow_the_documented_shapes() {
+        assert_eq!(suffixed_name("a.txt", false, "copy", 1), "a (copy).txt");
+        assert_eq!(suffixed_name("a.txt", false, "copy", 2), "a (copy 2).txt");
+        assert_eq!(suffixed_name("a.txt", false, "copy", 3), "a (copy 3).txt");
+        assert_eq!(suffixed_name("dir.d", true, "copy", 1), "dir.d (copy)");
+        assert_eq!(suffixed_name(".bashrc", false, "copy", 1), ".bashrc (copy)");
+        assert_eq!(
+            suffixed_name("archive.tar.gz", false, "copy", 1),
+            "archive.tar (copy).gz"
+        );
+        assert_eq!(suffixed_name("noext", false, "copy", 2), "noext (copy 2)");
+        assert_eq!(
+            suffixed_name("trailing.", false, "copy", 1),
+            "trailing. (copy)"
+        );
+        assert_eq!(suffixed_name("a.txt", false, "link", 1), "a (link).txt");
+    }
+
+    #[tokio::test]
+    async fn create_unique_file_never_clobbers() {
+        let dir = scratch_dir("new_file");
+        std::fs::write(dir.join("New File"), b"keep").unwrap();
+        let made = create_unique_file(dir.clone()).await.unwrap();
+        assert_eq!(made, dir.join("New File (1)"));
+        assert_eq!(std::fs::read(dir.join("New File")).unwrap(), b"keep");
+        assert!(create_file_exact(made).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn duplicate_copies_files_and_folders_with_unique_names() {
+        let dir = scratch_dir("duplicate");
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("d/sub")).unwrap();
+        std::fs::write(dir.join("d/sub/f"), b"y").unwrap();
+
+        let (done, err) = duplicate_paths(vec![dir.join("a.txt"), dir.join("d")]).await;
+        assert!(err.is_none());
+        assert_eq!(done[0].1, dir.join("a (copy).txt"));
+        assert_eq!(done[1].1, dir.join("d (copy)"));
+        assert_eq!(std::fs::read(dir.join("d (copy)/sub/f")).unwrap(), b"y");
+
+        let (again, _) = duplicate_paths(vec![dir.join("a.txt")]).await;
+        assert_eq!(again[0].1, dir.join("a (copy 2).txt"));
+    }
+
+    #[tokio::test]
+    async fn links_point_at_absolute_targets_and_undo_removes_only_the_link() {
+        let dir = scratch_dir("links");
+        std::fs::create_dir_all(dir.join("target_dir")).unwrap();
+        std::fs::write(dir.join("target_dir/keep"), b"k").unwrap();
+        let (done, err) = create_links(vec![dir.join("target_dir")], dir.clone()).await;
+        assert!(err.is_none());
+        let link = &done[0].1;
+        assert_eq!(link, &dir.join("target_dir (link)"));
+        assert_eq!(std::fs::read_link(link).unwrap(), dir.join("target_dir"));
+
+        delete_permanently(vec![link.clone()]).await.unwrap();
+        assert!(link.symlink_metadata().is_err());
+        assert!(dir.join("target_dir/keep").exists());
     }
 
     #[tokio::test]

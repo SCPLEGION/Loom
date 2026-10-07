@@ -31,7 +31,7 @@ zmierzonym opóźnieniem startu (~377 ms vs ~273 ms Thunar / ~292 ms Nautilus).
   language-agnostic, żeby w przyszłości dołożyć backend JS/Python bez
   przepisywania reszty aplikacji.
 - Nautilus nie ma wbudowanego podglądu kodu z podświetlaniem składni — ten
-  projekt ma go wbudowanego (`syntect`, do 512 KB, `src/ui/preview_pane.rs`).
+  projekt ma go wbudowanego (`syntect`, pierwsze 512 KB, `src/ui/preview_pane.rs`; pod podglądem linia metadanych: wymiary/format obrazu, liczba linii + kodowanie tekstu, liczba elementów folderu, w innym razie MIME + rozmiar — formatowanie w `core/preview_info.rs`).
 - Thunar wymaga osobnego demona `tumblerd` do miniatur — tu miniatury
   działają "in-process" przez `gdk_pixbuf` bez dodatkowego procesu.
 - Obydwa konkurenci nie mają jawnie przetestowanej, udokumentowanej ochrony
@@ -350,7 +350,7 @@ Loom/
         ├── quick_open.rs   (283 linie) — Ctrl+K: fuzzy search ścieżek + treści configów
         ├── category_rule_dialog.rs(272)— formularz edycji jednej CategoryRule
         ├── preview_pane.rs (268 linii) — panel podglądu (syntect / obraz / pusty)
-        ├── properties_dialog.rs(263)   — właściwości pliku + edytor chmod
+        ├── properties_dialog.rs        — właściwości pliku (rozmiar folderu liczony asynchronicznie przez `core/folder_size.rs`, sumy kontrolne SHA-256/MD5 przez `core/checksum.rs`, Kopiuj ścieżkę, wymiary obrazu, cel symlinku, czas utworzenia/dostępu, podsumowanie wielu zaznaczonych elementów) + edytor chmod
         ├── connect_server_dialog.rs(251)— "Connect to Server" (GVfs mount)
         ├── recent_dialog.rs(241 linii) — dialog "Recent" (gtk::RecentManager)
         ├── trash_dialog.rs (239 linii) — dialog kosza (restore/delete/empty)
@@ -531,18 +531,31 @@ steruje poziomem logów (`tracing_subscriber`).
 |---|---|---|
 | `app.new-tab` | `Ctrl+T` | nowa karta w katalogu aktualnie wybranej karty |
 | `app.close-tab` | `Ctrl+W` | zamyka kartę (odmawia dla ostatniej) |
+| `app.reopen-closed-tab` | `Ctrl+Shift+T` | przywraca ostatnio zamkniętą kartę (stos max 10 katalogów) |
+| `app.next-tab` / `app.prev-tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+PageDown` / `Ctrl+PageUp` | następna / poprzednia karta (zawijanie) |
+| `app.goto-tab` (parametr int32) | `Alt+1`…`Alt+9` | karta N (`Alt+9` = ostatnia) |
+| `app.open-tab-at` (parametr bytestring = ścieżka) | — | nowa karta w podanym katalogu (środkowy klik na folderze, „Open in New Tab”) |
 
 **`win.*`** (per-karta, `SimpleActionGroup` na korzeniu widżetu karty):
 | Akcja | Skrót | Opis |
 |---|---|---|
 | `win.new-folder` | `Ctrl+Shift+N` | nowy folder |
-| `win.rename` | `F2` | zmiana nazwy |
-| `win.bulk-rename` | `Ctrl+F2` | masowa zmiana nazw |
+| `win.new-file` | `Ctrl+Alt+N` | nowy pusty plik „New File” (`create_new`/O_EXCL, kolejne „New File (1)”…); po utworzeniu zaznaczenie + monit o zmianę nazwy; undo (`UndoOp::Created`) |
+| `win.duplicate` | `Ctrl+Shift+D` | duplikuje zaznaczenie obok oryginału jako `nazwa (copy).ext` / `(copy 2)` (rekurencyjnie, w tle; `file_ops::suffixed_name`); undo |
+| `win.create-link` | — (menu kontekstowe) | symlink `nazwa (link)` w bieżącym katalogu wskazujący na absolutną ścieżkę; undo |
+| `win.copy-path` / `win.copy-name` | `Ctrl+Shift+C` / — | ścieżki / nazwy zaznaczenia (rozdzielone `\n`) do schowka GDK; `copy-path` bez zaznaczenia kopiuje bieżący katalog |
+| `win.copy-to` / `win.move-to` | — (menu kontekstowe) | `gtk::FileDialog::select_folder`, potem ta sama ścieżka (undo) co wklejanie / `move_paths_into` |
+| `win.open-terminal` | `F4` | terminal w zaznaczonym folderze lub bieżącym katalogu; `Settings.terminal_command` (program + argumenty dzielone po spacjach, bez powłoki) albo autodetekcja: `$TERMINAL`, xdg-terminal-exec, kgx, gnome-terminal, ptyxis, foot, alacritty, kitty, wezterm, konsole, xfce4-terminal, xterm (`core/terminal.rs`) |
+| `win.rename` | `F2` | zmiana nazwy; zaznacza tylko trzon nazwy bez ostatniego rozszerzenia (foldery i dotfile’e w całości; zakres w znakach, `core/rename_name.rs::stem_selection`) |
+| `win.bulk-rename` | `Ctrl+F2` | masowa zmiana nazw: znajdź/zamień (opcjonalnie regex z `$1`, błąd inline blokuje Zastosuj) albo numeracja (start + liczba cyfr); wspólnie: zmiana wielkości liter trzonu (Keep/lower/UPPER/Title), prefiks i sufiks (przed rozszerzeniem); logika w `core/rename_name.rs`, jedna paczka undo |
 | `win.delete` | `Delete` | do kosza |
 | `win.delete-permanent` | `Shift+Delete` | trwałe usunięcie |
-| `win.copy` / `win.cut` / `win.paste` | `Ctrl+C`/`X`/`V` | schowek |
+| `win.copy` / `win.cut` / `win.paste` | `Ctrl+C`/`X`/`V` | schowek wewnętrzny + publikacja w schowku systemowym (`x-special/gnome-copied-files`, `text/uri-list`, tekst); wklejanie preferuje pliki z cudzego schowka (`!is_local()`), parsowanie w `core/clipboard_fmt.rs` |
 | `win.undo` / `win.redo` | `Ctrl+Z` / `Ctrl+Shift+Z`,`Ctrl+Y` | cofnij/ponów |
 | `win.select-all` / `win.clear-selection` | `Ctrl+A` / `Escape` | zaznaczenie |
+| `win.select-pattern` | `Ctrl+S` (menu kontekstowe) | „Select by Pattern”: globy rozdzielone `;` (`*`, `?`, `[a-z]`, bez rozróżniania wielkości liter, `core/glob.rs`) + opcja „Add to current selection”; działa na widocznej liście, toast z liczbą |
+| `win.invert-selection` | `Ctrl+Shift+I` (menu kontekstowe) | odwraca zaznaczenie widocznych elementów |
+| `win.select-same-type` | — (menu kontekstowe, aktywna przy dokładnie 1 zaznaczonym) | zaznacza widoczne elementy z tym samym rozszerzeniem (małe litery); dla folderu wszystkie foldery |
 | `win.open` / `win.open-with` | — | otwórz / otwórz za pomocą |
 | `win.refresh` | `F5` | odśwież |
 | `win.properties` | `Alt+Return` | właściwości |
@@ -551,21 +564,30 @@ steruje poziomem logów (`tracing_subscriber`).
 | `win.group-by` (stateful string: `none`/`date`) | — | grupowanie |
 | `win.view-mode` (stateful string: `list`/`grid`) | — | tryb widoku |
 | `win.compact-view` (stateful bool) | — | widok kompaktowy |
-| `win.show-preview` (stateful bool) | — | panel podglądu |
+| `win.show-preview` (stateful bool) | `F3` | panel podglądu (F3, nie Spacja — Spacja zaznacza/aktywuje w liście i koliduje z type-ahead) |
 | `win.col-type/permissions/owner/group` (stateful bool ×4) | — | opcjonalne kolumny |
+| `win.show-hidden` (stateful bool, `Settings.show_hidden`) | `Ctrl+H` | pokaż/ukryj pliki ukryte (kropkowe); filtr w `AppState::populate_store`, dotyczy wszystkich kart |
+| `win.folders-first` (stateful bool, `Settings.folders_first`, domyślnie true) | — | foldery przed plikami (sortery Name/Type/grupowanie) |
+| `win.filter` | `Ctrl+F` | pasek filtra w folderze (`gtk::SearchBar`), podciąg bez rozróżniania wielkości liter; `Escape` / nawigacja czyści |
+| `win.zoom-in` / `win.zoom-out` / `win.zoom-reset` | `Ctrl+Plus`,`Ctrl+=`,`Ctrl+NumPlus` / `Ctrl+-`,`Ctrl+NumMinus` / `Ctrl+0` (+ `Ctrl`+kółko myszy) | rozmiar ikon/miniatur (`Settings.zoom_level`, −2…+3) |
 | `win.open-settings` | `Ctrl+,` | ustawienia |
 | `win.connect-to-server` | — | GVfs mount |
 | `win.organize-now` | — | uruchom Organize |
 | `win.extract-archive` | — | rozpakuj zaznaczone archiwum |
 | `win.compress` (parametr string: `zip`/`targz`/`7z`) | — | kompresja |
 | `win.quick-open` | `Ctrl+K` | fuzzy search |
+| `win.go-back` / `win.go-forward` | `Alt+←` / `Alt+→` (też przyciski myszy 8/9) | historia |
+| `win.go-up` | `Alt+↑`, `Backspace` (tylko gdy fokus w widoku plików) | katalog nadrzędny |
+| `win.go-home` | `Alt+Home` (+ przycisk Home na pasku) | katalog domowy |
+| `win.focus-location` | `Ctrl+L` | fokus + zaznaczenie paska adresu (Tab = dopełnianie ścieżki) |
+| `win.open-in-new-tab` | — (menu kontekstowe) | otwiera zaznaczony folder w nowej karcie |
 | `win.custom-action` (parametr UINT64 = id) | — | uruchom Custom Action |
 | `win.plugin-action` (parametr string = id pluginu.n) | — | **tylko pierwsza karta**: dispatcher akcji z pluginów |
 
 ### 6.3 Publiczne API `core/` (wybrane, kluczowe dla integracji)
 Pełna lista sygnatur — patrz sekcja 4/kod źródłowy; najważniejsze punkty
 wejścia z perspektywy warstwy `ui/`:
-- `AppState::new(...) -> Self` — konstruktor (14 parametrów,
+- `AppState::new(...) -> Self` — konstruktor (16 parametrów,
   `#[allow(clippy::too_many_arguments)]`).
 - `AppState::{navigate_to, go_back, go_forward, go_up, current_dir,
   selected_paths, refresh}` — nawigacja.
@@ -625,6 +647,28 @@ capability" **nie** demonstruje `api.prompt`, `api.read_file`,
 `api.write_file`, `api.refresh`, `api.navigate` ani eventów `startup`/
 `files-pasted`.
 
+### 6.x Skróty klawiszowe i akcje aplikacji
+
+Wszystkie akceleratory pochodzą z jednej tabeli `SHORTCUTS` w
+`src/ui/shortcuts.rs` — ta sama tabela rejestruje je w aplikacji
+(`shortcuts::register`) i buduje okno **Skróty klawiszowe**
+(`adw::ShortcutsDialog`, sekcje Navigation/Tabs/Files/Selection/View/Search &
+Tools), więc nie mogą się rozjechać (test jednostkowy pilnuje, że każda akcja
+ma akcelerator i żaden nie występuje dwa razy).
+
+| Akcja | Skrót | Opis |
+|---|---|---|
+| `app.show-shortcuts` | `F1`, `Ctrl+?` | okno skrótów (także w menu głównym) |
+| `app.about` | — | okno „O programie” (`adw::AboutDialog`, GPL-3.0, menu główne) |
+| `app.new-tab` / `app.close-tab` / `app.reopen-closed-tab` | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | karty |
+| `app.next-tab` / `app.prev-tab` | `Ctrl+Tab`,`Ctrl+PgDn` / `Ctrl+Shift+Tab`,`Ctrl+PgUp` | przełączanie kart |
+| `app.goto-tab(N)` | `Alt+1`…`Alt+8`, `Alt+9` = ostatnia | skok do karty |
+
+Pozostałe skróty (`win.*`) opisano w tabeli powyżej. Karty mają tytuł =
+nazwa katalogu i tooltip = pełna ścieżka, aktualizowane przy nawigacji
+(`AppState::set_on_dir_changed`). Toasty po rozpakowaniu/kompresji mają
+przycisk „Show” (`AppState::show_toast_with_reveal`) zaznaczający wynik.
+
 ---
 
 ## 7. Konfiguracja
@@ -660,6 +704,16 @@ pub struct Settings {
     disabled_plugins: Vec<String>,
     visible_columns: Vec<String>,         // "type"/"permissions"/"owner"/"group"
     network_history: Vec<String>,         // max 8, najnowszy pierwszy
+    show_hidden: bool,                    // domyślnie false
+    folders_first: bool,                  // domyślnie true
+    zoom_level: i32,                      // −2…+3, domyślnie 0
+    terminal_command: Option<String>,     // None = autodetekcja
+    window_width: i32,                    // 0 = domyślny rozmiar (1000x700)
+    window_height: i32,
+    window_maximized: bool,               // zapisywane przy zamknięciu okna
+    restore_session: bool,                // domyślnie true
+    session_tabs: Vec<PathBuf>,           // katalogi otwartych kart przy zamknięciu
+    session_active_tab: usize,
 }
 ```
 Każde pole dodane po pierwszym wydaniu ma jawnie udokumentowane
