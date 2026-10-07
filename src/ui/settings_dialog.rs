@@ -410,6 +410,50 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
     }
     general_group.add(&smart_sort_row);
 
+    let terminal_row = adw::ActionRow::builder()
+        .title("Terminal command")
+        .subtitle(
+            "Program and optional arguments for Open Terminal Here (split on spaces, no shell)",
+        )
+        .build();
+    let terminal_entry = gtk::Entry::builder()
+        .text(
+            current
+                .settings
+                .terminal_command
+                .clone()
+                .unwrap_or_default(),
+        )
+        .placeholder_text("Auto-detect")
+        .valign(gtk::Align::Center)
+        .hexpand(true)
+        .build();
+    {
+        let config = config.clone();
+        terminal_entry.connect_changed(move |entry| {
+            let text = entry.text().trim().to_string();
+            config.update(|c| {
+                c.settings.terminal_command = if text.is_empty() { None } else { Some(text) }
+            });
+        });
+    }
+    terminal_row.add_suffix(&terminal_entry);
+    general_group.add(&terminal_row);
+
+    let restore_session_row = adw::SwitchRow::builder()
+        .title("Restore last session")
+        .subtitle("Reopen the previous session's tabs at startup (ignored when a folder is given on the command line)")
+        .active(current.settings.restore_session)
+        .build();
+    {
+        let config = config.clone();
+        restore_session_row.connect_active_notify(move |row| {
+            let active = row.is_active();
+            config.update(|c| c.settings.restore_session = active);
+        });
+    }
+    general_group.add(&restore_session_row);
+
     general_page.add(&general_group);
 
     // --- Appearance group: optional CSS theme (ui::theme). "System

@@ -93,7 +93,10 @@ fn resolve_special_dir(flag: &str, dir: Option<PathBuf>) -> PathBuf {
 /// conflicting options at the same position) rather than erroring out.
 /// `-h`/`--help` and `-V`/`--version` print and exit immediately, before any
 /// GTK/adwaita state is touched.
-fn parse_start_dir(args: impl Iterator<Item = String>) -> PathBuf {
+///
+/// Returns `None` when no directory was requested, which lets the window
+/// restore the previous session instead of opening $HOME.
+fn parse_start_dir(args: impl Iterator<Item = String>) -> Option<PathBuf> {
     let mut start_dir = None;
     for arg in args {
         match arg.as_str() {
@@ -132,7 +135,7 @@ fn parse_start_dir(args: impl Iterator<Item = String>) -> PathBuf {
             other => start_dir = Some(resolve_dir_arg(other)),
         }
     }
-    start_dir.unwrap_or_else(default_start_dir)
+    start_dir
 }
 
 fn main() -> glib::ExitCode {
@@ -144,7 +147,9 @@ fn main() -> glib::ExitCode {
     tracing_subscriber::fmt::init();
 
     // Parsed (and, for -h/-V, exited on) before touching adwaita/GTK at all.
-    let start_dir = parse_start_dir(std::env::args().skip(1));
+    let explicit_start_dir = parse_start_dir(std::env::args().skip(1));
+    let start_dir = explicit_start_dir.clone().unwrap_or_else(default_start_dir);
+    let restore_allowed = explicit_start_dir.is_none();
 
     // adw::Application (not gtk::Application) so libadwaita's style manager
     // and adaptive widgets (ToolbarView, StatusPage, ...) initialize correctly.
@@ -176,6 +181,7 @@ fn main() -> glib::ExitCode {
         ui::window::build_window(
             app,
             start_dir.clone(),
+            restore_allowed,
             config.clone(),
             crate::core::app_state::Stores {
                 folder_db,
@@ -241,12 +247,12 @@ mod tests {
         ];
         assert_eq!(
             parse_start_dir(args.into_iter()),
-            dir.canonicalize().unwrap()
+            Some(dir.canonicalize().unwrap())
         );
     }
 
     #[test]
     fn parse_start_dir_defaults_to_home_with_no_args() {
-        assert_eq!(parse_start_dir(std::iter::empty()), default_start_dir());
+        assert_eq!(parse_start_dir(std::iter::empty()), None);
     }
 }

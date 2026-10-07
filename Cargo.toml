@@ -49,6 +49,10 @@ rusqlite = { version = "0.40.1", features = ["bundled"] }
 infer = "0.19.0"       # magic-byte sniffing fallback for extensionless files
 mime_guess = "2.0.5"   # extension -> MIME
 
+# --- Checksums (Properties dialog) ---
+sha2 = "0.11.0"
+md-5 = "0.11.0"
+
 # --- Sorting / fuzzy search ---
 natord = "1.0.9"           # natural sort: "file2" before "file10"
 nucleo-matcher = "0.3.1"   # same fuzzy engine as helix/telescope-fzf-native
@@ -99,6 +103,7 @@ once_cell = "1.21.4"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 mlua = { version = "0.12.0", features = ["lua54", "vendored"] }
+regex = "1.13.1"
 
 [profile.release]
 lto = true

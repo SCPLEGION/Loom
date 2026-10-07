@@ -20,6 +20,12 @@ pub fn build_navigation_bar() -> (gtk::Box, gtk::Button, gtk::Button, gtk::Butto
     let up_button = gtk::Button::from_icon_name("go-up-symbolic");
     up_button.set_tooltip_text(Some("Up to Parent Folder"));
 
+    // Wired through the tab's `win.go-home` action rather than a returned
+    // handle, so the function's return tuple stays as it was.
+    let home_button = gtk::Button::from_icon_name("go-home-symbolic");
+    home_button.set_tooltip_text(Some("Home"));
+    home_button.set_action_name(Some("win.go-home"));
+
     let address_entry = gtk::Entry::builder()
         .hexpand(true)
         .tooltip_text("Type a path and press Enter to navigate there")
@@ -28,6 +34,7 @@ pub fn build_navigation_bar() -> (gtk::Box, gtk::Button, gtk::Button, gtk::Butto
     nav_box.append(&back_button);
     nav_box.append(&forward_button);
     nav_box.append(&up_button);
+    nav_box.append(&home_button);
     nav_box.append(&address_entry);
 
     (

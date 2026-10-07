@@ -129,6 +129,24 @@ CI (GitHub Actions, [`.github/workflows/ci.yml`](.github/workflows/ci.yml))
 runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, and a
 release build on every push and pull request.
 
+## Keyboard shortcuts
+
+Press **F1** (or `Ctrl+?`) in the app for the full list. The most useful:
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | New / close / reopen tab |
+| `Alt+1`..`Alt+9` | Jump to tab |
+| `Alt+Left` / `Alt+Right` / `Alt+Up` | Back / forward / up |
+| `Ctrl+L` | Edit location |
+| `Ctrl+K` | Quick open |
+| `Ctrl+F` | Filter this folder |
+| `Ctrl+H` | Show hidden files |
+| `F2` / `Ctrl+F2` | Rename / bulk rename |
+| `F3` | Toggle preview |
+| `F4` | Open terminal here |
+| `Ctrl+Shift+N` | New folder |
+
 ## Configuration
 
 Settings, bookmarks, category rules, custom actions, and starred files live
@@ -137,6 +155,12 @@ auto-loaded from `~/.config/Loom/plugins/*.lua`. Per-folder sort
 order/grouping and the small-file content-search index live in two local
 SQLite databases under `~/.local/share/Loom/`. Full field-by-field
 detail is in [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) §7.
+
+Notable options (Settings dialog, `Ctrl+,`): terminal command for "Open
+Terminal Here" (auto-detected when empty), restore last session (reopens the
+previous tabs at startup unless a folder is passed on the command line), and
+show hidden files (`Ctrl+H`). Window size and maximized state are remembered
+automatically.
 
 ## License
 

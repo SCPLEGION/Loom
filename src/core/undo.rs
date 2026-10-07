@@ -12,8 +12,29 @@ use crate::core::file_ops;
 
 const MAX_STACK: usize = 50;
 
+/// One path made by a "create" style action (New File, Duplicate, Create
+/// Link), carrying what redo needs to recreate it.
+#[derive(Debug, Clone)]
+pub enum CreatedItem {
+    EmptyFile(PathBuf),
+    Copy { src: PathBuf, dst: PathBuf },
+    Symlink { target: PathBuf, link: PathBuf },
+}
+
+impl CreatedItem {
+    pub fn path(&self) -> &PathBuf {
+        match self {
+            CreatedItem::EmptyFile(p) => p,
+            CreatedItem::Copy { dst, .. } => dst,
+            CreatedItem::Symlink { link, .. } => link,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum UndoOp {
+    // Paths created from scratch: undo deletes them, redo recreates them.
+    Created(Vec<CreatedItem>),
     CreateFolder(PathBuf),
     Rename {
         from: PathBuf,
@@ -42,6 +63,11 @@ impl UndoOp {
     pub fn description(&self) -> String {
         match self {
             UndoOp::CreateFolder(_) => "folder creation".to_string(),
+            UndoOp::Created(items) => format!(
+                "creation of {} item{}",
+                items.len(),
+                if items.len() == 1 { "" } else { "s" }
+            ),
             UndoOp::Rename { to, .. } => {
                 let name = to
                     .file_name()
@@ -140,6 +166,12 @@ pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, String> {
                 .map_err(|e| e.to_string())?;
             Ok(UndoOp::CreateFolder(path))
         }
+        UndoOp::Created(items) => {
+            file_ops::delete_permanently(items.iter().map(|i| i.path().clone()).collect())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(UndoOp::Created(items))
+        }
         UndoOp::Rename { from, to } => {
             file_ops::rename_exact(to.clone(), from.clone())
                 .await
@@ -201,6 +233,21 @@ pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, String> {
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(UndoOp::CreateFolder(path))
+        }
+        UndoOp::Created(items) => {
+            for item in &items {
+                match item {
+                    CreatedItem::EmptyFile(path) => file_ops::create_file_exact(path.clone()).await,
+                    CreatedItem::Copy { src, dst } => {
+                        file_ops::copy_exact(src.clone(), dst.clone()).await
+                    }
+                    CreatedItem::Symlink { target, link } => {
+                        file_ops::symlink_exact(target.clone(), link.clone()).await
+                    }
+                }
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(UndoOp::Created(items))
         }
         UndoOp::Rename { from, to } => {
             file_ops::rename_exact(from.clone(), to.clone())
@@ -277,6 +324,39 @@ mod tests {
 
         perform_redo(redo_op).await.unwrap();
         assert!(target.is_dir());
+    }
+
+    #[tokio::test]
+    async fn created_items_round_trip() {
+        let dir = scratch_dir("created");
+        let file = dir.join("New File");
+        let copy = dir.join("src (copy)");
+        let link = dir.join("src (link)");
+        let src = dir.join("src");
+        std::fs::write(&src, b"data").unwrap();
+        std::fs::write(&file, b"").unwrap();
+        std::fs::write(&copy, b"data").unwrap();
+        std::os::unix::fs::symlink(&src, &link).unwrap();
+
+        let op = UndoOp::Created(vec![
+            CreatedItem::EmptyFile(file.clone()),
+            CreatedItem::Copy {
+                src: src.clone(),
+                dst: copy.clone(),
+            },
+            CreatedItem::Symlink {
+                target: src.clone(),
+                link: link.clone(),
+            },
+        ]);
+        let redo_op = perform_undo(op).await.unwrap();
+        assert!(!file.exists() && !copy.exists() && link.symlink_metadata().is_err());
+        assert!(src.exists(), "undo must never touch the original");
+
+        perform_redo(redo_op).await.unwrap();
+        assert!(file.exists());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"data");
+        assert_eq!(std::fs::read_link(&link).unwrap(), src);
     }
 
     #[tokio::test]

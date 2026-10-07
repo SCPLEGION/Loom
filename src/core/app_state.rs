@@ -6,7 +6,7 @@ use gio::prelude::*;
 use gtk::prelude::*;
 use libadwaita as adw;
 
-use crate::core::fs_model::{FileEntry, format_size};
+use crate::core::fs_model::FileEntry;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardMode {
@@ -26,6 +26,36 @@ const QUICK_OPEN_CANDIDATE_LIMIT: usize = 4096;
 /// single turn is long enough to drop a frame - see that method's doc
 /// comment.
 const CONFIG_CONTENT_CHUNK: usize = 200;
+
+/// Reads the file list another app offers on the system clipboard
+/// (preferring `x-special/gnome-copied-files`, which carries cut vs copy).
+/// Capped so a hostile/huge payload can't balloon memory.
+async fn read_system_file_payload(clipboard: &gtk::gdk::Clipboard) -> Option<(bool, Vec<PathBuf>)> {
+    use crate::core::clipboard_fmt as fmt;
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    let (stream, _mime) = clipboard
+        .read_future(
+            &[fmt::MIME_GNOME_COPIED_FILES, fmt::MIME_URI_LIST],
+            glib::Priority::DEFAULT,
+        )
+        .await
+        .ok()?;
+    let mut data: Vec<u8> = Vec::new();
+    loop {
+        let chunk = stream
+            .read_bytes_future(65536, glib::Priority::DEFAULT)
+            .await
+            .ok()?;
+        if chunk.is_empty() {
+            break;
+        }
+        data.extend_from_slice(&chunk);
+        if data.len() > MAX_BYTES {
+            return None;
+        }
+    }
+    fmt::parse_file_payload(&String::from_utf8_lossy(&data))
+}
 
 /// True if moving `src` into `dest_dir` is either a no-op (already there)
 /// or would require moving a directory into itself/one of its own
@@ -116,6 +146,16 @@ fn archive_dest_and_kind(path: &Path) -> Option<(PathBuf, ArchiveKind)> {
     }
 }
 
+thread_local! {
+    // Every live tab's state, so view settings that live in the shared config
+    // (hidden files, folders-first, zoom) can be applied to all open tabs
+    // rather than only the one the user toggled them in. Weak: a closed tab
+    // must not be kept alive by this list.
+    static ALL_STATES: RefCell<Vec<std::rc::Weak<AppStateInner>>> = const { RefCell::new(Vec::new()) };
+}
+
+type DirChangedCallback = Rc<dyn Fn(&Path)>;
+
 struct AppStateInner {
     current_dir: RefCell<PathBuf>,
     back_stack: RefCell<Vec<PathBuf>>,
@@ -153,6 +193,10 @@ struct AppStateInner {
     name_column: gtk::ColumnViewColumn,
     size_column: gtk::ColumnViewColumn,
     modified_column: gtk::ColumnViewColumn,
+    // The optional "Type" column - the only header that can drive
+    // `SortColumn::Type`, so it must be reachable for restoring a remembered
+    // sort and for (de)attaching its sorter on grouping changes.
+    type_column: gtk::ColumnViewColumn,
     // Feeds `column_view` (via its `SelectionModel`, see `ui::file_view::
     // build_file_view`) - `apply_group_for_current_dir` toggles this model's
     // sorter/section-sorter directly for "group by date" instead of
@@ -171,6 +215,25 @@ struct AppStateInner {
     // store repopulation" fast path and silently fail to re-render.
     last_group_by: std::cell::Cell<crate::core::folder_db::GroupBy>,
     last_compact_view: std::cell::Cell<bool>,
+    last_zoom: std::cell::Cell<i32>,
+    // The last *unfiltered* scan of `current_dir` (path-sorted), tagged with
+    // the directory it belongs to. Lets the hidden-files toggle, the Ctrl+F
+    // filter and zoom repopulate `store` without touching the disk, and
+    // lets `reload()` tell a real content change (-> re-patch the path
+    // index) from a no-op rescan. Deliberately a cache beside `store`
+    // rather than a `FilterListModel`, which would change how selection
+    // indices map to items everywhere.
+    last_scan: RefCell<Option<(PathBuf, Vec<FileEntry>)>>,
+    // Ctrl+F in-folder filter text (empty = off) and the widgets that show
+    // it, set once by `ui::window::build_tab` via `set_filter_widgets`.
+    filter: RefCell<String>,
+    filter_widgets: RefCell<Option<(gtk::SearchBar, gtk::SearchEntry)>>,
+    // Placeholder overlaid on the file view when nothing is visible
+    // ("Folder is empty" / "No matches" / "Only hidden files").
+    empty_page: RefCell<Option<adw::StatusPage>>,
+    // Free bytes on the filesystem of the tagged directory, cached per
+    // folder so selection changes never hit the disk.
+    free_space: RefCell<Option<(PathBuf, u64)>>,
     applying_remembered_sort: std::cell::Cell<bool>,
     watcher: RefCell<
         Option<
@@ -201,6 +264,11 @@ struct AppStateInner {
     // consumed by `reload()`'s callback once the store for the target
     // directory is in its final state for that call.
     pending_select: RefCell<Option<PathBuf>>,
+    // Called from `reload()` whenever the shown directory actually changes
+    // (not on same-directory watcher refreshes); the window uses it to keep
+    // the tab title/tooltip current. Holds only weak references on the
+    // window side, so no cycle through the tab page's qdata.
+    on_dir_changed: RefCell<Option<DirChangedCallback>>,
     // Set once by `ui::window::build_window` right after construction
     // (mirrors `window`). `None` until then, and permanently `None` if the
     // plugins directory can't be resolved - every call site treats absence
@@ -269,6 +337,7 @@ impl AppState {
         name_column: gtk::ColumnViewColumn,
         size_column: gtk::ColumnViewColumn,
         modified_column: gtk::ColumnViewColumn,
+        type_column: gtk::ColumnViewColumn,
         sort_model: gtk::SortListModel,
         stores: Stores,
     ) -> Self {
@@ -294,12 +363,19 @@ impl AppState {
             name_column,
             size_column,
             modified_column,
+            type_column,
             sort_model,
             folder_db: stores.folder_db,
             last_sorted_dir: RefCell::new(None),
             last_entries: RefCell::new(Vec::new()),
             last_group_by: std::cell::Cell::new(crate::core::folder_db::GroupBy::None),
             last_compact_view: std::cell::Cell::new(false),
+            last_zoom: std::cell::Cell::new(0),
+            last_scan: RefCell::new(None),
+            filter: RefCell::new(String::new()),
+            filter_widgets: RefCell::new(None),
+            empty_page: RefCell::new(None),
+            free_space: RefCell::new(None),
             applying_remembered_sort: std::cell::Cell::new(false),
             watcher: RefCell::new(None),
             watched_dir: RefCell::new(None),
@@ -307,11 +383,13 @@ impl AppState {
             index_db: stores.index_db,
             config_index_generation: std::cell::Cell::new(0),
             pending_select: RefCell::new(None),
+            on_dir_changed: RefCell::new(None),
             plugin_manager: RefCell::new(None),
             pending_plugin_events: RefCell::new(Vec::new()),
             undo_stack: crate::core::undo::UndoStack::new(),
             toast_overlay: RefCell::new(None),
         }));
+        ALL_STATES.with(|all| all.borrow_mut().push(Rc::downgrade(&state.0)));
         state.reload();
         state.apply_group_for_current_dir();
         let dir = state.current_dir();
@@ -346,6 +424,7 @@ impl AppState {
             crate::core::folder_db::SortColumn::Name => self.0.name_column.clone(),
             crate::core::folder_db::SortColumn::Size => self.0.size_column.clone(),
             crate::core::folder_db::SortColumn::Modified => self.0.modified_column.clone(),
+            crate::core::folder_db::SortColumn::Type => self.0.type_column.clone(),
         }
     }
 
@@ -408,6 +487,7 @@ impl AppState {
             .as_ref()
             .and_then(|db| db.get_group_by(&dir))
             .unwrap_or(crate::core::folder_db::GroupBy::None);
+        let folders_first = self.0.config.snapshot().settings.folders_first;
 
         self.0.applying_remembered_sort.set(true);
         match group_by {
@@ -418,9 +498,10 @@ impl AppState {
                 self.0.name_column.set_sorter(None::<&gtk::Sorter>);
                 self.0.size_column.set_sorter(None::<&gtk::Sorter>);
                 self.0.modified_column.set_sorter(None::<&gtk::Sorter>);
+                self.0.type_column.set_sorter(None::<&gtk::Sorter>);
                 self.0
                     .sort_model
-                    .set_sorter(Some(&crate::ui::file_view::group_sorter()));
+                    .set_sorter(Some(&crate::ui::file_view::group_sorter(folders_first)));
                 self.0
                     .sort_model
                     .set_section_sorter(Some(&crate::ui::file_view::group_section_sorter()));
@@ -431,13 +512,16 @@ impl AppState {
             crate::core::folder_db::GroupBy::None => {
                 self.0
                     .name_column
-                    .set_sorter(Some(&crate::ui::file_view::default_sorter()));
+                    .set_sorter(Some(&crate::ui::file_view::default_sorter(folders_first)));
                 self.0
                     .size_column
                     .set_sorter(Some(&crate::ui::file_view::size_sorter()));
                 self.0
                     .modified_column
                     .set_sorter(Some(&crate::ui::file_view::modified_sorter()));
+                self.0
+                    .type_column
+                    .set_sorter(Some(&crate::ui::file_view::type_sorter(folders_first)));
                 self.0
                     .sort_model
                     .set_sorter(self.0.column_view.sorter().as_ref());
@@ -567,6 +651,42 @@ impl AppState {
 
     pub fn set_toast_overlay(&self, overlay: &adw::ToastOverlay) {
         *self.0.toast_overlay.borrow_mut() = Some(overlay.clone());
+    }
+
+    /// Registers the callback `reload()` invokes when the directory changes.
+    pub fn set_on_dir_changed(&self, f: impl Fn(&std::path::Path) + 'static) {
+        *self.0.on_dir_changed.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Shows a toast with a "Show" button that navigates to `path`'s parent
+    /// and selects `path` - used after extract/compress to reveal the result.
+    pub fn show_toast_with_reveal(&self, message: &str, path: PathBuf) {
+        let overlay = self.0.toast_overlay.borrow().clone();
+        let Some(overlay) = overlay else {
+            return;
+        };
+        let toast = adw::Toast::builder()
+            .title(message)
+            .button_label("Show")
+            .timeout(6u32)
+            .build();
+        let state = self.clone();
+        toast.connect_button_clicked(move |_| {
+            state.reveal_path(path.clone());
+        });
+        overlay.add_toast(toast);
+    }
+
+    /// Like `navigate_and_select`, but always selects `path` inside its
+    /// *parent* even when `path` is itself a directory (an extracted
+    /// folder should be highlighted, not entered).
+    pub fn reveal_path(&self, path: PathBuf) {
+        let Some(parent) = path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        *self.0.pending_select.borrow_mut() = Some(path);
+        self.navigate_to(parent);
+        self.apply_pending_select();
     }
 
     /// Shows a plain informational toast (no action button).
@@ -1117,29 +1237,64 @@ impl AppState {
         let model = &self.0.selection_model;
         let total = model.n_items();
         let selection = model.selection();
-        let selected_count = selection.size();
-        if selected_count == 0 {
-            self.0.status_label.set_label(&format!("{} items", total));
-        } else {
-            let mut total_size = 0u64;
-            for i in 0..selection.size() {
-                let pos = selection.nth(i as u32);
-                if let Some(obj) = model.item(pos)
-                    && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
-                {
-                    let entry = boxed.borrow::<FileEntry>();
-                    if !entry.is_dir {
-                        total_size += entry.size;
-                    }
+        let (mut dirs, mut files, mut total_size) = (0u32, 0u32, 0u64);
+        for i in 0..selection.size() {
+            let pos = selection.nth(i as u32);
+            if let Some(obj) = model.item(pos)
+                && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
+            {
+                let entry = boxed.borrow::<FileEntry>();
+                if entry.is_dir {
+                    dirs += 1;
+                } else {
+                    files += 1;
+                    total_size += entry.size;
                 }
             }
-            self.0.status_label.set_label(&format!(
-                "{} of {} selected ({})",
-                selected_count,
-                total,
-                format_size(total_size)
-            ));
         }
+        // Only trust the cached free space if it belongs to the folder on
+        // screen - right after a navigation it still describes the old one.
+        let free = self
+            .0
+            .free_space
+            .borrow()
+            .as_ref()
+            .filter(|(dir, _)| *dir == *self.0.current_dir.borrow())
+            .map(|(_, bytes)| *bytes);
+        self.0
+            .status_label
+            .set_label(&crate::core::fs_model::status_text(
+                total, dirs, files, total_size, free,
+            ));
+    }
+
+    /// Re-queries free space for the current folder off the main thread and
+    /// refreshes the status bar when it lands. Called on navigation and after
+    /// anything that changed the folder's contents - never on selection
+    /// changes, which just reuse the cached value.
+    fn refresh_free_space(&self) {
+        let dir = self.current_dir();
+        let (sender, receiver) = async_channel::unbounded::<Option<u64>>();
+        let query_dir = dir.clone();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let free = tokio::task::spawn_blocking(move || {
+                crate::core::fs_model::free_space_blocking(&query_dir)
+            })
+            .await
+            .ok()
+            .flatten();
+            let _ = sender.send(free).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(free) = receiver.recv().await
+                && state.current_dir() == dir
+            {
+                *state.0.free_space.borrow_mut() = free.map(|bytes| (dir, bytes));
+                state.update_status();
+            }
+        });
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
@@ -1157,21 +1312,245 @@ impl AppState {
         paths
     }
 
+    /// Visible (filtered/sorted) items as `(position, entry name, is_dir)`.
+    fn visible_entries(&self) -> Vec<(u32, String, bool)> {
+        let model = &self.0.selection_model;
+        (0..model.n_items())
+            .filter_map(|i| {
+                let boxed = model.item(i)?.downcast::<glib::BoxedAnyObject>().ok()?;
+                let entry = boxed.borrow::<FileEntry>();
+                Some((i, entry.name.clone(), entry.is_dir))
+            })
+            .collect()
+    }
+
+    fn select_positions(&self, positions: &[u32], add: bool) {
+        let model = &self.0.selection_model;
+        let target = gtk::Bitset::new_empty();
+        for p in positions {
+            target.add(*p);
+        }
+        if add {
+            target.union(&model.selection());
+        }
+        // The mask covers every row so rows outside `target` get deselected.
+        let mask = gtk::Bitset::new_range(0, model.n_items());
+        model.set_selection(&target, &mask);
+    }
+
+    /// Selects visible items whose name matches any `;`-separated glob.
+    pub fn select_by_pattern(&self, patterns: &str, add: bool) {
+        let globs = crate::core::glob::parse_patterns(patterns);
+        let matched: Vec<u32> = self
+            .visible_entries()
+            .into_iter()
+            .filter(|(_, name, _)| crate::core::glob::matches_any(&globs, name))
+            .map(|(i, _, _)| i)
+            .collect();
+        if matched.is_empty() {
+            if !add {
+                self.0.selection_model.unselect_all();
+            }
+            self.show_toast("No items match");
+            return;
+        }
+        self.select_positions(&matched, add);
+        let n = matched.len();
+        self.show_toast(&format!(
+            "Selected {n} item{}",
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+
+    pub fn invert_selection(&self) {
+        let model = &self.0.selection_model;
+        let current = model.selection();
+        let inverted: Vec<u32> = (0..model.n_items())
+            .filter(|i| !current.contains(*i))
+            .collect();
+        self.select_positions(&inverted, false);
+    }
+
+    /// With exactly one item selected, selects every visible item of the
+    /// same kind: same lowercase extension, or all folders for a folder.
+    pub fn select_same_type(&self) {
+        let paths = self.selected_paths();
+        if paths.len() != 1 {
+            return;
+        }
+        let key = |name: &str, is_dir: bool| -> (bool, String) {
+            if is_dir {
+                (true, String::new())
+            } else {
+                let ext = std::path::Path::new(name)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                (false, ext)
+            }
+        };
+        let path = &paths[0];
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let wanted = key(&name, path.is_dir());
+        let matched: Vec<u32> = self
+            .visible_entries()
+            .into_iter()
+            .filter(|(_, n, d)| key(n, *d) == wanted)
+            .map(|(i, _, _)| i)
+            .collect();
+        self.select_positions(&matched, false);
+    }
+
     pub fn set_clipboard(&self, mode: ClipboardMode) {
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
         }
+        self.publish_to_system_clipboard(&paths, mode == ClipboardMode::Cut);
         *self.0.clipboard.borrow_mut() = Some((paths, mode));
     }
 
-    pub fn paste(&self) {
-        let clipboard = self.0.clipboard.borrow().clone();
-        let (paths, mode) = match clipboard {
-            Some((paths, mode)) if !paths.is_empty() => (paths, mode),
-            _ => return,
+    fn system_clipboard(&self) -> Option<gtk::gdk::Clipboard> {
+        self.window().map(|w| w.clipboard())
+    }
+
+    /// Mirrors a copy/cut onto the GDK clipboard so other apps can paste
+    /// the files (`x-special/gnome-copied-files` + `text/uri-list`) or just
+    /// their paths as text. The internal clipboard stays the source of truth
+    /// for in-app pastes: `paste` only consults the system one when someone
+    /// else owns it.
+    fn publish_to_system_clipboard(&self, paths: &[PathBuf], cut: bool) {
+        use crate::core::clipboard_fmt as fmt;
+        let Some(clipboard) = self.system_clipboard() else {
+            return;
         };
-        let dest = self.current_dir();
+        let provider = |mime: &str, text: String| {
+            gtk::gdk::ContentProvider::for_bytes(mime, &glib::Bytes::from_owned(text.into_bytes()))
+        };
+        let union = gtk::gdk::ContentProvider::new_union(&[
+            provider(
+                fmt::MIME_GNOME_COPIED_FILES,
+                fmt::gnome_copied_files(paths, cut),
+            ),
+            provider(fmt::MIME_URI_LIST, fmt::uri_list(paths)),
+            provider("text/plain;charset=utf-8", fmt::plain_paths(paths)),
+        ]);
+        if let Err(err) = clipboard.set_content(Some(&union)) {
+            tracing::warn!("could not publish selection to the system clipboard: {err}");
+        }
+    }
+
+    /// Puts newline-joined absolute paths (or bare names) of the selection
+    /// on the system clipboard as text. `Copy Path` with nothing selected
+    /// copies the current directory; `Copy Name` needs a selection.
+    pub fn copy_selection_text(&self, names: bool) {
+        let mut paths = self.selected_paths();
+        if paths.is_empty() {
+            if names {
+                return;
+            }
+            paths.push(self.current_dir());
+        }
+        let text = if names {
+            paths
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            crate::core::clipboard_fmt::plain_paths(&paths)
+        };
+        let Some(clipboard) = self.system_clipboard() else {
+            return;
+        };
+        clipboard.set_text(&text);
+        let n = paths.len();
+        let noun = if names { "name" } else { "path" };
+        self.show_toast(&if n == 1 {
+            format!("Copied {noun}")
+        } else {
+            format!("Copied {n} {noun}s")
+        });
+    }
+
+    /// Pastes into the current directory. Files another application put on
+    /// the system clipboard win over the internal clipboard (detected via
+    /// `is_local()` - if we still own it, our own copy/cut is current);
+    /// otherwise falls back to the internal clipboard.
+    pub fn paste(&self) {
+        use crate::core::clipboard_fmt as fmt;
+        if let Some(clipboard) = self.system_clipboard() {
+            let formats = clipboard.formats();
+            if !clipboard.is_local()
+                && (formats.contain_mime_type(fmt::MIME_GNOME_COPIED_FILES)
+                    || formats.contain_mime_type(fmt::MIME_URI_LIST))
+            {
+                let state = self.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    match read_system_file_payload(&clipboard).await {
+                        Some((cut, paths)) => {
+                            let mode = if cut {
+                                ClipboardMode::Cut
+                            } else {
+                                ClipboardMode::Copy
+                            };
+                            state.transfer_paths(paths, mode, false);
+                        }
+                        None => state.paste_internal(),
+                    }
+                });
+                return;
+            }
+        }
+        self.paste_internal();
+    }
+
+    fn paste_internal(&self) {
+        let clipboard = self.0.clipboard.borrow().clone();
+        match clipboard {
+            Some((paths, mode)) if !paths.is_empty() => self.transfer_paths(paths, mode, true),
+            _ => {}
+        }
+    }
+
+    /// Copies `paths` into `dest_dir`, undoable like a paste. Backs
+    /// "Copy To...".
+    pub fn copy_paths_into(&self, paths: Vec<PathBuf>, dest_dir: PathBuf) {
+        self.transfer_paths_to(paths, dest_dir, ClipboardMode::Copy, false);
+    }
+
+    fn transfer_paths(&self, paths: Vec<PathBuf>, mode: ClipboardMode, from_internal: bool) {
+        self.transfer_paths_to(paths, self.current_dir(), mode, from_internal);
+    }
+
+    /// Shared copy/move core behind paste (internal and system clipboard)
+    /// and Copy To. `from_internal` clears the internal clipboard after a
+    /// successful cut, since the moved sources no longer exist.
+    fn transfer_paths_to(
+        &self,
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        mode: ClipboardMode,
+        from_internal: bool,
+    ) {
+        // Clipboards can outlive the files they name (deleted since, or an
+        // unmounted drive), and copying a file onto itself would truncate it.
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| p.symlink_metadata().is_ok())
+            .filter(|p| mode == ClipboardMode::Cut || p.parent() != Some(dest.as_path()))
+            .collect();
+        if paths.is_empty() {
+            self.show_toast("Nothing to paste");
+            return;
+        }
         // Cloned before the `RUNTIME.spawn` block below moves `paths`/`dest`
         // - the plugin event needs its own copy of exactly what was
         // requested, queued only once the operation actually succeeds.
@@ -1203,7 +1582,7 @@ impl AppState {
                 if let Err(err) = result {
                     eprintln!("paste failed: {err}");
                 } else {
-                    if mode == ClipboardMode::Cut {
+                    if mode == ClipboardMode::Cut && from_internal {
                         *state.0.clipboard.borrow_mut() = None;
                     }
                     state.queue_plugin_event(
@@ -1340,6 +1719,187 @@ impl AppState {
         });
     }
 
+    /// Creates an empty "New File" in the current directory, selects it and
+    /// opens the rename prompt so it can be named straight away.
+    pub fn create_new_file(&self) {
+        let parent = self.current_dir();
+
+        let (sender, receiver) = async_channel::unbounded::<std::io::Result<PathBuf>>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::file_ops::create_unique_file(parent).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(result) = receiver.recv().await {
+                match result {
+                    Ok(path) => {
+                        state.push_created(vec![crate::core::undo::CreatedItem::EmptyFile(
+                            path.clone(),
+                        )]);
+                        *state.0.pending_select.borrow_mut() = Some(path.clone());
+                        state.reload();
+                        state.rename_path(path);
+                    }
+                    Err(err) => {
+                        eprintln!("create file failed: {err}");
+                        state.show_toast(&format!("Could not create file: {err}"));
+                        state.reload();
+                    }
+                }
+            }
+        });
+    }
+
+    fn push_created(&self, items: Vec<crate::core::undo::CreatedItem>) {
+        if items.is_empty() {
+            return;
+        }
+        self.0
+            .undo_stack
+            .push(crate::core::undo::UndoOp::Created(items));
+        self.sync_undo_actions();
+    }
+
+    /// Duplicates every selected item next to itself as `name (copy).ext`,
+    /// copying recursively off the main thread.
+    pub fn duplicate_selected(&self) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let (sender, receiver) =
+            async_channel::unbounded::<(Vec<(PathBuf, PathBuf)>, Option<std::io::Error>)>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::file_ops::duplicate_paths(paths).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok((done, err)) = receiver.recv().await {
+                let count = done.len();
+                state.push_created(
+                    done.into_iter()
+                        .map(|(src, dst)| crate::core::undo::CreatedItem::Copy { src, dst })
+                        .collect(),
+                );
+                match err {
+                    Some(err) => state.show_toast(&format!("Duplicate failed: {err}")),
+                    None => state.show_toast(&format!(
+                        "Duplicated {} item{}",
+                        count,
+                        if count == 1 { "" } else { "s" }
+                    )),
+                }
+                state.reload();
+            }
+        });
+    }
+
+    /// Creates a `name (link)` symlink in the current directory for every
+    /// selected item, pointing at its absolute path.
+    pub fn create_links_selected(&self) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let dir = self.current_dir();
+        let (sender, receiver) =
+            async_channel::unbounded::<(Vec<(PathBuf, PathBuf)>, Option<std::io::Error>)>();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::file_ops::create_links(paths, dir).await;
+            let _ = sender.send(result).await;
+        });
+
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok((done, err)) = receiver.recv().await {
+                let count = done.len();
+                state.push_created(
+                    done.into_iter()
+                        .map(|(target, link)| crate::core::undo::CreatedItem::Symlink {
+                            target,
+                            link,
+                        })
+                        .collect(),
+                );
+                match err {
+                    Some(err) => state.show_toast(&format!("Create link failed: {err}")),
+                    None => state.show_toast(&format!(
+                        "Created {} link{}",
+                        count,
+                        if count == 1 { "" } else { "s" }
+                    )),
+                }
+                state.reload();
+            }
+        });
+    }
+
+    /// Opens a terminal in the single selected folder, else in the current
+    /// directory. See `core::terminal` for how the program is chosen.
+    pub fn open_terminal_here(&self) {
+        let selected = self.selected_paths();
+        let dir = match selected.as_slice() {
+            [only] if only.is_dir() => only.clone(),
+            _ => self.current_dir(),
+        };
+        let configured = self.0.config.snapshot().settings.terminal_command.clone();
+        let env_terminal = std::env::var("TERMINAL").ok();
+        let path_var = std::env::var("PATH").unwrap_or_default();
+        let Some(command) = crate::core::terminal::resolve_command(
+            configured.as_deref(),
+            env_terminal.as_deref(),
+            &path_var,
+        ) else {
+            self.show_toast("No terminal found - set one in Settings");
+            return;
+        };
+
+        let (sender, receiver) = async_channel::unbounded::<std::io::Result<()>>();
+        let program = command[0].clone();
+        crate::core::runtime::RUNTIME.spawn(async move {
+            let result = crate::core::terminal::spawn(&command, &dir);
+            let _ = sender.send(result).await;
+        });
+        let state = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(Err(err)) = receiver.recv().await {
+                state.show_toast(&format!("Could not start {program}: {err}"));
+            }
+        });
+    }
+
+    /// Asks for a destination folder, then copies (`mv == false`) or moves
+    /// the selection there through the same undoable paths as paste/drop.
+    pub fn transfer_selected_to(&self, mv: bool) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let dialog = gtk::FileDialog::builder()
+            .title(if mv { "Move To" } else { "Copy To" })
+            .accept_label(if mv { "Move" } else { "Copy" })
+            .modal(true)
+            .build();
+        dialog.set_initial_folder(Some(&gio::File::for_path(self.current_dir())));
+        let state = self.clone();
+        let window = self.window();
+        dialog.select_folder(window.as_ref(), gio::Cancellable::NONE, move |result| {
+            // Cancelling the dialog is an Err; nothing to do.
+            let Some(dest) = result.ok().and_then(|f| f.path()) else {
+                return;
+            };
+            if mv {
+                state.move_paths_into(paths, dest);
+            } else {
+                state.copy_paths_into(paths, dest);
+            }
+        });
+    }
+
     /// Extracts a single selected `.zip`/`.tar`/`.tar.gz`/`.tgz`/
     /// `.tar.bz2`/`.tbz`/`.tbz2`/`.7z`/`.rar` file into a new sibling folder
     /// named after the archive (matching Nautilus/
@@ -1437,7 +1997,7 @@ impl AppState {
             if let Ok(result) = receiver.recv().await {
                 match result {
                     Ok(ExtractOutcome::Done) => {
-                        state.show_toast("Extracted archive");
+                        state.show_toast_with_reveal("Extracted archive", dest_dir.clone());
                         state.reload();
                     }
                     Ok(
@@ -1517,7 +2077,7 @@ impl AppState {
         glib::MainContext::default().spawn_local(async move {
             if let Ok(result) = receiver.recv().await {
                 match result {
-                    Ok(()) => state.show_toast("Created archive"),
+                    Ok(()) => state.show_toast_with_reveal("Created archive", dest.clone()),
                     Err(err) => {
                         eprintln!("compress failed: {err}");
                         state.show_toast(&format!("Compress failed: {err}"));
@@ -1609,7 +2169,12 @@ impl AppState {
         if paths.len() != 1 {
             return;
         }
-        let path = paths.into_iter().next().unwrap();
+        self.rename_path(paths.into_iter().next().unwrap());
+    }
+
+    /// Opens the rename prompt for `path` (not necessarily selected - used
+    /// right after New File so the user can name it immediately).
+    fn rename_path(&self, path: PathBuf) {
         let current_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1617,11 +2182,14 @@ impl AppState {
 
         let state = self.clone();
         let window = self.0.window.borrow().clone();
-        crate::ui::dialogs::prompt_text(
+        // Preselect only the stem so typing keeps the extension.
+        let selection = crate::core::rename_name::stem_selection(&current_name, path.is_dir());
+        crate::ui::dialogs::prompt_text_selecting(
             window.as_ref(),
             "Rename",
             &current_name,
             "Rename",
+            Some(selection),
             move |new_name| {
                 let path = path.clone();
                 // Cloned before `RUNTIME.spawn` below moves `path` - the
@@ -2097,6 +2665,240 @@ impl AppState {
         self.reload();
     }
 
+    /// Turns a full (path-sorted) scan of `dir` into what the file view
+    /// shows: applies the hidden-files toggle and the Ctrl+F filter,
+    /// repopulates `store` if the result differs from what is displayed, and
+    /// updates the empty-state placeholder. Returns whether `store` was
+    /// actually rewritten.
+    ///
+    /// This is the one place scan results become list items (deliberately
+    /// not `fs_model::scan_directory`, so the indexer and any other scanner
+    /// are unaffected by view toggles).
+    fn populate_store(
+        &self,
+        dir: &Path,
+        all: Vec<FileEntry>,
+        selection_to_restore: Option<std::collections::HashSet<PathBuf>>,
+    ) -> bool {
+        let settings = self.0.config.snapshot().settings.clone();
+        let compact_view = settings.compact_view;
+        let zoom = settings.zoom_level;
+        let filter = self.0.filter.borrow().clone();
+        let entries =
+            crate::core::view_filter::visible_entries(&all, settings.show_hidden, &filter);
+
+        let group_by = self
+            .0
+            .folder_db
+            .as_ref()
+            .and_then(|db| db.get_group_by(dir))
+            .unwrap_or(crate::core::folder_db::GroupBy::None);
+
+        // Grouping/density/zoom are pure display-time toggles, not part of
+        // `FileEntry` content, so the flicker-fix comparison must fold them
+        // in too - otherwise toggling one on an otherwise-unchanged
+        // directory would hit the "unchanged" fast path and silently fail to
+        // re-render (see `last_group_by`/`last_compact_view`). The hidden
+        // toggle and the filter need no tracking: they change `entries`.
+        let unchanged = *self.0.last_entries.borrow() == entries
+            && self.0.last_group_by.get() == group_by
+            && self.0.last_compact_view.get() == compact_view
+            && self.0.last_zoom.get() == zoom;
+
+        if !unchanged {
+            // Plugin column values are cached per (column_id, path) - see
+            // `PluginRegistry::column_value`'s doc comment. Real content
+            // changes must invalidate the whole cache; a no-op reload never
+            // reaches this branch.
+            if let Some(manager) = self.plugin_manager() {
+                manager.registry().clear_column_cache();
+            }
+
+            // The store only ever holds real, scanned entries - "group by
+            // date" is a display-time transform applied by
+            // `apply_group_for_current_dir` via `sort_model`'s section
+            // sorter and the `ColumnView`'s header factory.
+            let objects: Vec<glib::BoxedAnyObject> = entries
+                .iter()
+                .cloned()
+                .map(glib::BoxedAnyObject::new)
+                .collect();
+            self.0.store.remove_all();
+            self.0.store.extend_from_slice(&objects);
+
+            // Restore whatever was selected before the store was wiped,
+            // matching by path rather than index. `select_item(pos, false)`
+            // - not unselecting the rest - so each match accumulates onto
+            // the same multi-selection.
+            if let Some(paths) = &selection_to_restore
+                && !paths.is_empty()
+            {
+                let model = &self.0.selection_model;
+                for i in 0..model.n_items() {
+                    if let Some(obj) = model.item(i)
+                        && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
+                        && paths.contains(&boxed.borrow::<FileEntry>().path)
+                    {
+                        model.select_item(i, false);
+                    }
+                }
+            }
+
+            *self.0.last_entries.borrow_mut() = entries.clone();
+            self.0.last_group_by.set(group_by);
+            self.0.last_compact_view.set(compact_view);
+            self.0.last_zoom.set(zoom);
+        }
+
+        let kind = crate::core::view_filter::empty_kind(
+            &all,
+            entries.len(),
+            settings.show_hidden,
+            &filter,
+        );
+        *self.0.last_scan.borrow_mut() = Some((dir.to_path_buf(), all));
+        self.update_empty_state(kind);
+        !unchanged
+    }
+
+    fn update_empty_state(&self, kind: crate::core::view_filter::EmptyKind) {
+        use crate::core::view_filter::EmptyKind;
+        let Some(page) = self.0.empty_page.borrow().clone() else {
+            return;
+        };
+        let (icon, title, description) = match kind {
+            EmptyKind::NotEmpty => {
+                page.set_visible(false);
+                return;
+            }
+            EmptyKind::Empty => ("folder-symbolic", "Folder is empty", None),
+            EmptyKind::NoMatches => ("system-search-symbolic", "No matches", None),
+            EmptyKind::OnlyHidden => (
+                "folder-symbolic",
+                "Folder is empty",
+                Some("Only hidden files \u{2014} press Ctrl+H to show them"),
+            ),
+        };
+        page.set_icon_name(Some(icon));
+        page.set_title(title);
+        page.set_description(description);
+        page.set_visible(true);
+    }
+
+    /// Re-presents the cached scan under the current view settings (hidden
+    /// toggle, filter, zoom) without touching the disk. A no-op until the
+    /// first scan of the current folder has landed - that scan will pick the
+    /// settings up itself.
+    fn reapply_cached(&self) {
+        let dir = self.current_dir();
+        let cached = match self.0.last_scan.borrow().as_ref() {
+            Some((scan_dir, all)) if *scan_dir == dir => Some(all.clone()),
+            _ => None,
+        };
+        let Some(all) = cached else {
+            return;
+        };
+        let selected: std::collections::HashSet<PathBuf> =
+            self.selected_paths().into_iter().collect();
+        self.populate_store(&dir, all, Some(selected));
+        self.update_status();
+    }
+
+    /// Runs `f` on every live tab's state (this one included).
+    fn for_each_tab(f: impl Fn(&AppState)) {
+        let live: Vec<AppState> = ALL_STATES.with(|all| {
+            let mut all = all.borrow_mut();
+            all.retain(|weak| weak.strong_count() > 0);
+            all.iter()
+                .filter_map(|weak| weak.upgrade())
+                .map(AppState)
+                .collect()
+        });
+        for state in &live {
+            f(state);
+        }
+    }
+
+    /// Pushes the persisted toggle states into this tab's stateful actions
+    /// (a toggle made in another tab must show up in this tab's View menu).
+    fn sync_view_actions(&self) {
+        let settings = self.0.config.snapshot().settings.clone();
+        if let Some(action) = self.win_action("show-hidden") {
+            action.set_state(&settings.show_hidden.to_variant());
+        }
+        if let Some(action) = self.win_action("folders-first") {
+            action.set_state(&settings.folders_first.to_variant());
+        }
+    }
+
+    pub fn set_show_hidden(&self, show: bool) {
+        self.0.config.update(|c| c.settings.show_hidden = show);
+        Self::for_each_tab(|tab| {
+            tab.sync_view_actions();
+            tab.reapply_cached();
+        });
+    }
+
+    pub fn set_folders_first(&self, first: bool) {
+        self.0.config.update(|c| c.settings.folders_first = first);
+        // The sorters capture the flag, so they must be rebuilt;
+        // `apply_group_for_current_dir` reinstalls them and then restores the
+        // folder's remembered sort.
+        Self::for_each_tab(|tab| {
+            tab.sync_view_actions();
+            tab.apply_group_for_current_dir();
+        });
+    }
+
+    /// Sets the icon zoom step (clamped) for every tab.
+    pub fn set_zoom_level(&self, level: i32) {
+        let level = level.clamp(crate::core::config::ZOOM_MIN, crate::core::config::ZOOM_MAX);
+        if level == self.0.config.snapshot().settings.zoom_level {
+            return;
+        }
+        self.0.config.update(|c| c.settings.zoom_level = level);
+        Self::for_each_tab(|tab| tab.reapply_cached());
+    }
+
+    pub fn zoom_by(&self, delta: i32) {
+        let current = self.0.config.snapshot().settings.zoom_level;
+        self.set_zoom_level(current + delta);
+    }
+
+    /// Wires up the Ctrl+F filter bar (see `ui::window::build_tab`).
+    pub fn set_filter_widgets(&self, bar: gtk::SearchBar, entry: gtk::SearchEntry) {
+        *self.0.filter_widgets.borrow_mut() = Some((bar, entry));
+    }
+
+    pub fn set_empty_page(&self, page: adw::StatusPage) {
+        *self.0.empty_page.borrow_mut() = Some(page);
+    }
+
+    /// Applies a new name filter (case-insensitive substring; empty = off) to
+    /// the cached scan.
+    pub fn set_filter(&self, text: &str) {
+        if *self.0.filter.borrow() == text {
+            return;
+        }
+        *self.0.filter.borrow_mut() = text.to_string();
+        self.reapply_cached();
+    }
+
+    /// Drops the filter during a navigation `reload()`: the filter state is
+    /// reset first (so the widgets' change handlers see "no change" and do
+    /// not trigger a redundant repopulation of the folder being left).
+    fn reset_filter_for_navigation(&self) {
+        if self.0.filter.borrow().is_empty() {
+            return;
+        }
+        self.0.filter.borrow_mut().clear();
+        let widgets = self.0.filter_widgets.borrow().clone();
+        if let Some((bar, entry)) = widgets {
+            entry.set_text("");
+            bar.set_search_mode(false);
+        }
+    }
+
     fn reload(&self) {
         let dir = self.0.current_dir.borrow().clone();
         // `reload` runs on *every* watcher-triggered refresh (every
@@ -2120,6 +2922,12 @@ impl AppState {
                 self.0.address_entry.set_text(&dir_text);
             }
             *self.0.address_bar_dir.borrow_mut() = Some(dir.clone());
+            // Cloned out so a callback that re-enters `AppState` can't hit
+            // a held `RefCell` borrow.
+            let callback = self.0.on_dir_changed.borrow().clone();
+            if let Some(callback) = callback {
+                callback(&dir);
+            }
         }
         self.0
             .back_button
@@ -2172,37 +2980,23 @@ impl AppState {
                 // actually changed on disk.
                 entries.sort_by(|a, b| a.path.cmp(&b.path));
 
-                let group_by = state
-                    .0
-                    .folder_db
-                    .as_ref()
-                    .and_then(|db| db.get_group_by(&dir))
-                    .unwrap_or(crate::core::folder_db::GroupBy::None);
-                let compact_view = state.0.config.snapshot().settings.compact_view;
-
-                // Grouping/density are pure display-time toggles, not part of
-                // `FileEntry` content, so the flicker-fix comparison above
-                // must fold them in too - otherwise toggling either one via
-                // `set_group_by`/`set_compact_view` on an otherwise-unchanged
-                // directory would hit this "unchanged" fast path and silently
-                // fail to re-render (see `last_group_by`/`last_compact_view`
-                // doc comment on `AppStateInner`).
-                let unchanged = *state.0.last_entries.borrow() == entries
-                    && state.0.last_group_by.get() == group_by
-                    && state.0.last_compact_view.get() == compact_view;
+                // A real navigation drops the Ctrl+F filter before anything
+                // is populated, so the new folder never appears pre-filtered.
+                if is_new_dir {
+                    state.reset_filter_for_navigation();
+                }
 
                 // A watcher-triggered reload of the *same* directory used to
                 // silently drop the multi-selection: `store.remove_all()` +
-                // `extend_from_slice()` below always produces a fresh,
-                // unselected model, even when the fs event that triggered
-                // this reload had nothing to do with the selected rows.
-                // Snapshot the selected *paths* (not indices) here, before
-                // the store is touched, so they can be restored by identity
-                // afterwards - sort/insertion order into the store isn't
-                // guaranteed stable across a rescan, so matching by index
-                // would restore the wrong rows. Only for `!is_new_dir`: an
-                // actual navigation to a different directory should
-                // legitimately start with nothing selected.
+                // `extend_from_slice()` always produces a fresh, unselected
+                // model, even when the fs event that triggered this reload
+                // had nothing to do with the selected rows. Snapshot the
+                // selected *paths* (not indices) before the store is
+                // touched, so they can be restored by identity afterwards -
+                // sort/insertion order into the store isn't guaranteed
+                // stable across a rescan. Only for `!is_new_dir`: an actual
+                // navigation should legitimately start with nothing
+                // selected.
                 let selection_to_restore: Option<std::collections::HashSet<PathBuf>> =
                     if !is_new_dir {
                         Some(state.selected_paths().into_iter().collect())
@@ -2210,62 +3004,19 @@ impl AppState {
                         None
                     };
 
-                if !unchanged {
-                    // Plugin column values are cached per (column_id, path) -
-                    // see `PluginRegistry::column_value`'s doc comment. Real
-                    // content changes (this branch) must invalidate the whole
-                    // cache so every provider recomputes for whatever changed;
-                    // a same-directory watcher no-op reload never reaches this
-                    // branch at all (that's exactly what `unchanged` guards
-                    // against), so the cache stays warm across those. Must run
-                    // before `store.remove_all()` below - not that ordering
-                    // matters for correctness here, but it keeps this
-                    // invalidation visually grouped with the "content changed"
-                    // decision rather than buried after the render work.
-                    if let Some(manager) = state.plugin_manager() {
-                        manager.registry().clear_column_cache();
-                    }
-
-                    // The store only ever holds real, scanned entries now -
-                    // "group by date" is a pure display-time transform
-                    // applied by `apply_group_for_current_dir` via
-                    // `sort_model`'s section sorter and the `ColumnView`'s
-                    // header factory (see `ui::file_view::group_sorter`/
-                    // `group_section_sorter`/`group_header_factory`), not by
-                    // interleaving synthetic rows here.
-                    let objects: Vec<glib::BoxedAnyObject> = entries
-                        .iter()
-                        .cloned()
-                        .map(glib::BoxedAnyObject::new)
-                        .collect();
-                    state.0.store.remove_all();
-                    state.0.store.extend_from_slice(&objects);
-
-                    // Restore whatever was selected before this reload wiped
-                    // the store, matching by path rather than the index it
-                    // used to live at (see the `selection_to_restore` doc
-                    // comment above). `select_item(pos, false)` - not
-                    // unselecting the rest - so each match accumulates onto
-                    // the same multi-selection instead of clobbering the
-                    // previous one.
-                    if let Some(paths) = &selection_to_restore
-                        && !paths.is_empty()
-                    {
-                        let model = &state.0.selection_model;
-                        for i in 0..model.n_items() {
-                            if let Some(obj) = model.item(i)
-                                && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
-                                && paths.contains(&boxed.borrow::<FileEntry>().path)
-                            {
-                                model.select_item(i, false);
-                            }
-                        }
-                    }
-
-                    *state.0.last_entries.borrow_mut() = entries.clone();
-                    state.0.last_group_by.set(group_by);
-                    state.0.last_compact_view.set(compact_view);
+                let scan_changed = state
+                    .0
+                    .last_scan
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|(d, previous)| d != &dir || *previous != entries);
+                let displayed_changed =
+                    state.populate_store(&dir, entries.clone(), selection_to_restore);
+                if scan_changed {
                     state.patch_index_for_dir(&dir, &entries);
+                }
+                if is_new_dir || displayed_changed {
+                    state.refresh_free_space();
                 }
                 state.update_status();
                 state.apply_pending_select();
