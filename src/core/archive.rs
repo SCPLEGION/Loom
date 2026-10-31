@@ -96,6 +96,7 @@ async fn extract_zip_with_limits(
         let file = std::fs::File::open(&archive_path)?;
         let mut archive = zip::ZipArchive::new(file)?;
         let mut total_bytes: u64 = 0;
+        let mut skipped_existing: usize = 0;
         for i in 0..archive.len() {
             let entry_result = match &password {
                 Some(pw) => archive.by_index_decrypt(i, pw.as_bytes()),
@@ -142,7 +143,24 @@ async fn extract_zip_with_limits(
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut out_file = std::fs::File::create(&out_path)?;
+            // `create_new` (O_EXCL): never truncates an existing file and never
+            // follows a pre-existing symlink at the target.
+            let mut out_file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out_path)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    skipped_existing += 1;
+                    tracing::warn!(
+                        "not overwriting existing destination file: {:?}",
+                        out_path
+                    );
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             // `take(max_entry_bytes + 1)`, not `max_entry_bytes`, so
             // `copied > max_entry_bytes` unambiguously means the actual
             // decompressed stream exceeded the limit (as opposed to
@@ -161,8 +179,13 @@ async fn extract_zip_with_limits(
             #[cfg(unix)]
             if let Some(mode) = entry.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode))?;
+                std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode & 0o777))?;
             }
+        }
+        if skipped_existing > 0 {
+            tracing::warn!(
+                "{skipped_existing} archive entries skipped because the destination file already exists"
+            );
         }
         Ok(ExtractOutcome::Done)
     })
@@ -224,10 +247,12 @@ async fn extract_tar_with_limits(
         // type below.
         let reader: Box<dyn Read> = match compression {
             TarCompression::Plain => Box::new(file),
-            TarCompression::Gzip => Box::new(flate2::read::GzDecoder::new(file)),
+            TarCompression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
             TarCompression::Bzip2 => Box::new(bzip2::read::BzDecoder::new(file)),
         };
         let mut archive = tar::Archive::new(reader);
+        archive.set_overwrite(false);
+        let mut skipped_existing: usize = 0;
 
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -253,6 +278,25 @@ async fn extract_tar_with_limits(
                 )));
             }
 
+            // Never replace anything already in the destination (the
+            // destination folder may be a reused sibling). lstat, so an
+            // existing symlink counts as existing and is never followed.
+            if !entry.header().entry_type().is_dir()
+                && let Ok(rel) = entry.path()
+            {
+                let plain = rel.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                });
+                if plain && std::fs::symlink_metadata(dest_dir.join(&*rel)).is_ok() {
+                    skipped_existing += 1;
+                    tracing::warn!("not overwriting existing destination file: {name:?}");
+                    continue;
+                }
+            }
+
             match entry.unpack_in(&dest_dir) {
                 Ok(true) => total_bytes += size,
                 Ok(false) => {
@@ -260,6 +304,11 @@ async fn extract_tar_with_limits(
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if skipped_existing > 0 {
+            tracing::warn!(
+                "{skipped_existing} archive entries skipped because the destination file already exists"
+            );
         }
         Ok(())
     })
@@ -333,6 +382,13 @@ async fn extract_7z_with_limits(
                         std::borrow::Cow::Borrowed("size limit"),
                     ));
                 }
+                if !entry.is_directory() && std::fs::symlink_metadata(dest_path).is_ok() {
+                    tracing::warn!(
+                        "not overwriting existing destination file: {:?}",
+                        dest_path
+                    );
+                    return Ok(false);
+                }
                 let unpacked = sevenz_rust2::default_entry_extract_fn(entry, reader, dest_path)?;
                 if unpacked {
                     total_bytes += entry.size();
@@ -388,18 +444,29 @@ pub async fn extract_rar(
 
     const RARX_BADPWD: i32 = 11;
 
+    // A relative archive path starting with '-' would be parsed as a switch:
+    // make it absolute (and also pass `--` below).
+    let archive_arg = if archive_path.is_absolute() {
+        archive_path.clone()
+    } else {
+        tokio::fs::canonicalize(&archive_path).await?
+    };
+
     let output = tokio::process::Command::new("unrar")
         // x = extract with full paths (not `e`, which flattens everything
         // into one directory - matches this app's other extract_* keeping
         // the archive's internal directory structure).
         .arg("x")
-        .arg("-o+") // overwrite mode: always yes
+        .arg("-o-") // never overwrite existing files
         .arg("-y") // assume yes on any other prompt (e.g. a corrupt-header warning)
+        // NOTE: the password is visible in the process argv (`ps`) while
+        // unrar runs; unrar offers no non-interactive alternative.
         .arg(match &password {
             Some(pw) => format!("-p{pw}"),
             None => "-p-".to_string(),
         })
-        .arg(&archive_path)
+        .arg("--")
+        .arg(&archive_arg)
         .arg(&dest_arg)
         .output()
         .await
@@ -439,6 +506,55 @@ pub async fn extract_rar(
     }
 }
 
+/// Runs `build` against a temp file next to `dest`, then moves it into place
+/// only on success (temp removed on error). Never replaces an existing
+/// `dest`: if it exists at the end, returns `AlreadyExists`.
+fn with_temp_dest<F>(dest: &Path, build: F) -> std::io::Result<()>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let tmp = dest.with_file_name(format!(
+        ".{name}.loom-tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = build(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // hard_link fails if `dest` exists, giving an atomic no-clobber publish.
+    match std::fs::hard_link(&tmp, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+        Err(_) => {
+            // Filesystem without hard links: fall back to check + rename.
+            if std::fs::symlink_metadata(dest).is_ok() {
+                let _ = std::fs::remove_file(&tmp);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "destination archive already exists",
+                ))
+            } else {
+                std::fs::rename(&tmp, dest).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                })
+            }
+        }
+    }
+}
+
 /// Creates a zip archive at `dest_zip` containing every path in `sources`.
 /// Each source is added relative to *its own* parent directory, so zipping
 /// `/a/b/dir` produces entries rooted at `dir/...` rather than the absolute
@@ -454,19 +570,21 @@ pub async fn create_zip(
     password: Option<String>,
 ) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::create(&dest_zip)?;
-        let mut writer = zip::ZipWriter::new(file);
-        let mut options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        if let Some(pw) = &password {
-            options = options.with_aes_encryption(zip::AesMode::Aes256, pw);
-        }
-        for src in &sources {
-            let base = src.parent().unwrap_or_else(|| Path::new(""));
-            add_path_to_zip(&mut writer, src, base, options)?;
-        }
-        writer.finish()?;
-        Ok(())
+        with_temp_dest(&dest_zip, |tmp| {
+            let file = std::fs::File::create(tmp)?;
+            let mut writer = zip::ZipWriter::new(file);
+            let mut options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            if let Some(pw) = &password {
+                options = options.with_aes_encryption(zip::AesMode::Aes256, pw);
+            }
+            for src in &sources {
+                let base = src.parent().unwrap_or_else(|| Path::new(""));
+                add_path_to_zip(&mut writer, src, base, options)?;
+            }
+            writer.finish()?;
+            Ok(())
+        })
     })
     .await
     .expect("create_zip task panicked")
@@ -482,7 +600,12 @@ fn add_path_to_zip<W: Write + std::io::Seek>(
     options: zip::write::FileOptions<'_, ()>,
 ) -> std::io::Result<()> {
     let name = path.strip_prefix(base).unwrap_or(path);
-    if path.is_dir() {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        // Stored as a symlink entry, never followed (avoids `loop -> ..`).
+        let target = std::fs::read_link(path)?;
+        writer.add_symlink_from_path(name, target, options)?;
+    } else if meta.is_dir() {
         writer.add_directory_from_path(name, options)?;
         // Sorted for deterministic archive contents (stable byte-for-byte
         // output across runs on the same input), not for correctness.
@@ -494,6 +617,7 @@ fn add_path_to_zip<W: Write + std::io::Seek>(
             add_path_to_zip(writer, &entry, base, options)?;
         }
     } else {
+        let options = options.large_file(meta.len() >= 0xFFFF_FFFF);
         writer.start_file_from_path(name, options)?;
         let mut f = std::fs::File::open(path)?;
         std::io::copy(&mut f, writer)?;
@@ -506,15 +630,18 @@ fn add_path_to_zip<W: Write + std::io::Seek>(
 /// parent" naming convention as `create_zip`.
 pub async fn create_tar_gz(sources: Vec<PathBuf>, dest_targz: PathBuf) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::create(&dest_targz)?;
-        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-        let mut builder = tar::Builder::new(encoder);
-        for src in &sources {
-            let base = src.parent().unwrap_or_else(|| Path::new(""));
-            add_path_to_tar(&mut builder, src, base)?;
-        }
-        builder.into_inner()?.finish()?;
-        Ok(())
+        with_temp_dest(&dest_targz, |tmp| {
+            let file = std::fs::File::create(tmp)?;
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            builder.follow_symlinks(false);
+            for src in &sources {
+                let base = src.parent().unwrap_or_else(|| Path::new(""));
+                add_path_to_tar(&mut builder, src, base)?;
+            }
+            builder.into_inner()?.finish()?;
+            Ok(())
+        })
     })
     .await
     .expect("create_tar_gz task panicked")
@@ -531,7 +658,7 @@ fn add_path_to_tar<W: Write>(
     // this walks children manually, same shape as `add_path_to_zip` above
     // including the same "sorted for deterministic output" reasoning.
     builder.append_path_with_name(path, name)?;
-    if path.is_dir() {
+    if std::fs::symlink_metadata(path)?.is_dir() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(path)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .collect();
@@ -560,23 +687,25 @@ pub async fn create_7z(
     password: Option<String>,
 ) -> std::io::Result<()> {
     tokio::task::spawn_blocking(move || {
-        let mut writer = sevenz_rust2::ArchiveWriter::create(&dest_7z)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        if let Some(pw) = &password {
-            writer.set_content_methods(vec![
-                sevenz_rust2::encoder_options::AesEncoderOptions::new(sevenz_rust2::Password::new(
-                    pw,
-                ))
-                .into(),
-                sevenz_rust2::EncoderMethod::LZMA2.into(),
-            ]);
-        }
-        for src in &sources {
-            let base = src.parent().unwrap_or_else(|| Path::new(""));
-            add_path_to_7z(&mut writer, src, base)?;
-        }
-        writer.finish()?;
-        Ok(())
+        with_temp_dest(&dest_7z, |tmp| {
+            let mut writer = sevenz_rust2::ArchiveWriter::create(tmp)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if let Some(pw) = &password {
+                writer.set_content_methods(vec![
+                    sevenz_rust2::encoder_options::AesEncoderOptions::new(
+                        sevenz_rust2::Password::new(pw),
+                    )
+                    .into(),
+                    sevenz_rust2::EncoderMethod::LZMA2.into(),
+                ]);
+            }
+            for src in &sources {
+                let base = src.parent().unwrap_or_else(|| Path::new(""));
+                add_path_to_7z(&mut writer, src, base)?;
+            }
+            writer.finish()?;
+            Ok(())
+        })
     })
     .await
     .expect("create_7z task panicked")
@@ -592,8 +721,16 @@ fn add_path_to_7z<W: Write + std::io::Seek>(
         .unwrap_or(path)
         .to_string_lossy()
         .into_owned();
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        tracing::warn!(
+            "skipping symlink (not supported in .7z creation): {:?}",
+            path
+        );
+        return Ok(());
+    }
     let entry = sevenz_rust2::ArchiveEntry::from_path(path, name);
-    if path.is_dir() {
+    if meta.is_dir() {
         writer
             .push_archive_entry::<std::fs::File>(entry, None)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -625,6 +762,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_zip_terminates_on_symlink_loop_and_stores_symlink() {
+        let dir = scratch_dir("zip_loop");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        std::os::unix::fs::symlink("..", src.join("loop")).unwrap();
+        let zip_path = dir.join("out.zip");
+        create_zip(vec![src.clone()], zip_path.clone(), None)
+            .await
+            .unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let names: Vec<String> = (0..z.len())
+            .map(|i| z.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n == "src/loop"), "{names:?}");
+        assert!(names.iter().any(|n| n == "src/a.txt"));
+    }
+
+    #[tokio::test]
+    async fn create_zip_refuses_existing_dest_and_leaves_it_intact() {
+        let dir = scratch_dir("zip_exists");
+        let src = dir.join("f.txt");
+        std::fs::write(&src, b"x").unwrap();
+        let dest = dir.join("out.zip");
+        std::fs::write(&dest, b"precious").unwrap();
+        let err = create_zip(vec![src], dest.clone(), None).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"precious");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("loom-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    fn write_simple_zip(path: &Path, name: &str, data: &[u8], mode: u32) {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(mode);
+        w.start_file(name, opts).unwrap();
+        w.write_all(data).unwrap();
+        w.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn extract_zip_does_not_overwrite_existing_file() {
+        let dir = scratch_dir("zip_no_overwrite");
+        let zp = dir.join("a.zip");
+        write_simple_zip(&zp, "f.txt", b"new", 0o644);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("f.txt"), b"old").unwrap();
+        extract_zip(zp, out.clone(), None).await.unwrap();
+        assert_eq!(std::fs::read(out.join("f.txt")).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn extract_zip_masks_setuid_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("zip_setuid");
+        let zp = dir.join("a.zip");
+        write_simple_zip(&zp, "f", b"x", 0o4755);
+        let out = dir.join("out");
+        extract_zip(zp, out.clone(), None).await.unwrap();
+        let mode = std::fs::metadata(out.join("f"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7000, 0);
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[tokio::test]
+    async fn extract_tar_gz_reads_multi_member_gzip() {
+        let dir = scratch_dir("multi_gz");
+        let mk = |name: &str, data: &[u8]| {
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, name, data).unwrap();
+            b.into_inner().unwrap()
+        };
+        let mut gz_bytes = Vec::new();
+        for (n, d) in [("one.txt", &b"1"[..]), ("two.txt", &b"2"[..])] {
+            let mut raw = mk(n, d);
+            // Strip the 1024-byte end-of-archive marker so the two members
+            // concatenate into one continuous tar stream.
+            raw.truncate(raw.len() - 1024);
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(&raw).unwrap();
+            gz_bytes.extend(e.finish().unwrap());
+        }
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(&[0u8; 1024]).unwrap();
+        gz_bytes.extend(e.finish().unwrap());
+        let tgz = dir.join("m.tar.gz");
+        std::fs::write(&tgz, gz_bytes).unwrap();
+        let out = dir.join("out");
+        extract_tar(tgz, out.clone(), TarCompression::Gzip)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(out.join("one.txt")).unwrap(), b"1");
+        assert_eq!(std::fs::read(out.join("two.txt")).unwrap(), b"2");
     }
 
     #[tokio::test]
