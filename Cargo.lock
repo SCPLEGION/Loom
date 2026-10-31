@@ -1198,6 +1198,7 @@ dependencies = [
  "gtk4",
  "infer",
  "libadwaita",
+ "libc",
  "md-5",
  "mime_guess",
  "mlua",

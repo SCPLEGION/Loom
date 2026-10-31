@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::core::config::CategoryRule;
@@ -46,6 +45,18 @@ pub async fn plan_organize(
         if !rule.auto_organize {
             continue;
         }
+        let sub = std::path::Path::new(&rule.target_subfolder);
+        if sub.is_absolute()
+            || sub
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            eprintln!(
+                "organize: skipping rule \"{}\": unsafe target subfolder \"{}\"",
+                rule.name, rule.target_subfolder
+            );
+            continue;
+        }
         let to = dir.join(&rule.target_subfolder).join(&entry.name);
         if to == entry.path || to.exists() {
             continue;
@@ -60,25 +71,21 @@ pub async fn plan_organize(
 }
 
 /// Executes a previously computed plan: creates each distinct target
-/// directory, then moves the files destined for it via
-/// `file_ops::move_paths` (grouped by target directory since `move_paths`
-/// takes a single destination dir) - reuses the existing move logic rather
-/// than reimplementing it.
+/// directory, then moves each file via `file_ops::move_paths`. Targets that
+/// appeared since planning are skipped, never overwritten.
 pub async fn execute_organize(plan: Vec<OrganizePlanItem>) -> std::io::Result<()> {
-    let mut groups: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     for item in plan {
         let Some(target_dir) = item.to.parent().map(|p| p.to_path_buf()) else {
             continue;
         };
-        groups.entry(target_dir).or_default().push(item.from);
-    }
-
-    for (target_dir, sources) in groups {
-        let dir_for_create = target_dir.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&dir_for_create))
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&target_dir))
             .await
             .expect("create_dir_all task panicked")?;
-        crate::core::file_ops::move_paths(sources, target_dir).await?;
+        match crate::core::file_ops::move_paths(vec![(item.from, item.to)]).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }

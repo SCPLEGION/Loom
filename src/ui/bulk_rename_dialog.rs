@@ -113,6 +113,12 @@ fn validate(paths: &[PathBuf], new_names: &[String]) -> Result<(), String> {
         return Err("New names cannot be empty".to_string());
     }
 
+    for name in new_names {
+        if crate::core::file_ops::validate_file_name(name).is_err() {
+            return Err(format!("\"{name}\" is not a valid file name"));
+        }
+    }
+
     let mut seen = HashSet::new();
     for name in new_names {
         if !seen.insert(name.as_str()) {
@@ -641,5 +647,15 @@ mod tests {
         let paths = vec![a, b];
         let names = vec!["b.txt".to_string(), "a.txt".to_string()];
         assert!(validate(&paths, &names).is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_path_like_names() {
+        let dir = scratch_dir("badnames");
+        let a = dir.join("a.txt");
+        std::fs::write(&a, b"a").unwrap();
+        for bad in ["x/y", "..", "."] {
+            assert!(validate(std::slice::from_ref(&a), &[bad.to_string()]).is_err());
+        }
     }
 }
