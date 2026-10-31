@@ -165,7 +165,7 @@ fn clear_listbox(list_box: &gtk::ListBox) {
 /// Opens the bulk rename dialog for the currently selected files/folders.
 /// No-op if nothing is selected.
 pub fn show_bulk_rename(parent: Option<&gtk::Window>, state: AppState) {
-    let paths = state.selected_paths();
+    let paths = state.selected_items();
     if paths.is_empty() {
         return;
     }

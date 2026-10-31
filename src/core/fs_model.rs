@@ -271,6 +271,42 @@ pub fn status_text(
     text
 }
 
+/// Status bar text while the *current folder* itself is the selection (an
+/// empty-space click): names the folder and reports its item count.
+pub fn dir_selected_status(dir: &Path, total: u32, free: Option<u64>) -> String {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.display().to_string());
+    let mut text = format!(
+        "\u{201c}{name}\u{201d} selected (current folder) \u{2014} {total} item{}",
+        if total == 1 { "" } else { "s" }
+    );
+    if let Some(free) = free {
+        text.push_str(&format!(" \u{2014} {} free", format_size(free)));
+    }
+    text
+}
+
+/// The selection actions should act on: the raw selection, or - when nothing
+/// is selected but the current folder was "selected" by clicking empty
+/// space - that folder.
+pub fn effective_selection(raw: Vec<PathBuf>, dir_selected: bool, current: &Path) -> Vec<PathBuf> {
+    if raw.is_empty() && dir_selected {
+        vec![current.to_path_buf()]
+    } else {
+        raw
+    }
+}
+
+/// Nearest strict ancestor of `path` that still exists as a directory.
+pub fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .skip(1)
+        .find(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,5 +427,42 @@ mod tests {
         assert!(find("link").is_dir);
         assert!(!find("dangling").is_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_selection_falls_back_to_current_dir_only_when_empty() {
+        let cur = Path::new("/a/b");
+        assert_eq!(
+            effective_selection(vec![], true, cur),
+            vec![PathBuf::from("/a/b")]
+        );
+        assert!(effective_selection(vec![], false, cur).is_empty());
+        let raw = vec![PathBuf::from("/a/b/x")];
+        assert_eq!(effective_selection(raw.clone(), true, cur), raw);
+    }
+
+    #[test]
+    fn nearest_existing_ancestor_skips_missing_levels() {
+        let base = std::env::temp_dir().join(format!("loom_ancestor_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        assert_eq!(
+            nearest_existing_ancestor(&base.join("a/b/c")),
+            Some(base.join("a"))
+        );
+        // An existing path itself is not its own ancestor.
+        assert_eq!(
+            nearest_existing_ancestor(&base.join("a")),
+            Some(base.clone())
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_selected_status_names_folder_and_count() {
+        let text = dir_selected_status(Path::new("/x/Docs"), 1, None);
+        assert!(text.contains("Docs") && text.contains("current folder"));
+        assert!(text.ends_with("1 item"));
+        assert!(dir_selected_status(Path::new("/"), 3, None).contains("3 items"));
     }
 }

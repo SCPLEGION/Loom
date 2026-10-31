@@ -74,6 +74,10 @@ pub struct PathBar {
     navigate: Rc<RefCell<Option<NavigateFn>>>,
     current_dir: Rc<RefCell<Option<CurrentDirFn>>>,
     shown: Rc<RefCell<Option<PathBuf>>>,
+    /// The last (current-folder) segment button, and whether it is drawn
+    /// as selected (an empty-space click selected the folder).
+    current_button: Rc<RefCell<Option<gtk::Button>>>,
+    current_selected: Rc<std::cell::Cell<bool>>,
 }
 
 impl PathBar {
@@ -118,6 +122,8 @@ impl PathBar {
             navigate: Rc::new(RefCell::new(None)),
             current_dir: Rc::new(RefCell::new(None)),
             shown: Rc::new(RefCell::new(None)),
+            current_button: Rc::new(RefCell::new(None)),
+            current_selected: Rc::new(std::cell::Cell::new(false)),
         };
 
         let for_button = this.clone();
@@ -154,6 +160,18 @@ impl PathBar {
     /// Source of truth for the shown path (the tab's current directory).
     pub fn connect_current_dir(&self, f: impl Fn() -> PathBuf + 'static) {
         *self.current_dir.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Highlights the last segment as selected (or not). Survives rebuilds.
+    pub fn set_current_selected(&self, on: bool) {
+        self.current_selected.set(on);
+        if let Some(button) = self.current_button.borrow().as_ref() {
+            if on {
+                button.add_css_class("selected-dir");
+            } else {
+                button.remove_css_class("selected-dir");
+            }
+        }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -209,6 +227,7 @@ impl PathBar {
             .unwrap_or_default();
         let parts = segments(dir, &home);
         let last = parts.len().saturating_sub(1);
+        *self.current_button.borrow_mut() = None;
         for (i, (label, path)) in parts.into_iter().enumerate() {
             if i > 0 {
                 let sep = gtk::Image::from_icon_name("go-next-symbolic");
@@ -229,6 +248,10 @@ impl PathBar {
             button.set_tooltip_text(Some(&path.display().to_string()));
             if i == last {
                 button.add_css_class("current");
+                if self.current_selected.get() {
+                    button.add_css_class("selected-dir");
+                }
+                *self.current_button.borrow_mut() = Some(button.clone());
             }
             let navigate = self.navigate.clone();
             button.connect_clicked(move |_| {

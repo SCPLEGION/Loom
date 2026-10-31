@@ -356,6 +356,25 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
         }
     });
     container.add_controller(middle_click);
+    let state_cell_for_context = state_cell.clone();
+
+    // Context-click on a row that is not selected makes it the selection
+    // (a selected row keeps the whole selection). Runs in the bubble phase
+    // before the view-level gesture pops the menu up. Weak list item: see
+    // the drag source above.
+    let list_item_for_context = list_item.downgrade();
+    let context_click = gtk::GestureClick::new();
+    context_click.set_button(3);
+    context_click.connect_pressed(move |_, _, _, _| {
+        let Some(list_item) = list_item_for_context.upgrade() else {
+            return;
+        };
+        let Some(state) = state_cell_for_context.borrow().clone() else {
+            return;
+        };
+        state.select_for_context_menu(list_item.position());
+    });
+    container.add_controller(context_click);
 
     // Drop-to-move support: dropping files onto a folder row moves them
     // into that folder; dropping onto a non-folder row falls back to the
@@ -621,6 +640,25 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
         }
     });
     container.add_controller(middle_click);
+    let state_cell_for_context = state_cell.clone();
+
+    // Context-click on a row that is not selected makes it the selection
+    // (a selected row keeps the whole selection). Runs in the bubble phase
+    // before the view-level gesture pops the menu up. Weak list item: see
+    // the drag source above.
+    let list_item_for_context = list_item.downgrade();
+    let context_click = gtk::GestureClick::new();
+    context_click.set_button(3);
+    context_click.connect_pressed(move |_, _, _, _| {
+        let Some(list_item) = list_item_for_context.upgrade() else {
+            return;
+        };
+        let Some(state) = state_cell_for_context.borrow().clone() else {
+            return;
+        };
+        state.select_for_context_menu(list_item.position());
+    });
+    container.add_controller(context_click);
 
     let drop_target = crate::ui::dnd::new_file_drop_target();
     // Weak for the same cycle reason as `list_item_for_drag` above.
@@ -1064,6 +1102,98 @@ pub(crate) fn append_plugin_column(
 // Single call site (`ui::window.rs`), destructured there with named
 // bindings — a type alias for this 12-element tuple would relocate the
 // complexity without adding clarity.
+/// What a pointer position inside a list/grid view lands on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewHit {
+    /// A file/folder row (`row` in a ColumnView, `child` in a GridView).
+    Item,
+    /// Column header or other chrome: not empty space, not an item.
+    Chrome,
+    /// Empty space.
+    Empty,
+}
+
+/// Classifies the widget at `(x, y)` (view coordinates) by walking from the
+/// picked widget up to `view`. GTK4 css names: ColumnView rows are `row`,
+/// GridView children are `child`, the column header row is `header`
+/// (column titles are `button`s).
+pub fn hit_test(view: &impl IsA<gtk::Widget>, x: f64, y: f64) -> ViewHit {
+    let view = view.upcast_ref::<gtk::Widget>();
+    let mut node = view.pick(x, y, gtk::PickFlags::DEFAULT);
+    while let Some(widget) = node {
+        if &widget == view {
+            break;
+        }
+        let name = widget.css_name();
+        if name == "header" || name == "button" || widget.has_css_class("header") {
+            return ViewHit::Chrome;
+        }
+        if name == "row" || name == "child" {
+            return ViewHit::Item;
+        }
+        node = widget.parent();
+    }
+    ViewHit::Empty
+}
+
+/// Wires empty-space clicks on `view`: a plain left click selects the
+/// current folder, a right click does the same and pops `popover` up; a
+/// right click on an item just pops the menu up (the row's own gesture has
+/// already fixed up the selection). The left click acts on release, so a
+/// rubber-band drag (which claims the sequence) is never disturbed.
+pub fn attach_view_click_handling(
+    view: &impl IsA<gtk::Widget>,
+    state_cell: StateCell,
+    popover: &gtk::PopoverMenu,
+) {
+    let left = gtk::GestureClick::new();
+    left.set_button(1);
+    left.set_propagation_phase(gtk::PropagationPhase::Bubble);
+    let view_left = view.clone().upcast::<gtk::Widget>();
+    let state_left = state_cell.clone();
+    left.connect_released(move |gesture, n_press, x, y| {
+        let mods = gesture.current_event_state();
+        if n_press != 1
+            || mods.intersects(
+                gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK,
+            )
+            || hit_test(&view_left, x, y) != ViewHit::Empty
+        {
+            return;
+        }
+        if let Some(state) = state_left.borrow().clone() {
+            state.select_current_dir();
+        }
+    });
+    view.add_controller(left);
+
+    let right = gtk::GestureClick::new();
+    right.set_button(3);
+    right.set_propagation_phase(gtk::PropagationPhase::Bubble);
+    let view_right = view.clone().upcast::<gtk::Widget>();
+    let popover = popover.clone();
+    right.connect_pressed(move |_, _, x, y| {
+        match hit_test(&view_right, x, y) {
+            ViewHit::Chrome => return,
+            ViewHit::Empty => {
+                if let Some(state) = state_cell.borrow().clone() {
+                    state.select_current_dir();
+                }
+            }
+            ViewHit::Item => {
+                // Rows the cell gesture could not map (other columns) keep
+                // the current selection; it is never the bare folder.
+                if let Some(state) = state_cell.borrow().clone() {
+                    state.set_dir_selected(false);
+                }
+            }
+        }
+        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.popup();
+    });
+    view.add_controller(right);
+}
+
 #[allow(clippy::type_complexity)]
 pub fn build_file_view(
     config: Rc<ConfigStore>,

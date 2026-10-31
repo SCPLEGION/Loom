@@ -837,31 +837,51 @@ fn build_tab(
     let preview_controller_selection = preview_controller.clone();
     let preview_widget_selection = preview_widget.clone();
     let action_group_selection = action_group.clone();
-    selection_model.connect_selection_changed(move |_, _, _| {
-        state_selection.update_status();
-        let paths = state_selection.selected_paths();
-        let single = if paths.len() == 1 {
-            paths.into_iter().next()
-        } else {
-            None
-        };
-        // "Open in New Tab" only applies to exactly one selected folder.
-        if let Some(action) = action_group_selection
-            .lookup_action("open-in-new-tab")
-            .and_downcast::<gio::SimpleAction>()
-        {
-            action.set_enabled(single.as_ref().is_some_and(|p| p.is_dir()));
+    // Shared by the selection-changed handler and the "current folder
+    // selected" callback, so both keep the same actions enabled.
+    let sync_selection_state = {
+        let state_selection = state_selection.clone();
+        move || {
+            let paths = state_selection.selected_paths();
+            let single = if paths.len() == 1 {
+                paths.into_iter().next()
+            } else {
+                None
+            };
+            // "Open in New Tab" only applies to exactly one selected folder.
+            if let Some(action) = action_group_selection
+                .lookup_action("open-in-new-tab")
+                .and_downcast::<gio::SimpleAction>()
+            {
+                action.set_enabled(single.as_ref().is_some_and(|p| p.is_dir()));
+            }
+            // Same-type selection needs a real item, never the bare folder.
+            if let Some(action) = action_group_selection
+                .lookup_action("select-same-type")
+                .and_downcast::<gio::SimpleAction>()
+            {
+                action.set_enabled(state_selection.selected_items().len() == 1);
+            }
+            // Hidden pane: skip the work; toggling it on refreshes it.
+            if preview_widget_selection.is_visible() {
+                preview_controller_selection.show(single);
+            }
         }
-        if let Some(action) = action_group_selection
-            .lookup_action("select-same-type")
-            .and_downcast::<gio::SimpleAction>()
-        {
-            action.set_enabled(single.is_some());
+    };
+    let sync_for_selection = sync_selection_state.clone();
+    let state_for_selection_changed = state.clone();
+    selection_model.connect_selection_changed(move |sel, _, _| {
+        // A real selection supersedes "the folder is selected".
+        if !sel.selection().is_empty() {
+            state_for_selection_changed.set_dir_selected(false);
         }
-        // Hidden pane: skip the work; toggling it on refreshes it.
-        if preview_widget_selection.is_visible() {
-            preview_controller_selection.show(single);
-        }
+        state_for_selection_changed.update_status();
+        sync_for_selection();
+    });
+    let path_bar_selected = path_bar.clone();
+    state.set_on_dir_selected_changed(move |on| {
+        path_bar_selected.set_current_selected(on);
+        sync_selection_state();
     });
 
     let state_activate = state.clone();
@@ -1262,6 +1282,7 @@ fn build_tab(
     action_group.add_action(&select_same_type_action);
 
     let clear_selection_action = gio::SimpleAction::new("clear-selection", None);
+    let state_clear = state.clone();
     let selection_model_clear = selection_model.clone();
     let window_clear_selection = window.clone();
     let filter_bar_escape = filter_bar.clone();
@@ -1277,6 +1298,9 @@ fn build_tab(
             return;
         }
         selection_model_clear.unselect_all();
+        if state_clear.is_dir_selected() {
+            state_clear.set_dir_selected(false);
+        }
     });
     action_group.add_action(&clear_selection_action);
 
@@ -1919,14 +1943,11 @@ fn build_tab(
     let popover = gtk::PopoverMenu::from_model(Some(&context_menu));
     popover.set_parent(&column_view);
 
-    let popover_click = popover.clone();
-    let gesture = gtk::GestureClick::new();
-    gesture.set_button(3);
-    gesture.connect_pressed(move |_, _, x, y| {
-        popover_click.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        popover_click.popup();
-    });
-    column_view.add_controller(gesture);
+    crate::ui::file_view::attach_view_click_handling(
+        &column_view,
+        file_view_state_cell.clone(),
+        &popover,
+    );
 
     // Grid view gets its own `PopoverMenu` instance (a `gio::MenuModel` can
     // back more than one popover at once, but a `gtk::Widget` can't have
@@ -1936,15 +1957,11 @@ fn build_tab(
     let grid_popover = gtk::PopoverMenu::from_model(Some(&context_menu));
     grid_popover.set_parent(&grid_view);
 
-    let grid_popover_click = grid_popover.clone();
-    let grid_gesture = gtk::GestureClick::new();
-    grid_gesture.set_button(3);
-    grid_gesture.connect_pressed(move |_, _, x, y| {
-        grid_popover_click
-            .set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-        grid_popover_click.popup();
-    });
-    grid_view.add_controller(grid_gesture);
+    crate::ui::file_view::attach_view_click_handling(
+        &grid_view,
+        file_view_state_cell.clone(),
+        &grid_popover,
+    );
 
     state.set_window(window);
     state.set_toast_overlay(&toast_overlay);

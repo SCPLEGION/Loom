@@ -205,6 +205,11 @@ const BASE_CSS: &str = "
 .path-bar button.current {
   font-weight: bold;
 }
+.path-bar button.selected-dir {
+  background: var(--accent-bg-color);
+  color: var(--accent-fg-color);
+  border-radius: 6px;
+}
 ";
 
 fn add_provider(
