@@ -972,6 +972,7 @@ fn build_tab(
     toolbar_view.add_top_bar(&nav_box);
     toolbar_view.set_content(Some(&toast_overlay));
     toolbar_view.add_bottom_bar(&status_label);
+    toolbar_view.add_bottom_bar(&crate::ui::transfer_progress::attach_to(&state));
 
     let new_folder_action = gio::SimpleAction::new("new-folder", None);
     let state_new_folder = state.clone();

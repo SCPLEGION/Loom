@@ -347,9 +347,9 @@ async fn redo_single(op: UndoOp) -> Result<UndoOp, String> {
             created,
         } => {
             let pairs = sources.iter().cloned().zip(created.iter().cloned());
-            file_ops::copy_paths(pairs.collect())
-                .await
-                .map_err(|e| e.to_string())?;
+            if let (_, Some(e)) = file_ops::copy_paths(pairs.collect()).await {
+                return Err(e.to_string());
+            }
             Ok(UndoOp::Copy {
                 sources,
                 dest,
