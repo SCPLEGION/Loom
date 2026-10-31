@@ -143,6 +143,32 @@ pub fn apply_custom_theme_preview(theme: &crate::core::theme::CustomTheme) {
     });
 }
 
+/// Always-on rules every theme relies on (drop-target outline, breadcrumb
+/// emphasis). Kept in its own provider just below the theme's priority so a
+/// theme or `custom.css` can still override it. Call once at startup.
+pub fn install_base_css() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    add_provider(
+        &display,
+        BASE_CSS,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION - 1,
+        "base",
+    );
+}
+
+const BASE_CSS: &str = "
+.drop-target {
+  outline: 2px solid var(--accent-bg-color);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+.path-bar button.current {
+  font-weight: bold;
+}
+";
+
 fn add_provider(
     display: &gtk::gdk::Display,
     css: &str,
@@ -342,6 +368,7 @@ mod tests {
                 ("minimal.css".into(), MINIMAL_CSS.into()),
                 ("generated custom theme".into(), generated),
                 ("system accent".into(), accent),
+                ("base".into(), BASE_CSS.into()),
             ];
             for b in crate::core::theme::builtin_palettes() {
                 sheets.push((

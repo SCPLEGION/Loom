@@ -221,6 +221,12 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
         list_box.append(&row_box);
     }
 
+    // Dropping files on a place moves them there (Ctrl: copies).
+    let drop_paths = paths.clone();
+    crate::ui::dnd::accept_file_drops_on_rows(&list_box, state.clone(), move |i| {
+        drop_paths.get(i).cloned()
+    });
+
     let state_places = state.clone();
     list_box.connect_row_activated(move |_, row| {
         let index = row.index();
@@ -260,6 +266,14 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
     let drive_paths: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
     populate_drives(&drives_heading, &drives_list_box, &drive_paths, &state);
 
+    let drop_drive_paths = drive_paths.clone();
+    crate::ui::dnd::accept_file_drops_on_rows(&drives_list_box, state.clone(), move |i| {
+        drop_drive_paths.borrow().get(i).cloned()
+    });
+    drives_list_box.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+        drives_heading.upcast_ref()
+    ])]);
+
     let state_drives = state.clone();
     let drive_paths_for_activate = drive_paths.clone();
     drives_list_box.connect_row_activated(move |_, row| {
@@ -290,6 +304,9 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
 
     container.append(&network_heading);
     container.append(&network_list_box);
+    network_list_box.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+        network_heading.upcast_ref()
+    ])]);
 
     let network_paths: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
     populate_network(&network_list_box, &network_paths);
@@ -451,6 +468,9 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
 
     container.append(&starred_heading);
     container.append(&starred_list_box);
+    starred_list_box.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+        starred_heading.upcast_ref()
+    ])]);
 
     state.set_starred_list_box(&starred_list_box);
     state.refresh_starred();
@@ -470,13 +490,22 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
 
     container.append(&bookmarks_heading);
     container.append(&bookmarks_list_box);
+    bookmarks_list_box.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+        bookmarks_heading.upcast_ref(),
+    ])]);
+    let state_bookmark_drop = state.clone();
+    crate::ui::dnd::accept_file_drops_on_rows(&bookmarks_list_box, state.clone(), move |i| {
+        state_bookmark_drop
+            .bookmarks()
+            .get(i)
+            .map(|b| b.path.clone())
+    });
 
     state.set_bookmarks_list_box(&bookmarks_list_box);
     state.refresh_bookmarks();
 
     gtk::ScrolledWindow::builder()
         .child(&container)
-        .width_request(180)
         .vexpand(true)
         .build()
 }

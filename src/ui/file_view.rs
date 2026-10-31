@@ -396,8 +396,17 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
                 }
             })
             .unwrap_or_else(|| state.current_dir());
-        state.move_paths_into(sources, dest_dir);
+        crate::ui::dnd::transfer(&state, sources, dest_dir);
         true
+    });
+    // Only folder rows are real destinations worth outlining.
+    let list_item_for_hover = list_item.downgrade();
+    crate::ui::dnd::highlight_on_hover(&drop_target, move || {
+        list_item_for_hover
+            .upgrade()
+            .and_then(|li| li.item())
+            .and_downcast::<glib::BoxedAnyObject>()
+            .is_some_and(|boxed| boxed.borrow::<FileEntry>().is_dir)
     });
     container.add_controller(drop_target);
 }
@@ -646,8 +655,17 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
                 }
             })
             .unwrap_or_else(|| state.current_dir());
-        state.move_paths_into(sources, dest_dir);
+        crate::ui::dnd::transfer(&state, sources, dest_dir);
         true
+    });
+    // Only folder rows are real destinations worth outlining.
+    let list_item_for_hover = list_item.downgrade();
+    crate::ui::dnd::highlight_on_hover(&drop_target, move || {
+        list_item_for_hover
+            .upgrade()
+            .and_then(|li| li.item())
+            .and_downcast::<glib::BoxedAnyObject>()
+            .is_some_and(|boxed| boxed.borrow::<FileEntry>().is_dir)
     });
     container.add_controller(drop_target);
 }
@@ -1171,7 +1189,7 @@ pub fn build_file_view(
             return false;
         }
         let dest_dir = state.current_dir();
-        state.move_paths_into(sources, dest_dir);
+        crate::ui::dnd::transfer(&state, sources, dest_dir);
         true
     });
     scrolled_window.add_controller(background_drop_target);
@@ -1208,7 +1226,7 @@ pub fn build_file_view(
             return false;
         }
         let dest_dir = state.current_dir();
-        state.move_paths_into(sources, dest_dir);
+        crate::ui::dnd::transfer(&state, sources, dest_dir);
         true
     });
     grid_scrolled.add_controller(grid_background_drop_target);
