@@ -1221,7 +1221,12 @@ mod tests {
         assert_eq!(done, vec![pairs[0].clone()]);
         assert_eq!(err.unwrap().kind(), std::io::ErrorKind::AlreadyExists);
         assert!(!d.join("out_c.txt").exists());
-        let (done, err) = move_paths(pairs).await;
+        let moves = vec![
+            (d.join("a.txt"), d.join("mv_a.txt")),
+            (d.join("b.txt"), d.join("out_b.txt")),
+            (d.join("c.txt"), d.join("mv_c.txt")),
+        ];
+        let (done, err) = move_paths(moves).await;
         assert_eq!(done.len(), 1);
         assert!(err.is_some());
         assert!(!d.join("a.txt").exists());
