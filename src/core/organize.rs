@@ -72,8 +72,9 @@ pub async fn plan_organize(
 
 /// Executes a previously computed plan: creates each distinct target
 /// directory, then moves each file via `file_ops::move_paths`. Targets that
-/// appeared since planning are skipped, never overwritten.
-pub async fn execute_organize(plan: Vec<OrganizePlanItem>) -> std::io::Result<()> {
+/// appeared since planning are skipped, never overwritten; returns how many.
+pub async fn execute_organize(plan: Vec<OrganizePlanItem>) -> std::io::Result<usize> {
+    let mut skipped = 0;
     for item in plan {
         let Some(target_dir) = item.to.parent().map(|p| p.to_path_buf()) else {
             continue;
@@ -82,10 +83,10 @@ pub async fn execute_organize(plan: Vec<OrganizePlanItem>) -> std::io::Result<()
             .await
             .expect("create_dir_all task panicked")?;
         match crate::core::file_ops::move_paths(vec![(item.from, item.to)]).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
+            (_, None) => {}
+            (_, Some(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => skipped += 1,
+            (_, Some(e)) => return Err(e),
         }
     }
-    Ok(())
+    Ok(skipped)
 }

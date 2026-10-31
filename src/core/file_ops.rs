@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // Pure async file operations, no GTK/glib imports: same layering discipline
 // as fs_model.rs so this module is reusable from any future view.
@@ -96,6 +98,21 @@ fn unique_suffixed_path(dir: &Path, name: &str, is_dir: bool, suffix: &str) -> P
         .expect("unbounded range")
 }
 
+/// `path` itself if nothing exists there, otherwise the first free
+/// `name (copy).ext` / `name (copy 2)` sibling (the KeepBoth scheme). Used so
+/// extraction never merges into an existing folder.
+pub fn unique_sibling(path: &Path, is_dir: bool) -> PathBuf {
+    if path.symlink_metadata().is_err() {
+        return path.to_path_buf();
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    unique_suffixed_path(dir, &name, is_dir, "copy")
+}
+
 /// Duplicates each path next to itself as `name (copy).ext` (recursively
 /// for folders). Returns the `(source, copy)` pairs created so the caller
 /// can build an undo entry; on error the copies made so far are kept.
@@ -114,7 +131,7 @@ pub async fn duplicate_paths(
                 src.symlink_metadata().is_ok_and(|m| m.is_dir()),
                 "copy",
             );
-            if let Err(e) = copy_recursive(&src, &dst) {
+            if let Err(e) = copy_recursive(&src, &dst, None) {
                 return (done, Some(e));
             }
             done.push((src, dst));
@@ -127,7 +144,7 @@ pub async fn duplicate_paths(
 
 /// Copies `src` to the exact path `dst` - used to redo a duplicate.
 pub async fn copy_exact(src: PathBuf, dst: PathBuf) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || copy_recursive(&src, &dst))
+    tokio::task::spawn_blocking(move || copy_recursive(&src, &dst, None))
         .await
         .expect("copy_exact task panicked")
 }
@@ -527,9 +544,92 @@ fn already_exists(dst: &Path) -> std::io::Error {
     )
 }
 
+/// Live counters for a running copy/move, shared between the worker thread
+/// and whoever displays them (the UI polls it; nothing here is GTK).
+#[derive(Debug, Default)]
+pub struct TransferProgress {
+    pub bytes_done: AtomicU64,
+    pub bytes_total: AtomicU64,
+    pub files_done: AtomicU64,
+    pub files_total: AtomicU64,
+    /// Set by the UI; the worker stops at the next chunk/entry boundary.
+    pub cancel: AtomicBool,
+}
+
+impl TransferProgress {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Completed fraction in `0.0..=1.0`, by bytes (or by file count when
+    /// the transfer is made of empty files / links only).
+    pub fn fraction(&self) -> f64 {
+        let (done, total) = (
+            self.bytes_done.load(Ordering::Relaxed),
+            self.bytes_total.load(Ordering::Relaxed),
+        );
+        if total > 0 {
+            return (done as f64 / total as f64).min(1.0);
+        }
+        let (fd, ft) = (
+            self.files_done.load(Ordering::Relaxed),
+            self.files_total.load(Ordering::Relaxed),
+        );
+        if ft > 0 {
+            (fd as f64 / ft as f64).min(1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+fn interrupted() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")
+}
+
+fn is_cancelled(progress: Option<&TransferProgress>) -> bool {
+    progress.is_some_and(TransferProgress::is_cancelled)
+}
+
+/// Counts `(entries, bytes)` under the sources of `pairs`. Files and
+/// symlinks each count as one entry (a symlink contributes 0 bytes and is
+/// never followed); directories only contribute their contents.
+pub fn measure(pairs: &[(PathBuf, PathBuf)]) -> (u64, u64) {
+    fn walk(path: &Path, files: &mut u64, bytes: &mut u64) {
+        let Ok(meta) = path.symlink_metadata() else {
+            return;
+        };
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(path) {
+                for entry in rd.flatten() {
+                    walk(&entry.path(), files, bytes);
+                }
+            }
+        } else {
+            *files += 1;
+            if meta.is_file() {
+                *bytes += meta.len();
+            }
+        }
+    }
+    let (mut files, mut bytes) = (0, 0);
+    for (src, _) in pairs {
+        walk(src, &mut files, &mut bytes);
+    }
+    (files, bytes)
+}
+
 /// Copies `src` to `dst`, never overwriting and never following symlinks.
 /// Refuses to copy a folder into itself.
-fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_recursive(
+    src: &Path,
+    dst: &Path,
+    progress: Option<&TransferProgress>,
+) -> std::io::Result<()> {
     if src.symlink_metadata()?.is_dir() {
         let real_src = src.canonicalize()?;
         let parent = dst.parent().unwrap_or_else(|| Path::new("."));
@@ -541,28 +641,85 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             ));
         }
     }
-    copy_tree(src, dst)
+    copy_tree(src, dst, progress)
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn copy_tree(src: &Path, dst: &Path, progress: Option<&TransferProgress>) -> std::io::Result<()> {
+    if is_cancelled(progress) {
+        return Err(interrupted());
+    }
     let meta = src.symlink_metadata()?;
     if meta.file_type().is_symlink() {
         if dst.symlink_metadata().is_ok() {
             return Err(already_exists(dst));
         }
-        std::os::unix::fs::symlink(std::fs::read_link(src)?, dst)
+        std::os::unix::fs::symlink(std::fs::read_link(src)?, dst)?;
+        if let Some(p) = progress {
+            p.files_done.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     } else if meta.is_dir() {
         std::fs::create_dir(dst)?; // AlreadyExists if present
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()), progress)?;
         }
         Ok(())
     } else {
         if dst.symlink_metadata().is_ok() {
             return Err(already_exists(dst));
         }
-        std::fs::copy(src, dst).map(|_| ())
+        copy_file(src, dst, &meta, progress)
+    }
+}
+
+const COPY_CHUNK: usize = 1024 * 1024;
+
+/// Chunked file copy so progress and cancellation work inside big files.
+/// `dst` is created exclusively, so on any failure (including cancel) the
+/// partial file is ours to remove.
+fn copy_file(
+    src: &Path,
+    dst: &Path,
+    meta: &std::fs::Metadata,
+    progress: Option<&TransferProgress>,
+) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut input = std::fs::File::open(src)?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    let result = (|| {
+        let mut buf = vec![0u8; COPY_CHUNK];
+        loop {
+            if is_cancelled(progress) {
+                return Err(interrupted());
+            }
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            output.write_all(&buf[..n])?;
+            if let Some(p) = progress {
+                p.bytes_done.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }
+        output.set_permissions(meta.permissions())?;
+        Ok(())
+    })();
+    drop(output);
+    match result {
+        Ok(()) => {
+            if let Some(p) = progress {
+                p.files_done.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(dst);
+            Err(e)
+        }
     }
 }
 
@@ -576,9 +733,6 @@ pub struct TransferItem {
 }
 
 /// What to do with items whose destination already exists.
-// Skip/Replace are only reachable through `AppState::transfer_with_policy`,
-// which the (not yet written) conflict dialog will call with the user's choice.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictPolicy {
     KeepBoth,
@@ -640,44 +794,99 @@ pub fn resolve_transfer(
     out
 }
 
+/// Completed `(src, dst)` pairs plus the error that stopped the batch, if
+/// any - so a caller always knows what really happened.
+pub type TransferOutcome = (Vec<(PathBuf, PathBuf)>, Option<std::io::Error>);
+
 /// Copies each `(src, dst)` pair; never overwrites. Returns the pairs
-/// completed (stops at the first error).
-pub async fn copy_paths(
+/// completed and the first error (the batch stops there).
+pub async fn copy_paths(pairs: Vec<(PathBuf, PathBuf)>) -> TransferOutcome {
+    copy_paths_with_progress(pairs, None).await
+}
+
+/// `copy_paths` that reports into `progress` and honours its cancel flag
+/// (a cancelled batch ends with `ErrorKind::Interrupted`; the half-copied
+/// item is removed).
+pub async fn copy_paths_with_progress(
     pairs: Vec<(PathBuf, PathBuf)>,
-) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+    progress: Option<Arc<TransferProgress>>,
+) -> TransferOutcome {
     tokio::task::spawn_blocking(move || {
         let mut done = Vec::new();
         for (src, dst) in pairs {
-            copy_recursive(&src, &dst)?;
+            if is_cancelled(progress.as_deref()) {
+                return (done, Some(interrupted()));
+            }
+            let existed = dst.symlink_metadata().is_ok();
+            if let Err(e) = copy_recursive(&src, &dst, progress.as_deref()) {
+                // A cancelled folder copy leaves a half-built tree that we
+                // created (the destination did not exist beforehand).
+                if e.kind() == std::io::ErrorKind::Interrupted && !existed {
+                    remove_any(&dst);
+                }
+                return (done, Some(e));
+            }
             done.push((src, dst));
         }
-        Ok(done)
+        (done, None)
     })
     .await
     .expect("copy_paths task panicked")
 }
 
+fn remove_any(path: &Path) {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
 /// Moves each `(src, dst)` pair; never overwrites. Falls back to
 /// copy + delete only for cross-device (`EXDEV`) renames. Returns the pairs
-/// completed (stops at the first error).
-pub async fn move_paths(
+/// completed and the first error (the batch stops there).
+pub async fn move_paths(pairs: Vec<(PathBuf, PathBuf)>) -> TransferOutcome {
+    move_paths_with_progress(pairs, None).await
+}
+
+/// `move_paths` that reports into `progress` and honours its cancel flag.
+/// Same-filesystem renames are instant and count as fully done.
+pub async fn move_paths_with_progress(
     pairs: Vec<(PathBuf, PathBuf)>,
-) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+    progress: Option<Arc<TransferProgress>>,
+) -> TransferOutcome {
     tokio::task::spawn_blocking(move || {
         let mut done = Vec::new();
         for (src, dst) in pairs {
-            move_one(&src, &dst)?;
+            if is_cancelled(progress.as_deref()) {
+                return (done, Some(interrupted()));
+            }
+            if let Err(e) = move_one(&src, &dst, progress.as_deref()) {
+                return (done, Some(e));
+            }
             done.push((src, dst));
         }
-        Ok(done)
+        (done, None)
     })
     .await
     .expect("move_paths task panicked")
 }
 
-fn move_one(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn move_one(src: &Path, dst: &Path, progress: Option<&TransferProgress>) -> std::io::Result<()> {
+    // A rename is instant: credit the whole item to the progress counters.
+    let size = progress.map(|_| measure(&[(src.to_path_buf(), dst.to_path_buf())]));
     match rename_noreplace(src, dst) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let (Some(p), Some((files, bytes))) = (progress, size) {
+                p.files_done.fetch_add(files, Ordering::Relaxed);
+                p.bytes_done.fetch_add(bytes, Ordering::Relaxed);
+            }
+            Ok(())
+        }
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
             // The EXDEV error may have won over the no-replace check, so
             // make sure `dst` is ours before copying: only then is it safe
@@ -685,16 +894,8 @@ fn move_one(src: &Path, dst: &Path) -> std::io::Result<()> {
             if dst.symlink_metadata().is_ok() {
                 return Err(already_exists(dst));
             }
-            if let Err(e) = copy_recursive(src, dst) {
-                match dst.symlink_metadata() {
-                    Ok(m) if m.is_dir() => {
-                        let _ = std::fs::remove_dir_all(dst);
-                    }
-                    Ok(_) => {
-                        let _ = std::fs::remove_file(dst);
-                    }
-                    Err(_) => {}
-                }
+            if let Err(e) = copy_recursive(src, dst, progress) {
+                remove_any(dst);
                 return Err(e);
             }
             let removed = if src.symlink_metadata()?.is_dir() {
@@ -718,7 +919,10 @@ fn move_one(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Same as `move_paths` but used by undo/redo with exact endpoints.
 pub async fn move_pairs(pairs: Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
-    move_paths(pairs).await.map(|_| ())
+    match move_paths(pairs).await {
+        (_, Some(e)) => Err(e),
+        (_, None) => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -930,9 +1134,9 @@ mod tests {
         std::fs::create_dir_all(d.join("dest")).unwrap();
         w(&d.join("a.txt"), "new");
         w(&d.join("dest/a.txt"), "old");
-        let err = copy_paths(vec![(d.join("a.txt"), d.join("dest/a.txt"))])
-            .await
-            .unwrap_err();
+        let (done, err) = copy_paths(vec![(d.join("a.txt"), d.join("dest/a.txt"))]).await;
+        assert!(done.is_empty());
+        let err = err.unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(r(&d.join("dest/a.txt")), "old");
     }
@@ -949,7 +1153,8 @@ mod tests {
         assert!(skipped.is_empty());
         let both = resolve_transfer(plan, ConflictPolicy::KeepBoth);
         assert_eq!(both[0].1, d.join("dest/a (copy).txt"));
-        let done = copy_paths(both).await.unwrap();
+        let (done, err) = copy_paths(both).await;
+        assert!(err.is_none());
         assert_eq!(done.len(), 1);
         assert_eq!(r(&d.join("dest/a.txt")), "old");
         assert_eq!(r(&d.join("dest/a (copy).txt")), "new");
@@ -962,7 +1167,8 @@ mod tests {
         w(&d.join("b.txt"), "old");
         let err = move_paths(vec![(d.join("a.txt"), d.join("b.txt"))])
             .await
-            .unwrap_err();
+            .1
+            .unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(r(&d.join("a.txt")), "new");
         assert_eq!(r(&d.join("b.txt")), "old");
@@ -974,7 +1180,8 @@ mod tests {
         std::fs::create_dir_all(d.join("A/sub")).unwrap();
         let err = copy_paths(vec![(d.join("A"), d.join("A/sub/A"))])
             .await
-            .unwrap_err();
+            .1
+            .unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!d.join("A/sub/A").exists());
     }
@@ -984,12 +1191,133 @@ mod tests {
         let d = scratch_dir("symloop");
         std::fs::create_dir_all(d.join("A")).unwrap();
         std::os::unix::fs::symlink("..", d.join("A/loop")).unwrap();
-        copy_paths(vec![(d.join("A"), d.join("B"))]).await.unwrap();
+        assert!(
+            copy_paths(vec![(d.join("A"), d.join("B"))])
+                .await
+                .1
+                .is_none()
+        );
         let meta = d.join("B/loop").symlink_metadata().unwrap();
         assert!(meta.file_type().is_symlink());
         assert_eq!(
             std::fs::read_link(d.join("B/loop")).unwrap(),
             PathBuf::from("..")
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_failure_returns_done_pairs() {
+        let d = scratch_dir("partial");
+        w(&d.join("a.txt"), "a");
+        w(&d.join("b.txt"), "b");
+        w(&d.join("c.txt"), "c");
+        w(&d.join("out_b.txt"), "occupied");
+        let pairs = vec![
+            (d.join("a.txt"), d.join("out_a.txt")),
+            (d.join("b.txt"), d.join("out_b.txt")),
+            (d.join("c.txt"), d.join("out_c.txt")),
+        ];
+        let (done, err) = copy_paths(pairs.clone()).await;
+        assert_eq!(done, vec![pairs[0].clone()]);
+        assert_eq!(err.unwrap().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!d.join("out_c.txt").exists());
+        let (done, err) = move_paths(pairs).await;
+        assert_eq!(done.len(), 1);
+        assert!(err.is_some());
+        assert!(!d.join("a.txt").exists());
+        assert!(d.join("b.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_copy_removes_partial_file() {
+        let d = scratch_dir("cancel");
+        w(&d.join("small.txt"), "tiny");
+        // Larger than one chunk, so the cancel check between chunks fires.
+        std::fs::write(d.join("big.bin"), vec![7u8; COPY_CHUNK * 3]).unwrap();
+        let progress = TransferProgress::new();
+        let pairs = vec![
+            (d.join("small.txt"), d.join("small_out.txt")),
+            (d.join("big.bin"), d.join("big_out.bin")),
+        ];
+        // Cancel as soon as the first chunk of the big file has landed.
+        let p2 = progress.clone();
+        let watcher = std::thread::spawn(move || {
+            while p2.bytes_done.load(Ordering::Relaxed) < 4 + COPY_CHUNK as u64 {
+                std::thread::yield_now();
+            }
+            p2.cancel.store(true, Ordering::Relaxed);
+        });
+        let (done, err) = copy_paths_with_progress(pairs.clone(), Some(progress)).await;
+        watcher.join().unwrap();
+        assert_eq!(err.unwrap().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(done, vec![pairs[0].clone()]);
+        assert_eq!(r(&d.join("small_out.txt")), "tiny");
+        assert!(!d.join("big_out.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn cancel_before_start_leaves_existing_destination_alone() {
+        let d = scratch_dir("cancel_pre");
+        std::fs::create_dir_all(d.join("A")).unwrap();
+        std::fs::create_dir_all(d.join("B")).unwrap();
+        w(&d.join("B/keep.txt"), "keep");
+        let progress = TransferProgress::new();
+        progress.cancel.store(true, Ordering::Relaxed);
+        let (done, err) =
+            copy_paths_with_progress(vec![(d.join("A"), d.join("B"))], Some(progress)).await;
+        assert!(done.is_empty());
+        assert_eq!(err.unwrap().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(r(&d.join("B/keep.txt")), "keep");
+    }
+
+    #[test]
+    fn measure_counts_symlinks_without_following() {
+        let d = scratch_dir("measure");
+        std::fs::create_dir_all(d.join("A/sub")).unwrap();
+        w(&d.join("A/f1.txt"), "12345");
+        w(&d.join("A/sub/f2.txt"), "123");
+        std::os::unix::fs::symlink("..", d.join("A/loop")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent-target", d.join("A/dangling")).unwrap();
+        let (files, bytes) = measure(&[(d.join("A"), d.join("X"))]);
+        assert_eq!(files, 4);
+        assert_eq!(bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn progress_matches_total_after_full_copy_and_move() {
+        let d = scratch_dir("progress");
+        std::fs::create_dir_all(d.join("A/sub")).unwrap();
+        w(&d.join("A/f1.txt"), "12345");
+        std::fs::write(d.join("A/sub/big.bin"), vec![1u8; COPY_CHUNK + 10]).unwrap();
+        std::os::unix::fs::symlink("f1.txt", d.join("A/link")).unwrap();
+        let pairs = vec![(d.join("A"), d.join("B"))];
+        let (files, bytes) = measure(&pairs);
+        let progress = TransferProgress::new();
+        progress.files_total.store(files, Ordering::Relaxed);
+        progress.bytes_total.store(bytes, Ordering::Relaxed);
+        let (_, err) = copy_paths_with_progress(pairs, Some(progress.clone())).await;
+        assert!(err.is_none());
+        assert_eq!(progress.bytes_done.load(Ordering::Relaxed), bytes);
+        assert_eq!(progress.files_done.load(Ordering::Relaxed), files);
+        assert_eq!(progress.fraction(), 1.0);
+
+        // Same-filesystem move: instant rename, still fully accounted.
+        let progress = TransferProgress::new();
+        let pairs = vec![(d.join("B"), d.join("C"))];
+        let (_, err) = move_paths_with_progress(pairs, Some(progress.clone())).await;
+        assert!(err.is_none());
+        assert_eq!(progress.bytes_done.load(Ordering::Relaxed), bytes);
+        assert_eq!(progress.files_done.load(Ordering::Relaxed), files);
+    }
+
+    #[test]
+    fn unique_sibling_avoids_existing_folder() {
+        let d = scratch_dir("unique_sib");
+        std::fs::create_dir_all(d.join("photos")).unwrap();
+        assert_eq!(unique_sibling(&d.join("new"), true), d.join("new"));
+        assert_eq!(
+            unique_sibling(&d.join("photos"), true),
+            d.join("photos (copy)")
         );
     }
 
