@@ -256,6 +256,7 @@ type BatchOutcome = (Vec<(PathBuf, PathBuf)>, Option<std::io::Error>);
 fn rename_batch_sync(pairs: Vec<(PathBuf, PathBuf)>) -> BatchOutcome {
     use std::collections::HashSet;
     use std::io::{Error, ErrorKind};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     let pairs: Vec<_> = pairs.into_iter().filter(|(f, t)| f != t).collect();
     let sources: HashSet<&Path> = pairs.iter().map(|(f, _)| f.as_path()).collect();
@@ -272,14 +273,21 @@ fn rename_batch_sync(pairs: Vec<(PathBuf, PathBuf)>) -> BatchOutcome {
         }
     }
 
-    // Phase 1: originals -> unique temp names.
+    // Phase 1: originals -> unique temp names. The counter + nanos make the
+    // names unique across concurrent batches in this process.
+    static BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let batch = BATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new(); // (from, temp, to)
     for (n, (from, to)) in pairs.iter().enumerate() {
         let temp = from
             .parent()
             .unwrap_or_else(|| Path::new("."))
-            .join(format!(".loom-rename-{pid}-{n}"));
+            .join(format!(".loom-rename-{pid}-{nanos}-{batch}-{n}"));
         match rename_noreplace(from, &temp) {
             Ok(()) => staged.push((from.clone(), temp, to.clone())),
             Err(e) => {
@@ -291,23 +299,71 @@ fn rename_batch_sync(pairs: Vec<(PathBuf, PathBuf)>) -> BatchOutcome {
         }
     }
 
-    // Phase 2: temp -> final.
-    let mut done = Vec::new();
-    let mut error = None;
-    for (from, temp, to) in &staged {
-        if error.is_some() {
-            let _ = rename_noreplace(temp, from);
-            continue;
-        }
-        match rename_noreplace(temp, to) {
-            Ok(()) => done.push((from.clone(), to.clone())),
+    commit_staged(&staged, rename_noreplace)
+}
+
+/// Phase 2 of `rename_batch_sync`: temp -> final, with `rename` injectable
+/// so tests can simulate a failure. On failure the completed renames are
+/// undone in reverse order (final -> temp) and then every temp is restored
+/// to its original name; anything that still cannot be restored is listed
+/// in the returned error so the user can find it.
+fn commit_staged(
+    staged: &[(PathBuf, PathBuf, PathBuf)],
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> BatchOutcome {
+    let mut completed: Vec<usize> = Vec::new();
+    let mut failure = None;
+    for (i, (_, temp, to)) in staged.iter().enumerate() {
+        match rename(temp, to) {
+            Ok(()) => completed.push(i),
             Err(e) => {
-                let _ = rename_noreplace(temp, from);
-                error = Some(e);
+                failure = Some(e);
+                break;
             }
         }
     }
-    (done, error)
+    let Some(err) = failure else {
+        let done = staged
+            .iter()
+            .map(|(f, _, t)| (f.clone(), t.clone()))
+            .collect();
+        return (done, None);
+    };
+
+    // Undo finished phase-2 renames, newest first.
+    let mut still_final: Vec<usize> = Vec::new();
+    for &i in completed.iter().rev() {
+        let (_, temp, to) = &staged[i];
+        if rename(to, temp).is_err() {
+            still_final.push(i);
+        }
+    }
+    // Put every temp that is still a temp back to its original name.
+    let mut stranded: Vec<String> = Vec::new();
+    for (i, (from, temp, _)) in staged.iter().enumerate() {
+        if still_final.contains(&i) {
+            continue;
+        }
+        if rename(temp, from).is_err() {
+            stranded.push(temp.display().to_string());
+        }
+    }
+    still_final.sort_unstable();
+    let done = still_final
+        .iter()
+        .map(|&i| (staged[i].0.clone(), staged[i].2.clone()))
+        .collect();
+    let err = if stranded.is_empty() {
+        err
+    } else {
+        tracing::error!("rename batch could not restore: {}", stranded.join(", "));
+        std::io::Error::other(format!(
+            "{err}; could not restore {} file(s), left under temporary names: {}",
+            stranded.len(),
+            stranded.join(", ")
+        ))
+    };
+    (done, Some(err))
 }
 
 /// Sets `path`'s Unix permission bits to exactly `mode` (e.g. `0o644`) -
@@ -623,12 +679,38 @@ fn move_one(src: &Path, dst: &Path) -> std::io::Result<()> {
     match rename_noreplace(src, dst) {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            copy_recursive(src, dst)?;
-            if src.symlink_metadata()?.is_dir() {
+            // The EXDEV error may have won over the no-replace check, so
+            // make sure `dst` is ours before copying: only then is it safe
+            // to delete a partial copy afterwards.
+            if dst.symlink_metadata().is_ok() {
+                return Err(already_exists(dst));
+            }
+            if let Err(e) = copy_recursive(src, dst) {
+                match dst.symlink_metadata() {
+                    Ok(m) if m.is_dir() => {
+                        let _ = std::fs::remove_dir_all(dst);
+                    }
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(dst);
+                    }
+                    Err(_) => {}
+                }
+                return Err(e);
+            }
+            let removed = if src.symlink_metadata()?.is_dir() {
                 std::fs::remove_dir_all(src)
             } else {
                 std::fs::remove_file(src)
+            };
+            if let Err(e) = removed {
+                // Data is safe in both places; the move counts as done.
+                tracing::warn!(
+                    "copied {:?} to {:?} across devices but could not remove the source: {e}",
+                    src,
+                    dst
+                );
             }
+            Ok(())
         }
         Err(e) => Err(e),
     }
@@ -966,5 +1048,45 @@ mod tests {
         assert!(err.is_some());
         assert_eq!(r(&d.join("a")), "A");
         assert_eq!(r(&d.join("x")), "X");
+    }
+
+    #[test]
+    fn commit_staged_failure_restores_every_original() {
+        let d = scratch_dir("commit_fail");
+        // Originals a,b,c staged under temps; plan a->b, b->c, c->a (rotation).
+        let names = ["a", "b", "c"];
+        let mut staged = Vec::new();
+        for (n, name) in names.iter().enumerate() {
+            w(&d.join(name), name);
+            let temp = d.join(format!(".t{n}"));
+            std::fs::rename(d.join(name), &temp).unwrap();
+            staged.push((d.join(name), temp, d.join(names[(n + 1) % 3])));
+        }
+        let mut calls = 0;
+        let (done, err) = commit_staged(&staged, |from, to| {
+            calls += 1;
+            if calls == 3 {
+                return Err(std::io::Error::other("injected"));
+            }
+            std::fs::rename(from, to)
+        });
+        assert!(err.unwrap().to_string().contains("injected"));
+        assert!(done.is_empty());
+        for name in names {
+            assert_eq!(r(&d.join(name)), name);
+        }
+    }
+
+    #[test]
+    fn commit_staged_reports_stranded_files() {
+        let d = scratch_dir("commit_stranded");
+        w(&d.join("a"), "A");
+        let temp = d.join(".t0");
+        std::fs::rename(d.join("a"), &temp).unwrap();
+        let staged = vec![(d.join("a"), temp.clone(), d.join("b"))];
+        // Every rename fails, including the restore.
+        let (_, err) = commit_staged(&staged, |_, _| Err(std::io::Error::other("nope")));
+        let msg = err.unwrap().to_string();
+        assert!(msg.contains(&temp.display().to_string()), "{msg}");
     }
 }

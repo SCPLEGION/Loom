@@ -253,6 +253,9 @@ async fn extract_tar_with_limits(
         let mut archive = tar::Archive::new(reader);
         archive.set_overwrite(false);
         let mut skipped_existing: usize = 0;
+        // Paths this extraction already wrote: a later entry for the same
+        // path (appended tars) overwrites them, pre-existing files stay.
+        let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
         for entry in archive.entries()? {
             let mut entry = entry?;
@@ -290,10 +293,21 @@ async fn extract_tar_with_limits(
                         std::path::Component::Normal(_) | std::path::Component::CurDir
                     )
                 });
-                if plain && std::fs::symlink_metadata(dest_dir.join(&*rel)).is_ok() {
+                let target = dest_dir.join(&*rel);
+                if plain
+                    && !written.contains(&target)
+                    && std::fs::symlink_metadata(&target).is_ok()
+                {
                     skipped_existing += 1;
                     tracing::warn!("not overwriting existing destination file: {name:?}");
                     continue;
+                }
+                if plain {
+                    if written.contains(&target) {
+                        // Later version of an entry we wrote ourselves.
+                        let _ = std::fs::remove_file(&target);
+                    }
+                    written.insert(target);
                 }
             }
 
@@ -515,12 +529,9 @@ where
 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "archive".to_string());
+    // Fixed-length name: embedding the original name could exceed NAME_MAX.
     let tmp = dest.with_file_name(format!(
-        ".{name}.loom-tmp-{}-{}",
+        ".loom-tmp-{}-{}.part",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
@@ -1030,6 +1041,36 @@ mod tests {
             result.is_err(),
             "extraction must abort once the total budget is exceeded"
         );
+    }
+
+    #[tokio::test]
+    async fn extract_tar_later_entry_wins_but_preexisting_files_are_kept() {
+        let dir = scratch_dir("tar_appended");
+        let tar_path = dir.join("app.tar");
+        {
+            let file = std::fs::File::create(&tar_path).unwrap();
+            let mut builder = tar::Builder::new(file);
+            for (name, data) in [
+                ("f.txt", &b"v1"[..]),
+                ("f.txt", b"v2"),
+                ("keep.txt", b"new"),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                builder.append_data(&mut h, name, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("keep.txt"), b"old").unwrap();
+        extract_tar(tar_path, out.clone(), TarCompression::Plain)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(out.join("f.txt")).unwrap(), b"v2");
+        assert_eq!(std::fs::read(out.join("keep.txt")).unwrap(), b"old");
     }
 
     #[tokio::test]
