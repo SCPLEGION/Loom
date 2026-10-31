@@ -93,6 +93,17 @@ pub struct Settings {
     // than the config format.
     #[serde(default)]
     pub theme: Option<String>,
+    // Accent color ("#rrggbb") used by the "system-accent" theme mode.
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    // When true, `theme_light`/`theme_dark` are applied according to the
+    // system color scheme instead of the single `theme` id.
+    #[serde(default)]
+    pub theme_follow_system: bool,
+    #[serde(default)]
+    pub theme_light: Option<String>,
+    #[serde(default)]
+    pub theme_dark: Option<String>,
     // Directory names the quick-open indexer never descends into, on top of
     // the blanket "skip hidden directories" rule. These are the non-hidden
     // package-manager/build trees that dominate a developer's home
@@ -224,6 +235,10 @@ impl Default for Settings {
             visible_columns: Vec::new(),
             network_history: Vec::new(),
             theme: None,
+            accent_color: None,
+            theme_follow_system: false,
+            theme_light: None,
+            theme_dark: None,
             index_exclude_names: default_index_exclude_names(),
             index_max_paths: default_index_max_paths(),
             index_max_config_files: default_index_max_config_files(),
@@ -446,5 +461,37 @@ mod view_setting_tests {
         assert!(!settings.show_hidden);
         assert!(settings.folders_first);
         assert_eq!(settings.zoom_level, 0);
+    }
+}
+
+#[cfg(test)]
+mod theme_setting_tests {
+    use super::*;
+
+    /// A config.json written before the theme rework must still parse.
+    #[test]
+    fn config_without_new_theme_fields_deserializes() {
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        let map = value.as_object_mut().unwrap();
+        for key in [
+            "accent_color",
+            "theme_follow_system",
+            "theme_light",
+            "theme_dark",
+        ] {
+            map.remove(key);
+        }
+        let settings: Settings = serde_json::from_value(value).unwrap();
+        assert!(!settings.theme_follow_system);
+        assert!(settings.accent_color.is_none());
+        assert!(settings.theme_light.is_none() && settings.theme_dark.is_none());
+    }
+
+    /// A stored custom theme without `scheme` still parses (Auto).
+    #[test]
+    fn custom_theme_without_scheme_deserializes() {
+        let json = r##"{"id":1,"name":"x","bg":"#000000","bg_alt":"#000000","surface":"#000000","border":"#000000","fg":"#ffffff","fg_muted":"#ffffff","accent":"#ffffff","warning":"#ffffff","destructive":"#ffffff","corner_radius":4,"monospace":false}"##;
+        let t: crate::core::theme::CustomTheme = serde_json::from_str(json).unwrap();
+        assert_eq!(t.scheme, crate::core::theme::ThemeScheme::Auto);
     }
 }

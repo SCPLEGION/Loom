@@ -6,7 +6,7 @@
 // cleanup — suppressed here rather than worked around.
 #![allow(deprecated)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -14,7 +14,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::core::app_state::AppState;
-use crate::core::config::{ConfigStore, MatchKind};
+use crate::core::config::{ConfigStore, MatchKind, Settings};
 
 /// Debounce for re-running the (potentially expensive, whole-filesystem-walk)
 /// index build after an indexing setting changes. Mirrors the debounce
@@ -205,58 +205,104 @@ fn refresh_custom_actions(
     }
 }
 
-/// Rebuilds `theme_row`'s model (the 3 builtins from `THEME_CHOICES`,
-/// followed by `config`'s custom themes) and selected index from a fresh
-/// `config.snapshot()`. Same "plain fn, not a closure" shape as
-/// `refresh_rules`/`refresh_custom_actions` so the New/Edit/Delete button
-/// callbacks - which need to call this again after they mutate config -
-/// just call it by name.
-fn refresh_theme_row(theme_row: &adw::ComboRow, config: &Rc<ConfigStore>) {
-    let snapshot = config.snapshot();
-
-    let mut names: Vec<String> = crate::ui::theme::THEME_CHOICES
-        .iter()
-        .map(|(_, name)| name.to_string())
-        .collect();
-    names.extend(snapshot.custom_themes.iter().map(|t| t.name.clone()));
-    let names_ref: Vec<&str> = names.iter().map(String::as_str).collect();
-    theme_row.set_model(Some(&gtk::StringList::new(&names_ref)));
-
-    let builtin_count = crate::ui::theme::THEME_CHOICES.len();
-    let selected_index = crate::ui::theme::THEME_CHOICES
-        .iter()
-        .position(|(id, _)| *id == snapshot.settings.theme.as_deref())
-        .or_else(|| {
-            let current = snapshot.settings.theme.as_deref()?;
-            let custom_id: u64 = current.strip_prefix("custom:")?.parse().ok()?;
-            snapshot
-                .custom_themes
-                .iter()
-                .position(|t| t.id == custom_id)
-                .map(|i| builtin_count + i)
-        })
-        .unwrap_or(0) as u32;
-    theme_row.set_selected(selected_index);
+/// Which `Settings` field a theme combo row edits.
+#[derive(Clone, Copy, PartialEq)]
+enum ThemeSlot {
+    Single,
+    Light,
+    Dark,
 }
 
-/// Returns the `CustomTheme` currently selected in `theme_row`, or `None`
-/// if the selection is one of the 3 builtins ("System Default"/"Minimal"/
-/// "SCP Legion") - shared by the Edit/Delete suffix buttons so clicking
-/// either while a builtin is selected is silently inert.
-fn selected_custom_theme(
-    theme_row: &adw::ComboRow,
+impl ThemeSlot {
+    fn get(self, s: &Settings) -> Option<String> {
+        match self {
+            ThemeSlot::Single => s.theme.clone(),
+            ThemeSlot::Light => s.theme_light.clone(),
+            ThemeSlot::Dark => s.theme_dark.clone(),
+        }
+    }
+
+    fn set(self, s: &mut Settings, v: Option<String>) {
+        match self {
+            ThemeSlot::Single => s.theme = v,
+            ThemeSlot::Light => s.theme_light = v,
+            ThemeSlot::Dark => s.theme_dark = v,
+        }
+    }
+}
+
+/// Rebuilds `row`'s model (every choice from `ui::theme::theme_choices`,
+/// custom themes included) and selection from a fresh `config.snapshot()`.
+/// `updating` is raised for the duration so the row's own selected-notify
+/// handler ignores the programmatic model/selection changes (otherwise
+/// `set_model` would write `theme = None` and apply it before
+/// `set_selected` restored the real value).
+fn refresh_theme_row(
+    row: &adw::ComboRow,
     config: &Rc<ConfigStore>,
-) -> Option<crate::core::theme::CustomTheme> {
-    let builtin_count = crate::ui::theme::THEME_CHOICES.len();
-    let selected = theme_row.selected() as usize;
-    if selected < builtin_count {
+    slot: ThemeSlot,
+    updating: &Cell<bool>,
+) {
+    let snapshot = config.snapshot();
+    let choices = crate::ui::theme::theme_choices(&snapshot.custom_themes);
+    let names: Vec<&str> = choices.iter().map(|(_, n)| n.as_str()).collect();
+    let current = slot.get(&snapshot.settings);
+    let index = choices
+        .iter()
+        .position(|(id, _)| *id == current)
+        .unwrap_or(0) as u32;
+    updating.set(true);
+    row.set_model(Some(&gtk::StringList::new(&names)));
+    row.set_selected(index);
+    updating.set(false);
+}
+
+/// The theme id selected in `row` (`None` = System Default).
+fn selected_theme_id(row: &adw::ComboRow, config: &Rc<ConfigStore>) -> Option<String> {
+    crate::ui::theme::theme_choices(&config.snapshot().custom_themes)
+        .into_iter()
+        .nth(row.selected() as usize)
+        .and_then(|(id, _)| id)
+}
+
+/// Whether the "Accent color" row should show: any active slot is the
+/// system-accent mode.
+fn accent_row_visible(s: &Settings) -> bool {
+    let is_accent = |v: &Option<String>| v.as_deref() == Some(crate::ui::theme::SYSTEM_ACCENT_ID);
+    if s.theme_follow_system {
+        is_accent(&s.theme_light) || is_accent(&s.theme_dark)
+    } else {
+        is_accent(&s.theme)
+    }
+}
+
+/// The slot the New/Edit/Delete/Duplicate/Export/Import buttons act on: the
+/// single theme, or - in follow-system mode - whichever of light/dark is
+/// currently in effect.
+fn target_slot(config: &Rc<ConfigStore>) -> ThemeSlot {
+    let s = config.snapshot();
+    if !s.settings.theme_follow_system {
+        ThemeSlot::Single
+    } else if adw::StyleManager::default().is_dark() {
+        ThemeSlot::Dark
+    } else {
+        ThemeSlot::Light
+    }
+}
+
+/// The theme id of the action target (see [`target_slot`]).
+fn target_theme_id(config: &Rc<ConfigStore>) -> Option<String> {
+    target_slot(config).get(&config.snapshot().settings)
+}
+
+/// The saved `CustomTheme` the action target points at, if it is a custom
+/// theme (not a built-in).
+fn target_custom_theme(config: &Rc<ConfigStore>) -> Option<crate::core::theme::CustomTheme> {
+    let id = target_theme_id(config)?;
+    if !id.starts_with("custom:") {
         return None;
     }
-    config
-        .snapshot()
-        .custom_themes
-        .get(selected - builtin_count)
-        .cloned()
+    crate::ui::theme::palette_of(&id, &config.snapshot().custom_themes)
 }
 
 /// Opens the app's `adw::PreferencesWindow` with a "Categorization" page
@@ -459,129 +505,335 @@ pub fn show_settings(parent: Option<&gtk::Window>, state: AppState, config: Rc<C
     // --- Appearance group: optional CSS theme (ui::theme). "System
     // Default" (index 0, None) applies no custom stylesheet at all - the
     // presets are opt-in, never forced. `~/.config/Loom/custom.css`, if
-    // present, always layers on top regardless of this selection (see
-    // `ui::theme::apply_theme`'s doc comment) - there's no UI control for
-    // that file itself, it's a hand-edited escape hatch, not app-managed
-    // config.
+    // present, always layers on top regardless of this selection (and is
+    // live-reloaded) - there's no UI control for that file itself, it's a
+    // hand-edited escape hatch, not app-managed config.
     let appearance_group = adw::PreferencesGroup::builder().title("Appearance").build();
-    let theme_row = adw::ComboRow::builder()
-        .title("Theme")
-        .subtitle("Optional custom styling - a hand-edited ~/.config/Loom/custom.css, if present, always applies on top of this")
+    // Raised while a combo row is being repopulated programmatically so its
+    // selected-notify handler doesn't treat that as a user choice.
+    let updating = Rc::new(Cell::new(false));
+
+    let make_combo = |title: &str, subtitle: &str| {
+        adw::ComboRow::builder()
+            .title(title)
+            .subtitle(subtitle)
+            .build()
+    };
+    let theme_row = make_combo(
+        "Theme",
+        "A hand-edited ~/.config/Loom/custom.css, if present, always applies on top of this",
+    );
+    let light_row = make_combo("Light theme", "Used while the system is in light mode");
+    let dark_row = make_combo("Dark theme", "Used while the system is in dark mode");
+    let follow_row = adw::SwitchRow::builder()
+        .title("Follow system light/dark")
+        .subtitle("Switch between two themes with the desktop's color scheme")
+        .active(current.settings.theme_follow_system)
         .build();
+
+    // System-accent color, shown only when that mode is in use.
+    let accent_row = adw::ActionRow::builder()
+        .title("Accent color")
+        .subtitle("Used by the System Accent theme")
+        .build();
+    let accent_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
+    accent_button.set_valign(gtk::Align::Center);
+    crate::ui::theme_dialog::set_hex(
+        &accent_button,
+        current
+            .settings
+            .accent_color
+            .as_deref()
+            .unwrap_or(crate::ui::theme::DEFAULT_ACCENT),
+    );
     {
         let config = config.clone();
-        theme_row.connect_selected_notify(move |row| {
-            let selected = row.selected() as usize;
-            let builtin_count = crate::ui::theme::THEME_CHOICES.len();
-            let theme_id = if selected < builtin_count {
-                crate::ui::theme::THEME_CHOICES[selected]
-                    .0
-                    .map(|s| s.to_string())
-            } else {
-                config
-                    .snapshot()
-                    .custom_themes
-                    .get(selected - builtin_count)
-                    .map(|t| format!("custom:{}", t.id))
-            };
-            config.update(|c| c.settings.theme.clone_from(&theme_id));
-            crate::ui::theme::apply_theme(theme_id.as_deref(), &config.snapshot().custom_themes);
+        accent_button.connect_rgba_notify(move |button| {
+            let hex = crate::ui::theme_dialog::read_hex(button);
+            config.update(|c| c.settings.accent_color = Some(hex));
+            crate::ui::theme::apply_config(&config.snapshot());
+        });
+    }
+    accent_row.add_suffix(&accent_button);
+
+    for (row, slot) in [
+        (&theme_row, ThemeSlot::Single),
+        (&light_row, ThemeSlot::Light),
+        (&dark_row, ThemeSlot::Dark),
+    ] {
+        let config = config.clone();
+        let updating = updating.clone();
+        let accent_row = accent_row.clone();
+        row.connect_selected_notify(move |row| {
+            if updating.get() {
+                return;
+            }
+            let id = selected_theme_id(row, &config);
+            config.update(|c| slot.set(&mut c.settings, id));
+            crate::ui::theme::apply_config(&config.snapshot());
+            accent_row.set_visible(accent_row_visible(&config.snapshot().settings));
         });
     }
 
-    let new_theme_button = gtk::Button::from_icon_name("list-add-symbolic");
-    new_theme_button.add_css_class("flat");
-    new_theme_button.set_valign(gtk::Align::Center);
-    new_theme_button.set_tooltip_text(Some("New Theme"));
+    // Repopulates all three combos and re-derives which rows are visible.
+    let refresh_all: Rc<dyn Fn()> = {
+        let config = config.clone();
+        let updating = updating.clone();
+        let (theme_row, light_row, dark_row, accent_row) = (
+            theme_row.clone(),
+            light_row.clone(),
+            dark_row.clone(),
+            accent_row.clone(),
+        );
+        Rc::new(move || {
+            refresh_theme_row(&theme_row, &config, ThemeSlot::Single, &updating);
+            refresh_theme_row(&light_row, &config, ThemeSlot::Light, &updating);
+            refresh_theme_row(&dark_row, &config, ThemeSlot::Dark, &updating);
+            let settings = config.snapshot().settings.clone();
+            theme_row.set_visible(!settings.theme_follow_system);
+            light_row.set_visible(settings.theme_follow_system);
+            dark_row.set_visible(settings.theme_follow_system);
+            accent_row.set_visible(accent_row_visible(&settings));
+        })
+    };
+
     {
         let config = config.clone();
-        let theme_row = theme_row.clone();
-        let window = window.clone();
+        let refresh_all = refresh_all.clone();
+        follow_row.connect_active_notify(move |row| {
+            let on = row.is_active();
+            config.update(|c| {
+                c.settings.theme_follow_system = on;
+                if on {
+                    // Seed both slots from the current single theme so
+                    // turning the switch on doesn't change anything yet.
+                    let current = c.settings.theme.clone();
+                    if c.settings.theme_light.is_none() {
+                        c.settings.theme_light.clone_from(&current);
+                    }
+                    if c.settings.theme_dark.is_none() {
+                        c.settings.theme_dark = current;
+                    }
+                }
+            });
+            refresh_all();
+            crate::ui::theme::apply_config(&config.snapshot());
+        });
+    }
+
+    // Management buttons, acting on the target theme (see `target_slot`).
+    let manage_row = adw::ActionRow::builder()
+        .title("Manage themes")
+        .subtitle("Create, edit, duplicate, import or export")
+        .build();
+    let icon_button = |icon: &str, tooltip: &str| {
+        let button = gtk::Button::from_icon_name(icon);
+        button.add_css_class("flat");
+        button.set_valign(gtk::Align::Center);
+        button.set_tooltip_text(Some(tooltip));
+        button
+    };
+    let parent_window = window.clone().upcast::<gtk::Window>();
+
+    let new_theme_button = icon_button("list-add-symbolic", "New Theme");
+    {
+        let config = config.clone();
+        let refresh_all = refresh_all.clone();
+        let parent_window = parent_window.clone();
         new_theme_button.connect_clicked(move |_| {
-            let config = config.clone();
-            let theme_row = theme_row.clone();
+            let refresh_all = refresh_all.clone();
             crate::ui::theme_dialog::edit_theme(
-                Some(&window.clone().upcast::<gtk::Window>()),
+                Some(&parent_window),
                 config.clone(),
                 None,
-                move || {
-                    refresh_theme_row(&theme_row, &config);
-                },
+                move || refresh_all(),
             );
         });
     }
-    theme_row.add_suffix(&new_theme_button);
 
-    let edit_theme_button = gtk::Button::from_icon_name("document-edit-symbolic");
-    edit_theme_button.add_css_class("flat");
-    edit_theme_button.set_valign(gtk::Align::Center);
-    edit_theme_button.set_tooltip_text(Some("Edit Theme"));
+    let edit_theme_button = icon_button("document-edit-symbolic", "Edit Theme");
     {
         let config = config.clone();
-        let theme_row = theme_row.clone();
-        let window = window.clone();
+        let refresh_all = refresh_all.clone();
+        let parent_window = parent_window.clone();
         edit_theme_button.connect_clicked(move |_| {
-            let Some(theme) = selected_custom_theme(&theme_row, &config) else {
+            let Some(theme) = target_custom_theme(&config) else {
                 return;
             };
-            let config = config.clone();
-            let theme_row = theme_row.clone();
+            let refresh_all = refresh_all.clone();
             crate::ui::theme_dialog::edit_theme(
-                Some(&window.clone().upcast::<gtk::Window>()),
+                Some(&parent_window),
                 config.clone(),
                 Some(theme),
-                move || {
-                    refresh_theme_row(&theme_row, &config);
-                },
+                move || refresh_all(),
             );
         });
     }
-    theme_row.add_suffix(&edit_theme_button);
 
-    let delete_theme_button = gtk::Button::from_icon_name("user-trash-symbolic");
-    delete_theme_button.add_css_class("flat");
-    delete_theme_button.set_valign(gtk::Align::Center);
-    delete_theme_button.set_tooltip_text(Some("Delete Theme"));
+    let duplicate_theme_button = icon_button("edit-copy-symbolic", "Duplicate Theme");
     {
         let config = config.clone();
-        let theme_row = theme_row.clone();
+        let refresh_all = refresh_all.clone();
+        let parent_window = parent_window.clone();
         let window = window.clone();
-        delete_theme_button.connect_clicked(move |_| {
-            let Some(theme) = selected_custom_theme(&theme_row, &config) else {
+        duplicate_theme_button.connect_clicked(move |_| {
+            let Some(mut theme) = target_theme_id(&config)
+                .and_then(|id| crate::ui::theme::palette_of(&id, &config.snapshot().custom_themes))
+            else {
+                window.add_toast(adw::Toast::new("Select a theme with its own palette first"));
                 return;
             };
-            let id = theme.id;
-            let name = theme.name.clone();
-            let config = config.clone();
-            let theme_row = theme_row.clone();
+            theme.name = format!("{} (copy)", theme.name);
+            let refresh_all = refresh_all.clone();
+            crate::ui::theme_dialog::edit_theme_from(
+                Some(&parent_window),
+                config.clone(),
+                None,
+                Some(theme),
+                move || refresh_all(),
+            );
+        });
+    }
+
+    let delete_theme_button = icon_button("user-trash-symbolic", "Delete Theme");
+    {
+        let config = config.clone();
+        let refresh_all = refresh_all.clone();
+        let parent_window = parent_window.clone();
+        delete_theme_button.connect_clicked(move |_| {
+            let Some(theme) = target_custom_theme(&config) else {
+                return;
+            };
+            let refresh_all = refresh_all.clone();
+            crate::ui::theme_dialog::confirm_delete_theme(
+                Some(&parent_window),
+                config.clone(),
+                theme.id,
+                &theme.name,
+                move || refresh_all(),
+            );
+        });
+    }
+
+    let export_theme_button = icon_button("document-save-symbolic", "Export Theme...");
+    {
+        let config = config.clone();
+        let parent_window = parent_window.clone();
+        let window = window.clone();
+        export_theme_button.connect_clicked(move |_| {
+            let Some(theme) = target_theme_id(&config)
+                .and_then(|id| crate::ui::theme::palette_of(&id, &config.snapshot().custom_themes))
+            else {
+                window.add_toast(adw::Toast::new("Select a theme with its own palette first"));
+                return;
+            };
+            let dialog = gtk::FileDialog::new();
+            dialog.set_title("Export Theme");
+            let slug: String = theme
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            dialog.set_initial_name(Some(&format!("{slug}.json")));
             let window = window.clone();
-            crate::ui::dialogs::confirm(
-                Some(&window.clone().upcast::<gtk::Window>()),
-                "Delete Theme?",
-                &format!("This permanently deletes \"{name}\". This action cannot be undone."),
-                "Delete",
-                true,
-                move || {
-                    config.update(|c| {
-                        c.custom_themes.retain(|t| t.id != id);
-                        if c.settings.theme.as_deref() == Some(format!("custom:{id}").as_str()) {
-                            c.settings.theme = None;
+            dialog.save(
+                Some(&parent_window),
+                gtk::gio::Cancellable::NONE,
+                move |result| {
+                    let Ok(file) = result else {
+                        return; // cancelled
+                    };
+                    let message = match file.path() {
+                        Some(path) => {
+                            match std::fs::write(&path, crate::core::theme::theme_to_json(&theme)) {
+                                Ok(()) => "Theme exported".to_string(),
+                                Err(e) => format!("Export failed: {e}"),
+                            }
                         }
-                    });
-                    let snapshot = config.snapshot();
-                    crate::ui::theme::apply_theme(
-                        snapshot.settings.theme.as_deref(),
-                        &snapshot.custom_themes,
-                    );
-                    refresh_theme_row(&theme_row, &config);
+                        None => "Export failed: not a local file".to_string(),
+                    };
+                    window.add_toast(adw::Toast::new(&message));
                 },
             );
         });
     }
-    theme_row.add_suffix(&delete_theme_button);
 
-    refresh_theme_row(&theme_row, &config);
+    let import_theme_button = icon_button("document-open-symbolic", "Import Theme...");
+    {
+        let config = config.clone();
+        let refresh_all = refresh_all.clone();
+        let parent_window = parent_window.clone();
+        let window = window.clone();
+        import_theme_button.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::new();
+            dialog.set_title("Import Theme");
+            let config = config.clone();
+            let refresh_all = refresh_all.clone();
+            let window = window.clone();
+            dialog.open(
+                Some(&parent_window),
+                gtk::gio::Cancellable::NONE,
+                move |result| {
+                    let Ok(file) = result else {
+                        return; // cancelled
+                    };
+                    let parsed = file
+                        .path()
+                        .ok_or_else(|| "not a local file".to_string())
+                        .and_then(|path| {
+                            let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+                            if len > 256 * 1024 {
+                                return Err("file is too large to be a theme".to_string());
+                            }
+                            std::fs::read_to_string(&path).map_err(|e| e.to_string())
+                        })
+                        .and_then(|text| crate::core::theme::theme_from_json(&text));
+                    match parsed {
+                        Ok(mut theme) => {
+                            let slot = target_slot(&config);
+                            config.update(|c| {
+                                theme.id = c.next_custom_theme_id;
+                                c.next_custom_theme_id += 1;
+                                slot.set(&mut c.settings, Some(format!("custom:{}", theme.id)));
+                                c.custom_themes.push(theme);
+                            });
+                            crate::ui::theme::apply_config(&config.snapshot());
+                            refresh_all();
+                            window.add_toast(adw::Toast::new("Theme imported"));
+                        }
+                        Err(e) => {
+                            window.add_toast(adw::Toast::new(&format!("Import failed: {e}")));
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    for button in [
+        &new_theme_button,
+        &edit_theme_button,
+        &duplicate_theme_button,
+        &delete_theme_button,
+        &export_theme_button,
+        &import_theme_button,
+    ] {
+        manage_row.add_suffix(button);
+    }
+
+    refresh_all();
+    appearance_group.add(&follow_row);
     appearance_group.add(&theme_row);
+    appearance_group.add(&light_row);
+    appearance_group.add(&dark_row);
+    appearance_group.add(&accent_row);
+    appearance_group.add(&manage_row);
     general_page.add(&appearance_group);
 
     // --- Indexing group (still on the General page - index_roots/

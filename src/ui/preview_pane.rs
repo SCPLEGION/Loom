@@ -23,7 +23,8 @@ type TagCache = Rc<RefCell<HashMap<Rgb, gtk::TextTag>>>;
 
 struct SyntaxAssets {
     syntax_set: syntect::parsing::SyntaxSet,
-    theme: syntect::highlighting::Theme,
+    dark_theme: syntect::highlighting::Theme,
+    light_theme: syntect::highlighting::Theme,
 }
 
 /// Built once, on first use, and reused for the app's lifetime -
@@ -34,13 +35,21 @@ fn syntax_assets() -> &'static SyntaxAssets {
     ASSETS.get_or_init(|| {
         let syntax_set = syntect::parsing::SyntaxSet::load_defaults_newlines();
         let theme_set = syntect::highlighting::ThemeSet::load_defaults();
-        let theme = theme_set
-            .themes
-            .get("base16-ocean.dark")
-            .or_else(|| theme_set.themes.values().next())
-            .expect("syntect ships at least one default theme")
-            .clone();
-        SyntaxAssets { syntax_set, theme }
+        let pick = |name: &str| {
+            theme_set
+                .themes
+                .get(name)
+                .or_else(|| theme_set.themes.values().next())
+                .expect("syntect ships at least one default theme")
+                .clone()
+        };
+        let dark_theme = pick("base16-ocean.dark");
+        let light_theme = pick("InspiredGitHub");
+        SyntaxAssets {
+            syntax_set,
+            dark_theme,
+            light_theme,
+        }
     })
 }
 
@@ -53,14 +62,21 @@ struct PreviewSpan {
 /// same-colored text runs, in document order. Pure/CPU-only - callers run
 /// this off the GTK main thread, matching this app's convention of never
 /// blocking the UI thread on file I/O or CPU-bound work.
-fn highlight_text(path: &Path, content: &str) -> Vec<PreviewSpan> {
+fn highlight_text(path: &Path, content: &str, dark: bool) -> Vec<PreviewSpan> {
     let assets = syntax_assets();
     let syntax = path
         .extension()
         .and_then(|e| e.to_str())
         .and_then(|ext| assets.syntax_set.find_syntax_by_extension(ext))
         .unwrap_or_else(|| assets.syntax_set.find_syntax_plain_text());
-    let mut highlighter = syntect::easy::HighlightLines::new(syntax, &assets.theme);
+    let mut highlighter = syntect::easy::HighlightLines::new(
+        syntax,
+        if dark {
+            &assets.dark_theme
+        } else {
+            &assets.light_theme
+        },
+    );
     let mut spans = Vec::new();
     for line in syntect::util::LinesWithEndings::from(content) {
         let Ok(ranges) = highlighter.highlight_line(line, &assets.syntax_set) else {
@@ -224,6 +240,8 @@ impl PreviewController {
         self.set_info("");
 
         let truncated = size > PREVIEW_MAX_TEXT_BYTES;
+        // Read on the main thread (StyleManager isn't thread-safe), then moved into the worker.
+        let dark = libadwaita::StyleManager::default().is_dark();
         let (sender, receiver) = async_channel::unbounded::<Option<(Vec<PreviewSpan>, String)>>();
         let path_for_task = path.clone();
         crate::core::runtime::RUNTIME.spawn(async move {
@@ -232,7 +250,7 @@ impl PreviewController {
                 .map(|bytes| {
                     let info = preview_info::text_summary(&bytes, truncated, size);
                     let content = String::from_utf8_lossy(&bytes).into_owned();
-                    (highlight_text(&path_for_task, &content), info)
+                    (highlight_text(&path_for_task, &content, dark), info)
                 });
             let _ = sender.send(result).await;
         });
@@ -380,7 +398,7 @@ mod tests {
         // drops or duplicates a span would silently truncate/corrupt what
         // the user sees in the preview pane, with no error to surface it.
         let content = "fn main() {\n    println!(\"hello\");\n}\n";
-        let spans = highlight_text(Path::new("test.rs"), content);
+        let spans = highlight_text(Path::new("test.rs"), content, true);
         assert!(!spans.is_empty());
         let reconstructed: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(reconstructed, content);
@@ -389,7 +407,7 @@ mod tests {
     #[test]
     fn highlight_text_falls_back_to_plain_text_for_unknown_extensions() {
         let content = "just some plain text\nwith two lines\n";
-        let spans = highlight_text(Path::new("test.unknownext12345"), content);
+        let spans = highlight_text(Path::new("test.unknownext12345"), content, true);
         assert!(!spans.is_empty());
         let reconstructed: String = spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(reconstructed, content);
@@ -397,7 +415,7 @@ mod tests {
 
     #[test]
     fn highlight_text_handles_empty_content() {
-        let spans = highlight_text(Path::new("test.rs"), "");
+        let spans = highlight_text(Path::new("test.rs"), "", true);
         assert!(spans.is_empty());
     }
 
@@ -457,7 +475,7 @@ mod tests {
     #[test]
     fn flatten_spans_ranges_tile_the_text_without_gaps_or_overlap() {
         let content = "fn main() {\n    println!(\"hello\");\n}\n";
-        let (text, ranges) = flatten_spans(highlight_text(Path::new("test.rs"), content));
+        let (text, ranges) = flatten_spans(highlight_text(Path::new("test.rs"), content, true));
 
         assert_eq!(text, content);
         let mut expected_start = 0;

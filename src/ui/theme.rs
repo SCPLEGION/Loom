@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 
+use gtk::gio::prelude::*;
 use libadwaita as adw;
 
 // Bundled into the binary rather than read from `data/` at runtime: only a
@@ -11,6 +12,8 @@ const SCP_LEGION_CSS: &str = include_str!("../../data/themes/scp-legion.css");
 const MINIMAL_CSS: &str = include_str!("../../data/themes/minimal.css");
 
 thread_local! {
+    // Keeps the `custom.css` file monitor alive for the app's lifetime.
+    static CSS_MONITOR: RefCell<Option<gtk::gio::FileMonitor>> = const { RefCell::new(None) };
     // Every `gtk::CssProvider` `apply_theme` currently has active on the
     // default display, so a later call can remove exactly these before
     // adding whatever the new theme selection needs - GTK stacks style
@@ -19,52 +22,144 @@ thread_local! {
     static ACTIVE_PROVIDERS: RefCell<Vec<gtk::CssProvider>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Applies `theme_id`'s preset CSS (`Settings.theme` - "scp-legion",
-/// "minimal", or `None` for the system/libadwaita default) to the default
-/// display, plus `~/.config/Loom/custom.css` if present - always layered
-/// on top at `STYLE_PROVIDER_PRIORITY_USER` regardless of `theme_id`, so a
-/// user can pick a preset, hand-write their own stylesheet from scratch
-/// (no preset selected), or both (custom.css overriding individual rules
-/// from whichever preset it's layered over). Call again after changing
-/// `Settings.theme` (see `ui::settings_dialog`) to switch live; safe to
-/// call repeatedly - always starts by removing whatever this function
-/// previously added.
-///
-/// Also picks the app-wide `adw::ColorScheme` to go with `theme_id`: both
-/// built-in presets are dark, so they force `ForceDark` (same as this app
-/// always did before this function owned the decision - see `main.rs`,
-/// which used to hardcode `ForceDark` unconditionally regardless of
-/// `theme_id`, so "System Default" could never actually be light). A
-/// custom theme forces dark or light based on its own `bg`'s luminance.
-/// `None` ("System Default") hands the decision back to
-/// `ColorScheme::Default`, which follows the desktop's own light/dark
-/// setting - the one case that couldn't work at all while `main.rs` forced
-/// `ForceDark` up front.
-pub fn apply_theme(theme_id: Option<&str>, custom_themes: &[crate::core::theme::CustomTheme]) {
-    let matched_custom_theme = |id: &str| {
-        id.strip_prefix("custom:")
-            .and_then(|numeric| numeric.parse::<u64>().ok())
-            .and_then(|parsed_id| custom_themes.iter().find(|theme| theme.id == parsed_id))
-    };
+/// Theme id of the "system accent" mode (see `Settings.accent_color`).
+pub const SYSTEM_ACCENT_ID: &str = "system-accent";
 
-    let color_scheme = match theme_id {
-        Some("scp-legion") | Some("minimal") => adw::ColorScheme::ForceDark,
-        // A missing/unparseable custom id (stale reference to a deleted
-        // theme, corrupt config, etc.) falls back to following the system,
-        // same as `None` - matching `preset_css` below, which likewise
-        // applies no stylesheet for an id it can't resolve.
-        Some(id) => matched_custom_theme(id)
-            .map(|theme| {
-                if crate::core::theme::is_dark_background(&theme.bg) {
-                    adw::ColorScheme::ForceDark
-                } else {
-                    adw::ColorScheme::ForceLight
-                }
-            })
-            .unwrap_or(adw::ColorScheme::Default),
-        None => adw::ColorScheme::Default,
+/// Fallback accent for the system-accent mode before one is picked.
+pub const DEFAULT_ACCENT: &str = "#3584e4";
+
+/// What a theme id resolves to: the app-wide color scheme plus the
+/// stylesheet (if any) to layer on top.
+struct Resolved {
+    color_scheme: adw::ColorScheme,
+    css: Option<std::borrow::Cow<'static, str>>,
+}
+
+fn scheme_for(dark: bool) -> adw::ColorScheme {
+    if dark {
+        adw::ColorScheme::ForceDark
+    } else {
+        adw::ColorScheme::ForceLight
+    }
+}
+
+/// Resolves `theme_id` ("minimal", "scp-legion", a data preset id,
+/// "system-accent", "custom:<id>" or `None`). An unknown/stale id resolves
+/// to the system default, same as `None`.
+fn resolve(
+    theme_id: Option<&str>,
+    custom_themes: &[crate::core::theme::CustomTheme],
+    accent: Option<&str>,
+) -> Resolved {
+    use crate::core::theme::{builtin_palettes, generate_accent_css, generate_css};
+    let system = Resolved {
+        color_scheme: adw::ColorScheme::Default,
+        css: None,
     };
-    adw::StyleManager::default().set_color_scheme(color_scheme);
+    let Some(id) = theme_id else {
+        return system;
+    };
+    match id {
+        "scp-legion" => Resolved {
+            color_scheme: adw::ColorScheme::ForceDark,
+            css: Some(SCP_LEGION_CSS.into()),
+        },
+        "minimal" => Resolved {
+            color_scheme: adw::ColorScheme::ForceDark,
+            css: Some(MINIMAL_CSS.into()),
+        },
+        SYSTEM_ACCENT_ID => Resolved {
+            color_scheme: adw::ColorScheme::Default,
+            css: Some(generate_accent_css(accent.unwrap_or(DEFAULT_ACCENT)).into()),
+        },
+        _ => {
+            if let Some(b) = builtin_palettes().iter().find(|b| b.id == id) {
+                let theme = (b.palette)();
+                return Resolved {
+                    color_scheme: scheme_for(theme.is_dark()),
+                    css: Some(generate_css(&theme).into()),
+                };
+            }
+            id.strip_prefix("custom:")
+                .and_then(|n| n.parse::<u64>().ok())
+                .and_then(|n| custom_themes.iter().find(|t| t.id == n))
+                .map(|theme| Resolved {
+                    color_scheme: scheme_for(theme.is_dark()),
+                    css: Some(generate_css(theme).into()),
+                })
+                .unwrap_or(system)
+        }
+    }
+}
+
+/// Applies the theme described by `config`: the single `theme` id, or - when
+/// `theme_follow_system` is on - `theme_light`/`theme_dark` depending on the
+/// system color scheme (with the scheme left unforced so it keeps following
+/// the desktop). Also (re)loads `~/.config/Loom/custom.css` on top.
+pub fn apply_config(config: &crate::core::config::Config) {
+    let s = &config.settings;
+    if s.theme_follow_system {
+        // Unforce first so `is_dark()` reflects the desktop, not a scheme
+        // an earlier theme forced.
+        let manager = adw::StyleManager::default();
+        manager.set_color_scheme(adw::ColorScheme::Default);
+        let id = if manager.is_dark() {
+            s.theme_dark.as_deref()
+        } else {
+            s.theme_light.as_deref()
+        };
+        let mut resolved = resolve(id, &config.custom_themes, s.accent_color.as_deref());
+        resolved.color_scheme = adw::ColorScheme::Default;
+        install(resolved);
+    } else {
+        apply_theme(
+            s.theme.as_deref(),
+            &config.custom_themes,
+            s.accent_color.as_deref(),
+        );
+    }
+}
+
+/// Applies a single `theme_id` (see [`resolve`]) to the default display,
+/// plus `~/.config/Loom/custom.css` if present - always layered on top at
+/// `STYLE_PROVIDER_PRIORITY_USER`. Safe to call repeatedly; always starts by
+/// removing whatever the previous call added. Built-in dark/light presets
+/// and custom themes force the matching `adw::ColorScheme`; `None` and
+/// "system-accent" keep `ColorScheme::Default`.
+pub fn apply_theme(
+    theme_id: Option<&str>,
+    custom_themes: &[crate::core::theme::CustomTheme],
+    accent: Option<&str>,
+) {
+    install(resolve(theme_id, custom_themes, accent));
+}
+
+/// Applies an unsaved `theme` (editor live preview). Callers restore the
+/// real theme with [`apply_config`] when the editor closes without saving.
+pub fn apply_custom_theme_preview(theme: &crate::core::theme::CustomTheme) {
+    install(Resolved {
+        color_scheme: scheme_for(theme.is_dark()),
+        css: Some(crate::core::theme::generate_css(theme).into()),
+    });
+}
+
+fn add_provider(
+    display: &gtk::gdk::Display,
+    css: &str,
+    priority: u32,
+    label: &'static str,
+) -> gtk::CssProvider {
+    let provider = gtk::CssProvider::new();
+    provider.connect_parsing_error(move |_, section, error| {
+        tracing::warn!("{label}: CSS parsing error at {section:?}: {error}");
+    });
+    provider.load_from_string(css);
+    gtk::style_context_add_provider_for_display(display, &provider, priority);
+    provider
+}
+
+fn install(resolved: Resolved) {
+    adw::StyleManager::default().set_color_scheme(resolved.color_scheme);
 
     let Some(display) = gtk::gdk::Display::default() else {
         return;
@@ -77,42 +172,53 @@ pub fn apply_theme(theme_id: Option<&str>, custom_themes: &[crate::core::theme::
     });
 
     let mut new_providers = Vec::new();
-
-    // `Cow` because the two built-in presets are `&'static str` while a
-    // custom theme's CSS is generated fresh into an owned `String`.
-    let preset_css: Option<std::borrow::Cow<'static, str>> = match theme_id {
-        Some("scp-legion") => Some(SCP_LEGION_CSS.into()),
-        Some("minimal") => Some(MINIMAL_CSS.into()),
-        Some(id) => {
-            matched_custom_theme(id).map(|theme| crate::core::theme::generate_css(theme).into())
-        }
-        None => None,
-    };
-    if let Some(css) = preset_css {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(&css);
-        gtk::style_context_add_provider_for_display(
+    if let Some(css) = resolved.css {
+        new_providers.push(add_provider(
             &display,
-            &provider,
+            &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-        new_providers.push(provider);
+            "theme",
+        ));
     }
-
     if let Some(path) = custom_css_path()
         && let Ok(css) = std::fs::read_to_string(&path)
     {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(&css);
-        gtk::style_context_add_provider_for_display(
+        new_providers.push(add_provider(
             &display,
-            &provider,
+            &css,
             gtk::STYLE_PROVIDER_PRIORITY_USER,
-        );
-        new_providers.push(provider);
+            "custom.css",
+        ));
     }
 
     ACTIVE_PROVIDERS.with(|providers| *providers.borrow_mut() = new_providers);
+}
+
+/// Connects the live-update hooks, once at startup: re-applies the current
+/// config when the system light/dark preference flips (matters in
+/// follow-system mode) and when `custom.css` changes on disk.
+pub fn init_watchers(config: std::rc::Rc<crate::core::config::ConfigStore>) {
+    {
+        let config = config.clone();
+        adw::StyleManager::default().connect_dark_notify(move |_| {
+            if config.snapshot().settings.theme_follow_system {
+                apply_config(&config.snapshot());
+            }
+        });
+    }
+    if let Some(path) = custom_css_path() {
+        let file = gtk::gio::File::for_path(path);
+        match file.monitor_file(
+            gtk::gio::FileMonitorFlags::NONE,
+            gtk::gio::Cancellable::NONE,
+        ) {
+            Ok(monitor) => {
+                monitor.connect_changed(move |_, _, _, _| apply_config(&config.snapshot()));
+                CSS_MONITOR.with(|m| *m.borrow_mut() = Some(monitor));
+            }
+            Err(e) => tracing::warn!("cannot watch custom.css: {e}"),
+        }
+    }
 }
 
 /// `~/.config/Loom/custom.css` - the same `ProjectDirs` triple
@@ -124,15 +230,47 @@ fn custom_css_path() -> Option<std::path::PathBuf> {
         .map(|dirs| dirs.config_dir().join("custom.css"))
 }
 
-/// Every built-in theme id `apply_theme` recognizes, paired with its
-/// display name - drives the Settings "Theme" dropdown
-/// (`ui::settings_dialog`). `None` ("System Default") must stay first: it's
-/// the default selection.
-pub const THEME_CHOICES: &[(Option<&str>, &str)] = &[
-    (None, "System Default"),
-    (Some("minimal"), "Minimal"),
-    (Some("scp-legion"), "SCP Legion"),
-];
+/// Every selectable theme in menu order - System Default, System Accent,
+/// Minimal, SCP Legion, the data presets, then `custom_themes` - as
+/// `(Settings.theme value, display name)`. `None` ("System Default") is
+/// always first: it's the default selection.
+pub fn theme_choices(
+    custom_themes: &[crate::core::theme::CustomTheme],
+) -> Vec<(Option<String>, String)> {
+    let mut v: Vec<(Option<String>, String)> = vec![
+        (None, "System Default".to_string()),
+        (
+            Some(SYSTEM_ACCENT_ID.to_string()),
+            "System Accent".to_string(),
+        ),
+        (Some("minimal".to_string()), "Minimal".to_string()),
+        (Some("scp-legion".to_string()), "SCP Legion".to_string()),
+    ];
+    v.extend(
+        crate::core::theme::builtin_palettes()
+            .iter()
+            .map(|b| (Some(b.id.to_string()), b.name.to_string())),
+    );
+    v.extend(
+        custom_themes
+            .iter()
+            .map(|t| (Some(format!("custom:{}", t.id)), t.name.clone())),
+    );
+    v
+}
+
+/// The palette of whatever `theme_id` names (built-in or custom), for
+/// export and duplicate. `None` for System Default / System Accent.
+pub fn palette_of(
+    theme_id: &str,
+    custom_themes: &[crate::core::theme::CustomTheme],
+) -> Option<crate::core::theme::CustomTheme> {
+    if let Some(n) = theme_id.strip_prefix("custom:") {
+        let n: u64 = n.parse().ok()?;
+        return custom_themes.iter().find(|t| t.id == n).cloned();
+    }
+    crate::core::theme::palette_for_id(theme_id)
+}
 
 #[cfg(test)]
 mod tests {
@@ -155,6 +293,7 @@ mod tests {
             destructive: "#EF4444".to_string(),
             corner_radius: 8,
             monospace: false,
+            scheme: crate::core::theme::ThemeScheme::Auto,
         }
     }
 
@@ -197,11 +336,20 @@ mod tests {
     fn built_in_and_generated_stylesheets_parse_without_error() {
         let ran = crate::plugins::registry::run_on_gtk_test_thread(|| {
             let generated = crate::core::theme::generate_css(&sample_custom_theme());
-            for (name, css) in [
-                ("scp-legion.css", SCP_LEGION_CSS),
-                ("minimal.css", MINIMAL_CSS),
-                ("generated custom theme", generated.as_str()),
-            ] {
+            let accent = crate::core::theme::generate_accent_css("#3584e4");
+            let mut sheets: Vec<(String, String)> = vec![
+                ("scp-legion.css".into(), SCP_LEGION_CSS.into()),
+                ("minimal.css".into(), MINIMAL_CSS.into()),
+                ("generated custom theme".into(), generated),
+                ("system accent".into(), accent),
+            ];
+            for b in crate::core::theme::builtin_palettes() {
+                sheets.push((
+                    format!("preset {}", b.id),
+                    crate::core::theme::generate_css(&(b.palette)()),
+                ));
+            }
+            for (name, css) in sheets.iter().map(|(n, c)| (n.as_str(), c.as_str())) {
                 let errors = parse_errors(css);
                 assert!(
                     errors.is_empty(),
