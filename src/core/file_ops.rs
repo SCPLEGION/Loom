@@ -351,7 +351,11 @@ pub async fn set_permissions_recursive(root: PathBuf, mode: u32) -> std::io::Res
                 continue;
             }
             let is_dir = metadata.is_dir();
-            let entry_mode = if is_dir { mode | 0o111 } else { mode };
+            // Only the rwx bits are propagated; each entry keeps its own
+            // setuid/setgid/sticky bits, so a setgid folder doesn't turn
+            // every file under it setuid/setgid.
+            let rwx = (mode & 0o777) | (metadata.permissions().mode() & 0o7000);
+            let entry_mode = if is_dir { rwx | 0o111 } else { rwx };
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(entry_mode))?;
             if is_dir {
                 for entry in std::fs::read_dir(&path)? {
