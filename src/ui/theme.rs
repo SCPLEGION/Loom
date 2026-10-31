@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use gtk::gio::prelude::*;
 use libadwaita as adw;
@@ -20,6 +20,23 @@ thread_local! {
     // providers, so without this a stale preset/custom.css would keep
     // affecting widgets even after switching away from it.
     static ACTIVE_PROVIDERS: RefCell<Vec<gtk::CssProvider>> = const { RefCell::new(Vec::new()) };
+    // True while the theme editor's live preview is on screen. The
+    // dark-notify and custom.css handlers skip re-applying the saved config
+    // while it is set, otherwise they would overwrite the preview.
+    static PREVIEW_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    // True while `apply_config` itself is changing the color scheme, so the
+    // resulting dark-notify emission doesn't recurse back into it.
+    static APPLYING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the editor live preview as active/inactive. Clear it (then call
+/// [`apply_config`]) when the editor closes.
+pub fn set_preview_active(active: bool) {
+    PREVIEW_ACTIVE.with(|p| p.set(active));
+}
+
+fn preview_active() -> bool {
+    PREVIEW_ACTIVE.with(|p| p.get())
 }
 
 /// Theme id of the "system accent" mode (see `Settings.accent_color`).
@@ -97,6 +114,14 @@ fn resolve(
 /// system color scheme (with the scheme left unforced so it keeps following
 /// the desktop). Also (re)loads `~/.config/Loom/custom.css` on top.
 pub fn apply_config(config: &crate::core::config::Config) {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            APPLYING.with(|a| a.set(false));
+        }
+    }
+    APPLYING.with(|a| a.set(true));
+    let _guard = Guard;
     let s = &config.settings;
     if s.theme_follow_system {
         // Unforce first so `is_dark()` reflects the desktop, not a scheme
@@ -109,7 +134,7 @@ pub fn apply_config(config: &crate::core::config::Config) {
             s.theme_light.as_deref()
         };
         let mut resolved = resolve(id, &config.custom_themes, s.accent_color.as_deref());
-        resolved.color_scheme = adw::ColorScheme::Default;
+        resolved.color_scheme = follow_scheme(resolved.color_scheme, manager.is_dark());
         install(resolved);
     } else {
         apply_theme(
@@ -117,6 +142,18 @@ pub fn apply_config(config: &crate::core::config::Config) {
             &config.custom_themes,
             s.accent_color.as_deref(),
         );
+    }
+}
+
+/// The scheme to apply in follow-system mode: normally `Default` (keep
+/// following the desktop), but if the chosen theme is explicitly dark/light
+/// and disagrees with the system, force the matching scheme so a dark
+/// palette never renders over light libadwaita defaults.
+fn follow_scheme(theme_scheme: adw::ColorScheme, system_dark: bool) -> adw::ColorScheme {
+    match theme_scheme {
+        adw::ColorScheme::ForceDark if !system_dark => adw::ColorScheme::ForceDark,
+        adw::ColorScheme::ForceLight if system_dark => adw::ColorScheme::ForceLight,
+        _ => adw::ColorScheme::Default,
     }
 }
 
@@ -137,6 +174,7 @@ pub fn apply_theme(
 /// Applies an unsaved `theme` (editor live preview). Callers restore the
 /// real theme with [`apply_config`] when the editor closes without saving.
 pub fn apply_custom_theme_preview(theme: &crate::core::theme::CustomTheme) {
+    set_preview_active(true);
     install(Resolved {
         color_scheme: scheme_for(theme.is_dark()),
         css: Some(crate::core::theme::generate_css(theme).into()),
@@ -227,6 +265,9 @@ pub fn init_watchers(config: std::rc::Rc<crate::core::config::ConfigStore>) {
     {
         let config = config.clone();
         adw::StyleManager::default().connect_dark_notify(move |_| {
+            if preview_active() || APPLYING.with(|a| a.get()) {
+                return;
+            }
             if config.snapshot().settings.theme_follow_system {
                 apply_config(&config.snapshot());
             }
@@ -239,7 +280,11 @@ pub fn init_watchers(config: std::rc::Rc<crate::core::config::ConfigStore>) {
             gtk::gio::Cancellable::NONE,
         ) {
             Ok(monitor) => {
-                monitor.connect_changed(move |_, _, _, _| apply_config(&config.snapshot()));
+                monitor.connect_changed(move |_, _, _, _| {
+                    if !preview_active() {
+                        apply_config(&config.snapshot());
+                    }
+                });
                 CSS_MONITOR.with(|m| *m.borrow_mut() = Some(monitor));
             }
             Err(e) => tracing::warn!("cannot watch custom.css: {e}"),

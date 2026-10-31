@@ -207,14 +207,14 @@ fn refresh_custom_actions(
 
 /// Which `Settings` field a theme combo row edits.
 #[derive(Clone, Copy, PartialEq)]
-enum ThemeSlot {
+pub(crate) enum ThemeSlot {
     Single,
     Light,
     Dark,
 }
 
 impl ThemeSlot {
-    fn get(self, s: &Settings) -> Option<String> {
+    pub(crate) fn get(self, s: &Settings) -> Option<String> {
         match self {
             ThemeSlot::Single => s.theme.clone(),
             ThemeSlot::Light => s.theme_light.clone(),
@@ -222,7 +222,7 @@ impl ThemeSlot {
         }
     }
 
-    fn set(self, s: &mut Settings, v: Option<String>) {
+    pub(crate) fn set(self, s: &mut Settings, v: Option<String>) {
         match self {
             ThemeSlot::Single => s.theme = v,
             ThemeSlot::Light => s.theme_light = v,
@@ -279,7 +279,7 @@ fn accent_row_visible(s: &Settings) -> bool {
 /// The slot the New/Edit/Delete/Duplicate/Export/Import buttons act on: the
 /// single theme, or - in follow-system mode - whichever of light/dark is
 /// currently in effect.
-fn target_slot(config: &Rc<ConfigStore>) -> ThemeSlot {
+pub(crate) fn target_slot(config: &Rc<ConfigStore>) -> ThemeSlot {
     let s = config.snapshot();
     if !s.settings.theme_follow_system {
         ThemeSlot::Single

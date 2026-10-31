@@ -313,7 +313,7 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
     // drag whatever file happened to be bound when the widget was first
     // created, not whatever's actually under the cursor at drag time.
     let drag_source = gtk::DragSource::new();
-    drag_source.set_actions(gtk::gdk::DragAction::COPY);
+    drag_source.set_actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE);
     // Weak, not a strong clone. `list_item` owns `container`, `container`
     // owns this controller, and the controller owns this closure - so a
     // strong capture closes a GObject reference cycle, and GObject has no
@@ -366,13 +366,10 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
     // performs a real filesystem move regardless of what the source
     // declared, so refusing non-MOVE-declaring sources would just reject
     // otherwise-perfectly-good drops for no benefit.
-    let drop_target = gtk::DropTarget::new(
-        gtk::gdk::FileList::static_type(),
-        gtk::gdk::DragAction::all(),
-    );
+    let drop_target = crate::ui::dnd::new_file_drop_target();
     // Weak for the same cycle reason as `list_item_for_drag` above.
     let list_item_for_drop = list_item.downgrade();
-    drop_target.connect_drop(move |_, value, _, _| {
+    drop_target.connect_drop(move |t, value, _, _| {
         let Some(state) = state_cell.borrow().clone() else {
             return false;
         };
@@ -396,7 +393,7 @@ fn setup_name_item(item: &glib::Object, state_cell: StateCell) {
                 }
             })
             .unwrap_or_else(|| state.current_dir());
-        crate::ui::dnd::transfer(&state, sources, dest_dir);
+        crate::ui::dnd::transfer(&state, sources, dest_dir, crate::ui::dnd::copy_requested(t));
         true
     });
     // Only folder rows are real destinations worth outlining.
@@ -581,7 +578,7 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
     list_item.set_child(Some(&container));
 
     let drag_source = gtk::DragSource::new();
-    drag_source.set_actions(gtk::gdk::DragAction::COPY);
+    drag_source.set_actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE);
     // Weak, not a strong clone. `list_item` owns `container`, `container`
     // owns this controller, and the controller owns this closure - so a
     // strong capture closes a GObject reference cycle, and GObject has no
@@ -625,13 +622,10 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
     });
     container.add_controller(middle_click);
 
-    let drop_target = gtk::DropTarget::new(
-        gtk::gdk::FileList::static_type(),
-        gtk::gdk::DragAction::all(),
-    );
+    let drop_target = crate::ui::dnd::new_file_drop_target();
     // Weak for the same cycle reason as `list_item_for_drag` above.
     let list_item_for_drop = list_item.downgrade();
-    drop_target.connect_drop(move |_, value, _, _| {
+    drop_target.connect_drop(move |t, value, _, _| {
         let Some(state) = state_cell.borrow().clone() else {
             return false;
         };
@@ -655,7 +649,7 @@ fn setup_grid_item(item: &glib::Object, state_cell: StateCell) {
                 }
             })
             .unwrap_or_else(|| state.current_dir());
-        crate::ui::dnd::transfer(&state, sources, dest_dir);
+        crate::ui::dnd::transfer(&state, sources, dest_dir, crate::ui::dnd::copy_requested(t));
         true
     });
     // Only folder rows are real destinations worth outlining.
@@ -1172,12 +1166,9 @@ pub fn build_file_view(
     // the rows (and anywhere a per-row target's own drop handler declined
     // to run) and always moves into the current directory - the same
     // fallback per-row drop targets use for non-folder rows.
-    let background_drop_target = gtk::DropTarget::new(
-        gtk::gdk::FileList::static_type(),
-        gtk::gdk::DragAction::all(),
-    );
+    let background_drop_target = crate::ui::dnd::new_file_drop_target();
     let state_cell_for_background = state_cell.clone();
-    background_drop_target.connect_drop(move |_, value, _, _| {
+    background_drop_target.connect_drop(move |t, value, _, _| {
         let Some(state) = state_cell_for_background.borrow().clone() else {
             return false;
         };
@@ -1189,7 +1180,7 @@ pub fn build_file_view(
             return false;
         }
         let dest_dir = state.current_dir();
-        crate::ui::dnd::transfer(&state, sources, dest_dir);
+        crate::ui::dnd::transfer(&state, sources, dest_dir, crate::ui::dnd::copy_requested(t));
         true
     });
     scrolled_window.add_controller(background_drop_target);
@@ -1209,12 +1200,9 @@ pub fn build_file_view(
         .hexpand(true)
         .build();
 
-    let grid_background_drop_target = gtk::DropTarget::new(
-        gtk::gdk::FileList::static_type(),
-        gtk::gdk::DragAction::all(),
-    );
+    let grid_background_drop_target = crate::ui::dnd::new_file_drop_target();
     let state_cell_for_grid_background = state_cell.clone();
-    grid_background_drop_target.connect_drop(move |_, value, _, _| {
+    grid_background_drop_target.connect_drop(move |t, value, _, _| {
         let Some(state) = state_cell_for_grid_background.borrow().clone() else {
             return false;
         };
@@ -1226,7 +1214,7 @@ pub fn build_file_view(
             return false;
         }
         let dest_dir = state.current_dir();
-        crate::ui::dnd::transfer(&state, sources, dest_dir);
+        crate::ui::dnd::transfer(&state, sources, dest_dir, crate::ui::dnd::copy_requested(t));
         true
     });
     grid_scrolled.add_controller(grid_background_drop_target);
@@ -1282,6 +1270,7 @@ mod tests {
 
             let parent_weak_in_closure = parent.downgrade();
             let drag_source = gtk::DragSource::new();
+            drag_source.set_actions(gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE);
             drag_source.connect_prepare(move |_, _, _| {
                 // Exactly the shape the real factories use: reach back up for
                 // the bound row, weakly.

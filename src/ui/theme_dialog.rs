@@ -231,6 +231,9 @@ pub fn edit_theme_from(
 ) {
     let is_new = existing.is_none();
     let existing_id = existing.as_ref().map(|t| t.id);
+    // Captured before any live preview can force a scheme (which would change
+    // `is_dark()` and so which slot is "in effect").
+    let slot = crate::ui::settings_dialog::target_slot(&config);
 
     let form = Form::new();
     // A brand-new theme starts from the SCP Legion palette rather than the
@@ -363,6 +366,7 @@ pub fn edit_theme_from(
     {
         let config = config.clone();
         window.connect_close_request(move |_| {
+            crate::ui::theme::set_preview_active(false);
             crate::ui::theme::apply_config(&config.snapshot());
             glib::Propagation::Proceed
         });
@@ -423,8 +427,17 @@ pub fn edit_theme_from(
             // theme that isn't the active one must not silently switch the
             // whole app over to it.
             let theme_key = format!("custom:{id}");
-            if existing_id.is_none() || c.settings.theme.as_deref() == Some(theme_key.as_str()) {
-                c.settings.theme = Some(theme_key);
+            let is_active = [
+                &c.settings.theme,
+                &c.settings.theme_light,
+                &c.settings.theme_dark,
+            ]
+            .iter()
+            .any(|s| s.as_deref() == Some(theme_key.as_str()));
+            if existing_id.is_none() && !is_active {
+                // New theme: assign it to the slot in effect when the editor
+                // opened (single, or light/dark in follow-system mode).
+                slot.set(&mut c.settings, Some(theme_key));
             }
         });
         // The close-request handler re-applies the saved config.

@@ -457,9 +457,11 @@ fn attach_tab_labels(
 }
 
 thread_local! {
-    // Every tab's sidebar split view, so the window-level breakpoint can
-    // collapse them all (tabs are separate widget trees).
-    static SPLIT_VIEWS: std::cell::RefCell<Vec<glib::WeakRef<adw::OverlaySplitView>>> =
+    // Every tab's sidebar split view (with the user's own show_sidebar choice,
+    // remembered while the window is narrow and the sidebar is collapsed), so
+    // the window-level breakpoint can collapse them all (tabs are separate
+    // widget trees).
+    static SPLIT_VIEWS: std::cell::RefCell<Vec<(glib::WeakRef<adw::OverlaySplitView>, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static SIDEBAR_COLLAPSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -468,26 +470,39 @@ thread_local! {
 /// (collapsed / docked) state.
 fn register_split_view(split_view: &adw::OverlaySplitView) {
     let collapsed = SIDEBAR_COLLAPSED.with(|c| c.get());
-    apply_collapsed(split_view, collapsed);
+    // A tab opened while narrow has no earlier choice: restore as shown.
+    let user_choice = if collapsed {
+        true
+    } else {
+        split_view.shows_sidebar()
+    };
+    apply_collapsed(split_view, collapsed, user_choice);
     SPLIT_VIEWS.with(|views| {
         let mut views = views.borrow_mut();
-        views.retain(|w| w.upgrade().is_some());
-        views.push(split_view.downgrade());
+        views.retain(|(w, _)| w.upgrade().is_some());
+        views.push((split_view.downgrade(), user_choice));
     });
 }
 
-fn apply_collapsed(split_view: &adw::OverlaySplitView, collapsed: bool) {
+fn apply_collapsed(split_view: &adw::OverlaySplitView, collapsed: bool, restore_show: bool) {
     split_view.set_collapsed(collapsed);
-    split_view.set_show_sidebar(!collapsed);
+    split_view.set_show_sidebar(if collapsed { false } else { restore_show });
 }
 
 fn set_all_sidebars_collapsed(collapsed: bool) {
     SIDEBAR_COLLAPSED.with(|c| c.set(collapsed));
-    let live: Vec<adw::OverlaySplitView> =
-        SPLIT_VIEWS.with(|views| views.borrow().iter().filter_map(|w| w.upgrade()).collect());
-    for view in live {
-        apply_collapsed(&view, collapsed);
-    }
+    SPLIT_VIEWS.with(|views| {
+        for (weak, saved) in views.borrow_mut().iter_mut() {
+            let Some(view) = weak.upgrade() else {
+                continue;
+            };
+            if collapsed && !view.is_collapsed() {
+                // Remember what the user had before the narrow layout hid it.
+                *saved = view.shows_sidebar();
+            }
+            apply_collapsed(&view, collapsed, *saved);
+        }
+    });
 }
 
 fn tab_title(dir: &std::path::Path) -> String {
@@ -674,18 +689,30 @@ fn build_tab(
     // address entry's text on a real navigation, so a text change is the
     // (single-slot-callback-free) signal that the directory moved; the bar
     // itself re-reads `current_dir()` and ignores edits in progress.
-    let state_crumb_nav = state.clone();
-    path_bar.connect_navigate(move |path| state_crumb_nav.navigate_to(path));
-    let state_crumb_dir = state.clone();
-    path_bar.connect_current_dir(move || state_crumb_dir.current_dir());
+    let state_crumb_nav = state.downgrade();
+    path_bar.connect_navigate(move |path| {
+        if let Some(state) = state_crumb_nav.upgrade() {
+            state.navigate_to(path);
+        }
+    });
+    let state_crumb_dir = state.downgrade();
+    path_bar.connect_current_dir(move || {
+        state_crumb_dir
+            .upgrade()
+            .map(|s| s.current_dir())
+            .unwrap_or_default()
+    });
     path_bar.refresh();
 
     // Header title: folder name + item count.
     let update_title = {
-        let state = state.clone();
+        let state = state.downgrade();
         let window_title = window_title.clone();
         let selection_model = selection_model.clone();
         move || {
+            let Some(state) = state.upgrade() else {
+                return;
+            };
             let home = directories::BaseDirs::new()
                 .map(|b| b.home_dir().to_path_buf())
                 .unwrap_or_default();

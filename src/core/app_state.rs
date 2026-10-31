@@ -77,6 +77,52 @@ fn transferable_paths(paths: Vec<PathBuf>, dest: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Navigation state captured just before a history-changing navigation, so a
+/// failed scan of the new directory can put everything back exactly.
+#[derive(Debug, Clone, PartialEq)]
+struct NavSnapshot {
+    current_dir: PathBuf,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    address_text: String,
+}
+
+impl NavSnapshot {
+    fn capture(current_dir: &Path, back: &[PathBuf], forward: &[PathBuf]) -> Self {
+        Self {
+            current_dir: current_dir.to_path_buf(),
+            back: back.to_vec(),
+            forward: forward.to_vec(),
+            address_text: current_dir.display().to_string(),
+        }
+    }
+
+    /// Writes the captured directory and history back.
+    fn restore(self, current: &mut PathBuf, back: &mut Vec<PathBuf>, forward: &mut Vec<PathBuf>) {
+        *current = self.current_dir;
+        *back = self.back;
+        *forward = self.forward;
+    }
+}
+
+/// What a `reload()` request should do given the scan already in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadPlan {
+    /// Begin a new scan (invalidating any older one).
+    Start,
+    /// A scan of the same directory is already running: remember that
+    /// another refresh is wanted and let the running one land.
+    Coalesce,
+}
+
+fn plan_reload(in_flight: Option<&Path>, target: &Path) -> ReloadPlan {
+    if in_flight == Some(target) {
+        ReloadPlan::Coalesce
+    } else {
+        ReloadPlan::Start
+    }
+}
+
 /// What `run_transfer` achieved: everything that completed is reported even
 /// when the batch stopped early, so the caller can record undo and tell the
 /// user exactly how far it got.
@@ -127,7 +173,7 @@ async fn run_transfer(
     let trashed = if to_trash.is_empty() {
         Vec::new()
     } else {
-        match file_ops::delete_to_trash(to_trash).await {
+        match file_ops::delete_to_trash_mapped(to_trash).await {
             Ok(t) => t,
             Err(e) => {
                 return TransferResult {
@@ -146,10 +192,7 @@ async fn run_transfer(
     };
 
     // Replace: only the old files whose replacement did not happen go back.
-    let completed: std::collections::HashSet<&PathBuf> = done.iter().map(|(_, d)| d).collect();
-    let (kept, to_restore): (Vec<_>, Vec<_>) = trashed
-        .into_iter()
-        .partition(|t| completed.contains(&t.original_path()));
+    let (kept, to_restore) = file_ops::partition_replaced(trashed, &done);
     let mut restore_errors = Vec::new();
     if !to_restore.is_empty()
         && let Err(e) = file_ops::restore_from_trash(to_restore).await
@@ -402,6 +445,13 @@ struct AppStateInner {
     scan_landed_generation: std::cell::Cell<u64>,
     // Set by `teardown()`: the tab was closed, skip it in `for_each_tab`.
     torn_down: std::cell::Cell<bool>,
+    // Directory of the scan currently running, if any (see `plan_reload`).
+    in_flight_dir: RefCell<Option<PathBuf>>,
+    // A same-directory reload was requested while a scan was in flight; run
+    // one more when it lands.
+    reload_pending: std::cell::Cell<bool>,
+    // State before the current not-yet-landed navigation (see `NavSnapshot`).
+    nav_snapshot: RefCell<Option<NavSnapshot>>,
     pending_plugin_events: RefCell<Vec<(crate::plugins::EventKind, crate::plugins::EventPayload)>>,
 }
 
@@ -521,6 +571,9 @@ impl AppState {
             last_scan_error: RefCell::new(None),
             scan_landed_generation: std::cell::Cell::new(0),
             torn_down: std::cell::Cell::new(false),
+            in_flight_dir: RefCell::new(None),
+            reload_pending: std::cell::Cell::new(false),
+            nav_snapshot: RefCell::new(None),
         }));
         ALL_STATES.with(|all| all.borrow_mut().push(Rc::downgrade(&state.0)));
         state.reload();
@@ -759,6 +812,8 @@ impl AppState {
         *self.0.watched_dir.borrow_mut() = None;
         *self.0.action_group.borrow_mut() = None;
         *self.0.on_dir_changed.borrow_mut() = None;
+        self.0.reload_pending.set(false);
+        *self.0.in_flight_dir.borrow_mut() = None;
         // Invalidate any in-flight scan continuation.
         self.0
             .reload_generation
@@ -1322,6 +1377,7 @@ impl AppState {
                 .set_text(&current.display().to_string());
             return;
         }
+        self.begin_navigation();
         self.0.back_stack.borrow_mut().push(current);
         self.0.forward_stack.borrow_mut().clear();
         *self.0.current_dir.borrow_mut() = path;
@@ -1382,6 +1438,20 @@ impl AppState {
         }
     }
 
+    /// Snapshots directory + history before a navigation mutates them. Kept
+    /// from the first navigation after the last landed scan, so chained
+    /// navigations that never landed all roll back to what is on screen.
+    fn begin_navigation(&self) {
+        let mut slot = self.0.nav_snapshot.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(NavSnapshot::capture(
+                &self.0.current_dir.borrow(),
+                &self.0.back_stack.borrow(),
+                &self.0.forward_stack.borrow(),
+            ));
+        }
+    }
+
     pub fn go_back(&self) {
         // `.pop()`'s `RefMut` temporary must be dropped before `reload()` runs
         // (which itself borrows `back_stack`) - binding it in its own `let`
@@ -1389,6 +1459,10 @@ impl AppState {
         // of this statement instead of keeping it alive through the whole
         // `if let` body. Without this, back_stack ends up double-borrowed
         // and panics.
+        if self.0.back_stack.borrow().is_empty() {
+            return;
+        }
+        self.begin_navigation();
         let prev = self.0.back_stack.borrow_mut().pop();
         if let Some(prev) = prev {
             let current = self.0.current_dir.replace(prev);
@@ -1399,6 +1473,10 @@ impl AppState {
 
     pub fn go_forward(&self) {
         // Same `RefMut` temporary-lifetime fix as `go_back()` above.
+        if self.0.forward_stack.borrow().is_empty() {
+            return;
+        }
+        self.begin_navigation();
         let next = self.0.forward_stack.borrow_mut().pop();
         if let Some(next) = next {
             let current = self.0.current_dir.replace(next);
@@ -1748,11 +1826,15 @@ impl AppState {
             self.transfer_with_policy(paths, dest, mode, from_internal, ConflictPolicy::KeepBoth);
             return;
         }
-        let state = self.clone();
+        let weak = self.downgrade();
         crate::ui::conflict_dialog::ask_conflicts(
             self.window().as_ref(),
             &conflicts,
             move |policy| {
+                // The tab may have been closed while the dialog was open.
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
                 state.transfer_with_policy(
                     paths.clone(),
                     dest.clone(),
@@ -1809,10 +1891,11 @@ impl AppState {
 
         let state = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            if let Ok(result) = receiver.recv().await {
-                if let (Some(token), Some(w)) = (token, state.0.transfer_widget.borrow().as_ref()) {
-                    w.end(token);
-                }
+            let received = receiver.recv().await;
+            if let (Some(token), Some(w)) = (token, state.0.transfer_widget.borrow().as_ref()) {
+                w.end(token);
+            }
+            if let Ok(result) = received {
                 let TransferResult {
                     planned,
                     done,
@@ -1891,6 +1974,10 @@ impl AppState {
                         Some(e) => state.show_toast(&format!("Paste failed: {e}{restore_note}")),
                     }
                 }
+                state.reload();
+            } else {
+                // The worker task panicked or its sender was dropped.
+                state.show_toast("Transfer failed unexpectedly");
                 state.reload();
             }
         });
@@ -3167,44 +3254,47 @@ impl AppState {
         }
     }
 
-    /// After a failed scan of a newly-entered directory: puts `current_dir`,
-    /// the history stacks and the address bar back on the directory the view
-    /// is actually still showing (`last_sorted_dir`), then reloads it.
+    /// After a failed scan of a newly-entered directory: restores the
+    /// snapshot taken when the navigation began (directory, both history
+    /// stacks, address bar), then reloads the directory still on screen.
     fn roll_back_failed_navigation(&self, failed: &Path) {
-        let Some(prev) = self.0.last_sorted_dir.borrow().clone() else {
-            return;
-        };
-        if self.0.current_dir.borrow().as_path() != failed || prev == failed {
+        if self.0.current_dir.borrow().as_path() != failed {
             return;
         }
-        // The failed entry was reached via navigate_to / go_forward (previous
-        // dir on top of back_stack) or go_back (previous dir on top of
-        // forward_stack); drop that record again.
-        let popped_back = {
-            let mut back = self.0.back_stack.borrow_mut();
-            if back.last() == Some(&prev) {
-                back.pop();
-                true
-            } else {
-                false
-            }
+        let Some(snapshot) = self.0.nav_snapshot.borrow_mut().take() else {
+            return;
         };
-        if !popped_back {
-            let mut fwd = self.0.forward_stack.borrow_mut();
-            if fwd.last() == Some(&prev) {
-                fwd.pop();
-            }
+        if snapshot.current_dir == failed {
+            return;
         }
-        *self.0.current_dir.borrow_mut() = prev;
+        self.0.address_entry.set_text(&snapshot.address_text);
+        snapshot.restore(
+            &mut self.0.current_dir.borrow_mut(),
+            &mut self.0.back_stack.borrow_mut(),
+            &mut self.0.forward_stack.borrow_mut(),
+        );
         // `reload` resyncs the address bar (address_bar_dir != prev) and the
         // nav buttons.
         self.reload();
     }
 
     fn reload(&self) {
+        if self.0.torn_down.get() {
+            return;
+        }
+        let dir = self.0.current_dir.borrow().clone();
+        // Continuous fs events in a slow directory used to supersede every
+        // scan before it could land; a same-directory request now just marks
+        // one more refresh as wanted. Only a different directory bumps the
+        // generation and invalidates the older scan.
+        if plan_reload(self.0.in_flight_dir.borrow().as_deref(), &dir) == ReloadPlan::Coalesce {
+            self.0.reload_pending.set(true);
+            return;
+        }
+        self.0.reload_pending.set(false);
+        *self.0.in_flight_dir.borrow_mut() = Some(dir.clone());
         let generation = self.0.reload_generation.get().wrapping_add(1);
         self.0.reload_generation.set(generation);
-        let dir = self.0.current_dir.borrow().clone();
         // `reload` runs on *every* watcher-triggered refresh (every
         // `watcher_debounce_ms`, on any fs event in the watched dir) as well
         // as on real navigation, so it can't just always resync the address
@@ -3275,17 +3365,23 @@ impl AppState {
 
         let state = self.clone();
         glib::MainContext::default().spawn_local(async move {
-            let Ok(scanned) = receiver.recv().await else {
-                return;
-            };
+            let received = receiver.recv().await;
             // Superseded by a newer reload (or the tab was closed).
             if state.0.reload_generation.get() != generation {
                 return;
             }
+            *state.0.in_flight_dir.borrow_mut() = None;
+            let Ok(scanned) = received else {
+                return;
+            };
             state.0.scan_landed_generation.set(generation);
             let entries = match scanned {
                 Ok(entries) => {
                     *state.0.last_scan_error.borrow_mut() = None;
+                    if state.current_dir() == dir {
+                        // The navigation (if any) landed: nothing to roll back.
+                        *state.0.nav_snapshot.borrow_mut() = None;
+                    }
                     Some(entries)
                 }
                 Err(err) => {
@@ -3389,6 +3485,10 @@ impl AppState {
                 // earlier, by delete/paste/rename call sites, before they
                 // called `reload()`) are safe to forward to plugins.
                 state.drain_plugin_events();
+            }
+            // A same-directory refresh was requested while this scan ran.
+            if state.0.reload_pending.replace(false) {
+                state.reload();
             }
         });
     }
@@ -3576,5 +3676,34 @@ mod archive_kind_tests {
             archive_dest_and_kind(&PathBuf::from("/home/user/my.tar.gz.folder/data.zip")).unwrap();
         assert_eq!(dest, PathBuf::from("/home/user/my.tar.gz.folder/data"));
         assert_eq!(kind, ArchiveKind::Zip);
+    }
+}
+
+#[cfg(test)]
+mod nav_reload_tests {
+    use super::*;
+
+    #[test]
+    fn same_dir_reload_coalesces_and_other_dir_supersedes() {
+        let a = Path::new("/a");
+        assert_eq!(plan_reload(None, a), ReloadPlan::Start);
+        assert_eq!(plan_reload(Some(a), a), ReloadPlan::Coalesce);
+        assert_eq!(plan_reload(Some(Path::new("/b")), a), ReloadPlan::Start);
+    }
+
+    #[test]
+    fn nav_snapshot_restores_dir_and_both_stacks_exactly() {
+        let mut current = PathBuf::from("/a/b");
+        let mut back = vec![PathBuf::from("/"), PathBuf::from("/a")];
+        let mut fwd = vec![PathBuf::from("/a/b/c")];
+        let snap = NavSnapshot::capture(&current, &back, &fwd);
+        assert_eq!(snap.address_text, "/a/b");
+        back.push(current.clone());
+        fwd.clear();
+        current = PathBuf::from("/x");
+        snap.restore(&mut current, &mut back, &mut fwd);
+        assert_eq!(current, PathBuf::from("/a/b"));
+        assert_eq!(back, vec![PathBuf::from("/"), PathBuf::from("/a")]);
+        assert_eq!(fwd, vec![PathBuf::from("/a/b/c")]);
     }
 }

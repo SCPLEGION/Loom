@@ -465,6 +465,64 @@ pub async fn delete_to_trash(paths: Vec<PathBuf>) -> Result<Vec<trash::TrashItem
     .expect("delete_to_trash task panicked")
 }
 
+/// Like [`delete_to_trash`] but trashes one path at a time and returns an
+/// explicit `(path, trash item)` mapping, so callers never have to match a
+/// trash item's `original_path()` against their own path (fragile when the
+/// parent is a symlink or was canonicalized). On failure, items already
+/// trashed by this call are put back (best effort).
+pub async fn delete_to_trash_mapped(
+    paths: Vec<PathBuf>,
+) -> Result<Vec<(PathBuf, trash::TrashItem)>, trash::Error> {
+    tokio::task::spawn_blocking(move || {
+        let mut out: Vec<(PathBuf, trash::TrashItem)> = Vec::new();
+        for path in paths {
+            let before: std::collections::HashSet<std::ffi::OsString> = trash::os_limited::list()
+                .map(|items| items.into_iter().map(|i| i.id).collect())
+                .unwrap_or_default();
+            if let Err(e) = trash::delete(&path) {
+                let done: Vec<trash::TrashItem> = out.drain(..).map(|(_, t)| t).collect();
+                let _ = trash::os_limited::restore_all(done);
+                return Err(e);
+            }
+            let mut fresh: Vec<trash::TrashItem> = trash::os_limited::list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|item| !before.contains(&item.id))
+                .collect();
+            let idx = fresh
+                .iter()
+                .position(|i| i.original_path() == path)
+                .or(if fresh.is_empty() { None } else { Some(0) });
+            if let Some(idx) = idx {
+                out.push((path, fresh.swap_remove(idx)));
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .expect("delete_to_trash_mapped task panicked")
+}
+
+/// Splits `trashed` (destination path -> the old file trashed to make room
+/// for it) into `(kept, to_restore)`: an old file is kept in the trash only
+/// if a completed transfer actually wrote its destination.
+pub fn partition_replaced<T>(
+    trashed: Vec<(PathBuf, T)>,
+    completed: &[(PathBuf, PathBuf)],
+) -> (Vec<T>, Vec<T>) {
+    let done: std::collections::HashSet<&PathBuf> = completed.iter().map(|(_, d)| d).collect();
+    let mut kept = Vec::new();
+    let mut restore = Vec::new();
+    for (dst, item) in trashed {
+        if done.contains(&dst) {
+            kept.push(item);
+        } else {
+            restore.push(item);
+        }
+    }
+    (kept, restore)
+}
+
 /// Undoes a `delete_to_trash` - moves the given trash items back to their
 /// original locations.
 pub async fn restore_from_trash(items: Vec<trash::TrashItem>) -> Result<(), trash::Error> {
@@ -819,9 +877,10 @@ pub async fn copy_paths_with_progress(
             }
             let existed = dst.symlink_metadata().is_ok();
             if let Err(e) = copy_recursive(&src, &dst, progress.as_deref()) {
-                // A cancelled folder copy leaves a half-built tree that we
-                // created (the destination did not exist beforehand).
-                if e.kind() == std::io::ErrorKind::Interrupted && !existed {
+                // Any failure (cancel, unreadable nested file, ...) leaves a
+                // half-built tree that we created when the destination did
+                // not exist beforehand: remove it.
+                if !existed {
                     remove_any(&dst);
                 }
                 return (done, Some(e));
@@ -870,6 +929,14 @@ pub async fn move_paths_with_progress(
             }
             done.push((src, dst));
         }
+        // Renames credit only a file count while running (no size walk);
+        // the whole batch finished, so settle the counters on the totals.
+        if let Some(p) = progress.as_deref() {
+            p.bytes_done
+                .store(p.bytes_total.load(Ordering::Relaxed), Ordering::Relaxed);
+            p.files_done
+                .store(p.files_total.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         (done, None)
     })
     .await
@@ -877,13 +944,13 @@ pub async fn move_paths_with_progress(
 }
 
 fn move_one(src: &Path, dst: &Path, progress: Option<&TransferProgress>) -> std::io::Result<()> {
-    // A rename is instant: credit the whole item to the progress counters.
-    let size = progress.map(|_| measure(&[(src.to_path_buf(), dst.to_path_buf())]));
     match rename_noreplace(src, dst) {
         Ok(()) => {
-            if let (Some(p), Some((files, bytes))) = (progress, size) {
-                p.files_done.fetch_add(files, Ordering::Relaxed);
-                p.bytes_done.fetch_add(bytes, Ordering::Relaxed);
+            // A rename is instant and must not pay for a size walk: count
+            // the item; the caller settles bytes/files on the pre-measured
+            // totals once the whole batch ends.
+            if let Some(p) = progress {
+                p.files_done.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
         }
@@ -1306,8 +1373,11 @@ mod tests {
         assert_eq!(progress.files_done.load(Ordering::Relaxed), files);
         assert_eq!(progress.fraction(), 1.0);
 
-        // Same-filesystem move: instant rename, still fully accounted.
+        // Same-filesystem move: instant rename, still fully accounted once
+        // the batch ends (settled on the pre-measured totals).
         let progress = TransferProgress::new();
+        progress.files_total.store(files, Ordering::Relaxed);
+        progress.bytes_total.store(bytes, Ordering::Relaxed);
         let pairs = vec![(d.join("B"), d.join("C"))];
         let (_, err) = move_paths_with_progress(pairs, Some(progress.clone())).await;
         assert!(err.is_none());
@@ -1421,5 +1491,59 @@ mod tests {
         let (_, err) = commit_staged(&staged, |_, _| Err(std::io::Error::other("nope")));
         let msg = err.unwrap().to_string();
         assert!(msg.contains(&temp.display().to_string()), "{msg}");
+    }
+
+    #[test]
+    fn move_one_rename_does_not_measure() {
+        let d = scratch_dir("move_nomeasure");
+        std::fs::create_dir_all(d.join("A")).unwrap();
+        std::fs::write(d.join("A/big.bin"), vec![1u8; 4096]).unwrap();
+        let progress = TransferProgress::default();
+        move_one(&d.join("A"), &d.join("B"), Some(&progress)).unwrap();
+        assert!(d.join("B/big.bin").exists());
+        // No size walk: bytes untouched, one item counted.
+        assert_eq!(progress.bytes_done.load(Ordering::Relaxed), 0);
+        assert_eq!(progress.files_done.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_copy_removes_partial_destination_tree() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch_dir("copy_partial_cleanup");
+        std::fs::create_dir_all(d.join("A/sub")).unwrap();
+        w(&d.join("A/sub/ok.txt"), "fine");
+        w(&d.join("A/sub/zz_locked.txt"), "secret");
+        std::fs::set_permissions(
+            d.join("A/sub/zz_locked.txt"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        // Root can read anything; the scenario can't be forced then.
+        if std::fs::read(d.join("A/sub/zz_locked.txt")).is_ok() {
+            eprintln!("skipping: permissions are not enforced for this user");
+            return;
+        }
+        let (done, err) = copy_paths_with_progress(vec![(d.join("A"), d.join("B"))], None).await;
+        assert!(done.is_empty());
+        assert!(err.is_some());
+        assert!(d.join("B").symlink_metadata().is_err(), "partial tree left");
+        // A pre-existing destination is never removed.
+        std::fs::set_permissions(
+            d.join("A/sub/zz_locked.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn partition_replaced_keeps_only_completed_destinations() {
+        let completed = vec![(PathBuf::from("/s/a"), PathBuf::from("/d/a"))];
+        let trashed = vec![
+            (PathBuf::from("/d/a"), "old-a"),
+            (PathBuf::from("/d/b"), "old-b"),
+        ];
+        let (kept, restore) = partition_replaced(trashed, &completed);
+        assert_eq!(kept, vec!["old-a"]);
+        assert_eq!(restore, vec!["old-b"]);
     }
 }
