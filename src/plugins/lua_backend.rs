@@ -25,7 +25,7 @@ const LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 /// Wall-clock budget for one entry into Lua from a hook, menu action, column
 /// provider or dialog/process callback. All Lua runs on the GTK main thread,
 /// so an unbounded plugin would freeze the whole UI.
-const CALL_BUDGET: Duration = Duration::from_millis(100);
+const CALL_BUDGET: Duration = Duration::from_millis(250);
 
 /// Larger budget for evaluating the plugin chunk and running `setup()`.
 const SETUP_BUDGET: Duration = Duration::from_millis(500);
@@ -47,7 +47,106 @@ impl Deadline {
     fn expired(&self) -> bool {
         self.0.get().is_some_and(|d| Instant::now() >= d)
     }
+
+    /// Runs a synchronous Rust-side API call without charging its wall-clock
+    /// time against the plugin's budget: whatever time `f` takes is added to
+    /// the armed deadline afterwards (no-op if nothing is armed).
+    fn paused<R>(&self, f: impl FnOnce() -> R) -> R {
+        let start = Instant::now();
+        let result = f();
+        if let Some(d) = self.0.get() {
+            self.0.set(Some(d + start.elapsed()));
+        }
+        result
+    }
 }
+
+/// Clears the deadline on every exit path of `load`.
+struct DeadlineGuard(Deadline);
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        self.0.0.set(None);
+    }
+}
+
+/// Prefix of the error raised by the watchdog; `pcall`/`coroutine.resume`
+/// wrappers re-raise errors carrying it so plugins cannot swallow it.
+const TIMEOUT_MESSAGE: &str = "loom: time limit exceeded";
+
+/// Longest `string.rep` result a plugin may build.
+const MAX_STRING_REP_BYTES: usize = 16 * 1024 * 1024;
+/// Longest subject a plugin may run a pattern match against.
+const MAX_PATTERN_SUBJECT_BYTES: usize = 1024 * 1024;
+/// Longest pattern a plugin may use.
+const MAX_PATTERN_BYTES: usize = 256;
+
+/// Lua source run once in the fresh sandbox, before any plugin code. It
+/// closes over the original library functions in locals that plugins cannot
+/// reach, and replaces the globals with guarded wrappers.
+const SANDBOX_GUARDS: &str = r#"
+local expired, marker, max_rep, max_subject, max_pattern = ...
+local pcall0, xpcall0 = pcall, xpcall
+local resume0 = coroutine.resume
+local str = string
+local find0, match0, gmatch0, gsub0, rep0 = str.find, str.match, str.gmatch, str.gsub, str.rep
+local type, tostring, tonumber, error = type, tostring, tonumber, error
+
+local function fatal(e)
+    if expired() then return true end
+    return type(e) == "string" and find0(e, marker, 1, true) ~= nil
+end
+
+local function check(ok, ...)
+    if not ok and fatal((...)) then error(marker, 0) end
+    return ok, ...
+end
+
+pcall = function(f, ...) return check(pcall0(f, ...)) end
+xpcall = function(f, h, ...) return check(xpcall0(f, h, ...)) end
+coroutine.resume = function(co, ...) return check(resume0(co, ...)) end
+
+local function as_str(v)
+    if type(v) == "number" then return tostring(v) end
+    return v
+end
+
+local function guard_pattern(s, p)
+    s, p = as_str(s), as_str(p)
+    if type(s) == "string" and type(p) == "string" then
+        if #p > max_pattern then error("pattern too long", 3) end
+        if #s > max_subject then error("subject too long for pattern matching", 3) end
+    end
+    return s, p
+end
+
+str.find = function(s, p, init, plain)
+    if plain then return find0(s, p, init, plain) end
+    s, p = guard_pattern(s, p)
+    return find0(s, p, init, plain)
+end
+str.match = function(s, p, init)
+    s, p = guard_pattern(s, p)
+    return match0(s, p, init)
+end
+str.gmatch = function(s, p, init)
+    s, p = guard_pattern(s, p)
+    return gmatch0(s, p, init)
+end
+str.gsub = function(s, p, repl, n)
+    s, p = guard_pattern(s, p)
+    return gsub0(s, p, repl, n)
+end
+str.rep = function(s, n, sep)
+    s = as_str(s)
+    local count = tonumber(n)
+    if type(s) == "string" and count and count > 0 then
+        local sl = type(sep) == "string" and #sep or 0
+        if (#s + sl) * count > max_rep then error("resulting string too large", 2) end
+    end
+    return rep0(s, n, sep)
+end
+"#;
 
 /// Creates a sandboxed interpreter: no `io`/`os`/`package`/`debug`, no way to
 /// load code from disk or strings, a memory cap and a wall-clock watchdog.
@@ -79,14 +178,22 @@ fn new_sandboxed_lua(deadline: &Deadline) -> mlua::Result<Lua> {
         HookTriggers::new().every_nth_instruction(HOOK_INSTRUCTION_INTERVAL),
         move |_, _| {
             if hook_deadline.expired() {
-                Err(mlua::Error::runtime(
-                    "plugin exceeded its execution time limit",
-                ))
+                Err(mlua::Error::runtime(TIMEOUT_MESSAGE))
             } else {
                 Ok(VmState::Continue)
             }
         },
     )?;
+
+    let expired_deadline = deadline.clone();
+    let expired_fn = lua.create_function(move |_, ()| Ok(expired_deadline.expired()))?;
+    lua.load(SANDBOX_GUARDS).call::<()>((
+        expired_fn,
+        TIMEOUT_MESSAGE,
+        MAX_STRING_REP_BYTES,
+        MAX_PATTERN_SUBJECT_BYTES,
+        MAX_PATTERN_BYTES,
+    ))?;
     Ok(lua)
 }
 
@@ -159,6 +266,7 @@ impl ScriptBackend for LuaBackend {
         };
 
         let deadline = Deadline::default();
+        let _deadline_guard = DeadlineGuard(deadline.clone());
         let lua = match new_sandboxed_lua(&deadline) {
             Ok(lua) => lua,
             Err(e) => {
@@ -239,7 +347,6 @@ impl ScriptBackend for LuaBackend {
             }
         }
 
-        deadline.0.set(None);
         info
     }
 }
@@ -258,10 +365,11 @@ fn install_api_table(lua: &Lua, api: &PluginApi, deadline: &Deadline) -> mlua::R
     let table = lua.create_table()?;
 
     let api_log = api.clone();
+    let d_log = deadline.clone();
     table.set(
         "log",
         lua.create_function(move |_, message: String| {
-            api_log.log(&message);
+            d_log.paused(|| api_log.log(&message));
             Ok(())
         })?,
     )?;
@@ -273,10 +381,11 @@ fn install_api_table(lua: &Lua, api: &PluginApi, deadline: &Deadline) -> mlua::R
     )?;
 
     let api_selected = api.clone();
+    let d_selected = deadline.clone();
     table.set(
         "selected_paths",
         lua.create_function(move |lua, ()| {
-            let paths = api_selected.selected_paths();
+            let paths = d_selected.paused(|| api_selected.selected_paths());
             let arr = lua.create_table()?;
             for (i, p) in paths.iter().enumerate() {
                 arr.set(i + 1, p.to_string_lossy().into_owned())?;
@@ -286,19 +395,21 @@ fn install_api_table(lua: &Lua, api: &PluginApi, deadline: &Deadline) -> mlua::R
     )?;
 
     let api_nav = api.clone();
+    let d_nav = deadline.clone();
     table.set(
         "navigate",
         lua.create_function(move |_, path: String| {
-            api_nav.navigate(std::path::PathBuf::from(path));
+            d_nav.paused(|| api_nav.navigate(std::path::PathBuf::from(path)));
             Ok(())
         })?,
     )?;
 
     let api_refresh = api.clone();
+    let d_refresh = deadline.clone();
     table.set(
         "refresh",
         lua.create_function(move |_, ()| {
-            api_refresh.refresh();
+            d_refresh.paused(|| api_refresh.refresh());
             Ok(())
         })?,
     )?;
@@ -420,22 +531,25 @@ fn install_api_table(lua: &Lua, api: &PluginApi, deadline: &Deadline) -> mlua::R
             move |_, (heading, body, callback): (String, String, mlua::Function)| {
                 let api_err = api_confirm.clone();
                 let deadline = deadline_confirm.clone();
-                api_confirm.confirm(
-                    heading,
-                    body,
-                    Box::new(move || {
-                        deadline.arm(CALL_BUDGET);
-                        if let Err(e) = callback.call::<()>(()) {
-                            let msg = e.to_string();
-                            tracing::warn!(
-                                "plugin '{}' confirm callback errored: {}",
-                                api_err.plugin_id(),
-                                msg
-                            );
-                            api_err.record_error(msg);
-                        }
-                    }),
-                );
+                let d_call = deadline.clone();
+                d_call.paused(|| {
+                    api_confirm.confirm(
+                        heading,
+                        body,
+                        Box::new(move || {
+                            deadline.arm(CALL_BUDGET);
+                            if let Err(e) = callback.call::<()>(()) {
+                                let msg = e.to_string();
+                                tracing::warn!(
+                                    "plugin '{}' confirm callback errored: {}",
+                                    api_err.plugin_id(),
+                                    msg
+                                );
+                                api_err.record_error(msg);
+                            }
+                        }),
+                    )
+                });
                 Ok(())
             },
         )?,
@@ -451,22 +565,25 @@ fn install_api_table(lua: &Lua, api: &PluginApi, deadline: &Deadline) -> mlua::R
             move |_, (heading, initial, callback): (String, String, mlua::Function)| {
                 let api_err = api_prompt.clone();
                 let deadline = deadline_prompt.clone();
-                api_prompt.prompt(
-                    heading,
-                    initial,
-                    Box::new(move |text: String| {
-                        deadline.arm(CALL_BUDGET);
-                        if let Err(e) = callback.call::<()>(text) {
-                            let msg = e.to_string();
-                            tracing::warn!(
-                                "plugin '{}' prompt callback errored: {}",
-                                api_err.plugin_id(),
-                                msg
-                            );
-                            api_err.record_error(msg);
-                        }
-                    }),
-                );
+                let d_call = deadline.clone();
+                d_call.paused(|| {
+                    api_prompt.prompt(
+                        heading,
+                        initial,
+                        Box::new(move |text: String| {
+                            deadline.arm(CALL_BUDGET);
+                            if let Err(e) = callback.call::<()>(text) {
+                                let msg = e.to_string();
+                                tracing::warn!(
+                                    "plugin '{}' prompt callback errored: {}",
+                                    api_err.plugin_id(),
+                                    msg
+                                );
+                                api_err.record_error(msg);
+                            }
+                        }),
+                    )
+                });
                 Ok(())
             },
         )?,
@@ -477,24 +594,30 @@ fn install_api_table(lua: &Lua, api: &PluginApi, deadline: &Deadline) -> mlua::R
     // rather than raising, since plugin authors typically want to check
     // existence/size without wrapping every call in `pcall`.
     let api_read = api.clone();
+    let d_read = deadline.clone();
     table.set(
         "read_file",
         lua.create_function(move |_, path: String| {
-            Ok(match api_read.read_file(std::path::Path::new(&path)) {
-                Ok(contents) => (Some(contents), None::<String>),
-                Err(e) => (None::<String>, Some(e)),
-            })
+            Ok(
+                match d_read.paused(|| api_read.read_file(std::path::Path::new(&path))) {
+                    Ok(contents) => (Some(contents), None::<String>),
+                    Err(e) => (None::<String>, Some(e)),
+                },
+            )
         })?,
     )?;
 
     // `api.write_file(path, contents) -> true | nil, err` - same
     // nil-on-failure idiom as `read_file`.
     let api_write = api.clone();
+    let d_write = deadline.clone();
     table.set(
         "write_file",
         lua.create_function(move |_, (path, contents): (String, String)| {
             Ok(
-                match api_write.write_file(std::path::Path::new(&path), &contents) {
+                match d_write
+                    .paused(|| api_write.write_file(std::path::Path::new(&path), &contents))
+                {
                     Ok(()) => (Some(true), None::<String>),
                     Err(e) => (None::<bool>, Some(e)),
                 },
@@ -523,23 +646,26 @@ fn install_api_table(lua: &Lua, api: &PluginApi, deadline: &Deadline) -> mlua::R
                 // instead, the same way `api.on`'s unknown-event-name case
                 // is - it happens synchronously, before anything is spawned
                 // or `fn` is ever invoked.
-                api_spawn
-                    .spawn_command(
-                        program,
-                        args,
-                        Box::new(move |code, stdout, stderr| {
-                            deadline.arm(CALL_BUDGET);
-                            if let Err(e) = callback.call::<()>((code, stdout, stderr)) {
-                                let msg = e.to_string();
-                                tracing::warn!(
-                                    "plugin '{}' spawn callback errored: {}",
-                                    api_err.plugin_id(),
-                                    msg
-                                );
-                                api_err.record_error(msg);
-                            }
-                        }),
-                    )
+                let d_call = deadline.clone();
+                d_call
+                    .paused(|| {
+                        api_spawn.spawn_command(
+                            program,
+                            args,
+                            Box::new(move |code, stdout, stderr| {
+                                deadline.arm(CALL_BUDGET);
+                                if let Err(e) = callback.call::<()>((code, stdout, stderr)) {
+                                    let msg = e.to_string();
+                                    tracing::warn!(
+                                        "plugin '{}' spawn callback errored: {}",
+                                        api_err.plugin_id(),
+                                        msg
+                                    );
+                                    api_err.record_error(msg);
+                                }
+                            }),
+                        )
+                    })
                     .map_err(mlua::Error::RuntimeError)?;
                 Ok(())
             },
@@ -1415,6 +1541,89 @@ mod tests {
                 assert!(info.last_error.unwrap().contains("time limit"));
                 assert!(info.auto_disabled);
             },
+        );
+    }
+
+    #[test]
+    fn pcall_cannot_swallow_the_time_limit() {
+        with_loaded_plugin(
+            "pcall_spin",
+            "return { setup = function() while true do pcall(function() while true do end end) end end }",
+            |_, info| {
+                let err = info.load_error.expect("setup must time out");
+                assert!(err.contains("time limit"), "{err}");
+            },
+        );
+    }
+
+    #[test]
+    fn xpcall_and_resume_cannot_swallow_the_time_limit() {
+        with_loaded_plugin(
+            "resume_spin",
+            r#"return { setup = function()
+                while true do
+                    local co = coroutine.create(function() while true do end end)
+                    coroutine.resume(co)
+                    xpcall(function() while true do end end, function(e) return e end)
+                end
+            end }"#,
+            |_, info| {
+                let err = info.load_error.expect("setup must time out");
+                assert!(err.contains("time limit"), "{err}");
+            },
+        );
+    }
+
+    #[test]
+    fn coroutine_wrap_cannot_swallow_the_time_limit() {
+        with_loaded_plugin(
+            "wrap_spin",
+            r#"return { setup = function()
+                while true do
+                    pcall(coroutine.wrap(function() while true do end end))
+                end
+            end }"#,
+            |_, info| {
+                let err = info.load_error.expect("setup must time out");
+                assert!(err.contains("time limit"), "{err}");
+            },
+        );
+    }
+
+    #[test]
+    fn pcall_still_catches_ordinary_errors() {
+        with_loaded_plugin(
+            "pcall_ok",
+            r#"return { setup = function()
+                local ok, e = pcall(error, "boom")
+                if ok or e ~= "boom" then error("pcall broken") end
+                local co = coroutine.create(function() error("x") end)
+                if coroutine.resume(co) then error("resume broken") end
+            end }"#,
+            |_, info| assert!(info.load_error.is_none(), "{:?}", info.load_error),
+        );
+    }
+
+    #[test]
+    fn string_rep_and_pattern_calls_are_bounded() {
+        with_loaded_plugin(
+            "string_limits",
+            r#"return { setup = function()
+                local ok = pcall(string.rep, "x", 20 * 1024 * 1024)
+                if ok then error("rep not limited") end
+                if pcall(function() return ("x"):rep(1 << 40) end) then error("method rep not limited") end
+                if not pcall(string.rep, "x", 1024) then error("small rep rejected") end
+                local big = string.rep("x", 2 * 1024 * 1024)
+                if pcall(string.find, big, "x*y") then error("find not limited") end
+                if pcall(string.match, big, "x") then error("match not limited") end
+                if pcall(string.gsub, big, "x", "y") then error("gsub not limited") end
+                if pcall(string.gmatch, big, "x") then error("gmatch not limited") end
+                if pcall(string.find, "abc", string.rep("a", 300)) then error("long pattern accepted") end
+                if not pcall(string.find, big, "xx", 1, true) then error("plain find rejected") end
+                if string.find("hello world", "o w") ~= 5 then error("find broken") end
+                if ("abc"):gsub("b", "X") ~= "aXc" then error("gsub broken") end
+            end }"#,
+            |_, info| assert!(info.load_error.is_none(), "{:?}", info.load_error),
         );
     }
 
