@@ -296,6 +296,7 @@ thread_local! {
 }
 
 type DirChangedCallback = Rc<dyn Fn(&Path)>;
+type DirSelectedCallback = Rc<dyn Fn(bool)>;
 
 struct AppStateInner {
     current_dir: RefCell<PathBuf>,
@@ -410,6 +411,13 @@ struct AppStateInner {
     // the tab title/tooltip current. Holds only weak references on the
     // window side, so no cycle through the tab page's qdata.
     on_dir_changed: RefCell<Option<DirChangedCallback>>,
+    // True while the *current folder itself* is the selection (set by a
+    // click on empty space); only meaningful while the real selection is
+    // empty. Cleared by any non-empty selection, navigation, Escape.
+    dir_selected: std::cell::Cell<bool>,
+    // Called whenever `dir_selected` flips, so the window can restyle the
+    // path bar and re-sync selection-dependent actions.
+    on_dir_selected_changed: RefCell<Option<DirSelectedCallback>>,
     // Set once by `ui::window::build_window` right after construction
     // (mirrors `window`). `None` until then, and permanently `None` if the
     // plugins directory can't be resolved - every call site treats absence
@@ -562,6 +570,8 @@ impl AppState {
             config_index_generation: std::cell::Cell::new(0),
             pending_select: RefCell::new(None),
             on_dir_changed: RefCell::new(None),
+            dir_selected: std::cell::Cell::new(false),
+            on_dir_selected_changed: RefCell::new(None),
             plugin_manager: RefCell::new(None),
             pending_plugin_events: RefCell::new(Vec::new()),
             undo_stack: crate::core::undo::UndoStack::new(),
@@ -812,6 +822,8 @@ impl AppState {
         *self.0.watched_dir.borrow_mut() = None;
         *self.0.action_group.borrow_mut() = None;
         *self.0.on_dir_changed.borrow_mut() = None;
+        *self.0.on_dir_selected_changed.borrow_mut() = None;
+        self.0.dir_selected.set(false);
         self.0.reload_pending.set(false);
         *self.0.in_flight_dir.borrow_mut() = None;
         // Invalidate any in-flight scan continuation.
@@ -880,6 +892,46 @@ impl AppState {
     /// Registers the callback `reload()` invokes when the directory changes.
     pub fn set_on_dir_changed(&self, f: impl Fn(&std::path::Path) + 'static) {
         *self.0.on_dir_changed.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Registers the callback invoked when "current folder is selected"
+    /// flips (a separate slot from `set_on_dir_changed`).
+    pub fn set_on_dir_selected_changed(&self, f: impl Fn(bool) + 'static) {
+        *self.0.on_dir_selected_changed.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub fn is_dir_selected(&self) -> bool {
+        self.0.dir_selected.get()
+    }
+
+    /// Marks the current folder as (not) the selection. No-op if unchanged.
+    pub fn set_dir_selected(&self, on: bool) {
+        if self.0.dir_selected.replace(on) == on {
+            return;
+        }
+        self.update_status();
+        // Cloned out so a callback re-entering `AppState` can't hit a held
+        // `RefCell` borrow.
+        let callback = self.0.on_dir_selected_changed.borrow().clone();
+        if let Some(callback) = callback {
+            callback(on);
+        }
+    }
+
+    /// Empty-space click: drops the item selection and selects the folder.
+    pub fn select_current_dir(&self) {
+        self.0.selection_model.unselect_all();
+        self.set_dir_selected(true);
+    }
+
+    /// Context-click on an item: makes it the only selection unless it is
+    /// already selected (then the selection is kept).
+    pub fn select_for_context_menu(&self, position: u32) {
+        let model = &self.0.selection_model;
+        if !model.is_selected(position) {
+            model.select_item(position, true);
+        }
+        self.set_dir_selected(false);
     }
 
     /// Shows a toast with a "Show" button that navigates to `path`'s parent
@@ -1496,6 +1548,22 @@ impl AppState {
         let model = &self.0.selection_model;
         let total = model.n_items();
         let selection = model.selection();
+        if selection.is_empty() && self.0.dir_selected.get() {
+            let dir = self.0.current_dir.borrow().clone();
+            let free = self
+                .0
+                .free_space
+                .borrow()
+                .as_ref()
+                .filter(|(d, _)| *d == dir)
+                .map(|(_, bytes)| *bytes);
+            self.0
+                .status_label
+                .set_label(&crate::core::fs_model::dir_selected_status(
+                    &dir, total, free,
+                ));
+            return;
+        }
         let (mut dirs, mut files, mut total_size) = (0u32, 0u32, 0u64);
         for i in 0..selection.size() {
             let pos = selection.nth(i as u32);
@@ -1556,7 +1624,18 @@ impl AppState {
         });
     }
 
+    /// What selection-based actions act on: the real selection, or the
+    /// current folder when it was selected by clicking empty space.
     pub fn selected_paths(&self) -> Vec<PathBuf> {
+        crate::core::fs_model::effective_selection(
+            self.selected_items(),
+            self.0.dir_selected.get(),
+            &self.0.current_dir.borrow(),
+        )
+    }
+
+    /// The raw item selection only - never the current-folder fallback.
+    pub fn selected_items(&self) -> Vec<PathBuf> {
         let bitset = self.0.selection_model.selection();
         let mut paths = Vec::new();
         for i in 0..bitset.size() {
@@ -1633,7 +1712,7 @@ impl AppState {
     /// With exactly one item selected, selects every visible item of the
     /// same kind: same lowercase extension, or all folders for a folder.
     pub fn select_same_type(&self) {
-        let paths = self.selected_paths();
+        let paths = self.selected_items();
         if paths.len() != 1 {
             return;
         }
@@ -2364,7 +2443,14 @@ impl AppState {
         if sources.is_empty() {
             return;
         }
-        let dir = self.current_dir();
+        let mut dir = self.current_dir();
+        // Compressing the current folder itself: put the archive beside it,
+        // not inside the tree being archived.
+        if sources.contains(&dir)
+            && let Some(parent) = dir.parent()
+        {
+            dir = parent.to_path_buf();
+        }
         let extension = format.extension();
         let mut dest = dir.join(format!("Archive{extension}"));
         let mut n = 2;
@@ -2522,8 +2608,12 @@ impl AppState {
                 let state = state.clone();
                 glib::MainContext::default().spawn_local(async move {
                     if let Ok(result) = receiver.recv().await {
+                        let mut renamed_current = None;
                         match result {
                             Ok(new_path) => {
+                                if event_from == state.current_dir() {
+                                    renamed_current = Some(new_path.clone());
+                                }
                                 state.queue_plugin_event(
                                     crate::plugins::EventKind::FileRenamed,
                                     crate::plugins::EventPayload::Renamed {
@@ -2542,7 +2632,11 @@ impl AppState {
                                 eprintln!("rename failed: {err}");
                             }
                         }
-                        state.reload();
+                        // The folder being viewed was renamed: follow it.
+                        match renamed_current {
+                            Some(new_path) => state.navigate_to(new_path),
+                            None => state.reload(),
+                        }
                     }
                 });
             },
@@ -3153,7 +3247,7 @@ impl AppState {
             return;
         };
         let selected: std::collections::HashSet<PathBuf> =
-            self.selected_paths().into_iter().collect();
+            self.selected_items().into_iter().collect();
         self.populate_store(&dir, all, Some(selected));
         self.update_status();
     }
@@ -3316,6 +3410,7 @@ impl AppState {
                 self.0.address_entry.set_text(&dir_text);
             }
             *self.0.address_bar_dir.borrow_mut() = Some(dir.clone());
+            self.set_dir_selected(false);
             // Cloned out so a callback that re-enters `AppState` can't hit
             // a held `RefCell` borrow.
             let callback = self.0.on_dir_changed.borrow().clone();
@@ -3387,6 +3482,17 @@ impl AppState {
                 Err(err) => {
                     tracing::warn!("Failed to scan {:?}: {}", dir, err);
                     *state.0.last_scan_error.borrow_mut() = Some(err.kind());
+                    // The folder on screen vanished (trashed, deleted, moved
+                    // away): fall back to the nearest ancestor that exists.
+                    if !is_new_dir
+                        && err.kind() == std::io::ErrorKind::NotFound
+                        && state.current_dir() == dir
+                        && let Some(ancestor) =
+                            crate::core::fs_model::nearest_existing_ancestor(&dir)
+                    {
+                        state.navigate_to(ancestor);
+                        return;
+                    }
                     if is_new_dir {
                         state.show_toast(&format!("Couldn't open {}: {err}", dir.display()));
                         state.roll_back_failed_navigation(&dir);
@@ -3433,7 +3539,7 @@ impl AppState {
                 // selected.
                 let selection_to_restore: Option<std::collections::HashSet<PathBuf>> =
                     if !is_new_dir {
-                        Some(state.selected_paths().into_iter().collect())
+                        Some(state.selected_items().into_iter().collect())
                     } else {
                         None
                     };

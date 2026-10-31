@@ -776,7 +776,7 @@ impl PluginApi {
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
-        self.state.selected_paths()
+        self.state.selected_items()
     }
 
     pub fn navigate(&self, path: PathBuf) {
