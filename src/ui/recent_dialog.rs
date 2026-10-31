@@ -75,6 +75,7 @@ fn refresh_recent(
     for (item, path) in items {
         let row = adw::ActionRow::builder()
             .title(item.display_name().to_string())
+            .use_markup(false)
             .subtitle(format!(
                 "{}  \u{2022}  {}",
                 path.display(),
@@ -208,8 +209,8 @@ pub fn show_recent(parent: Option<&gtk::Window>, state: AppState) {
     let header_bar_for_clear = header_bar.clone();
     let state_for_clear = state.clone();
     let window_for_clear = window.clone();
-    let window_for_confirm = state.window();
-    clear_all_button.connect_clicked(move |_| {
+    clear_all_button.connect_clicked(move |button| {
+        let window_for_confirm = button.root().and_downcast::<gtk::Window>();
         let list_box = list_box_for_clear.clone();
         let empty_label = empty_label_for_clear.clone();
         let header_bar = header_bar_for_clear.clone();

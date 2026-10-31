@@ -609,7 +609,24 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
         let apparent_toggle = apparent_toggle.clone();
         let active_scan = active_scan.clone();
         let error_status = error_status.clone();
+        let rescan_button = rescan_button.clone();
+        let scan_generation = Rc::new(std::cell::Cell::new(0u64));
         Rc::new(move || {
+            // Cancel the previous scan and stop its timer before starting a
+            // new one; its result handler is invalidated by the generation.
+            if let Some((old_progress, old_tick)) = active_scan.borrow_mut().take() {
+                old_progress.cancel();
+                if let Some(id) = old_tick.borrow_mut().take() {
+                    id.remove();
+                }
+            }
+            let my_generation = scan_generation.get().wrapping_add(1);
+            scan_generation.set(my_generation);
+            let scan_generation = scan_generation.clone();
+            rescan_button.set_sensitive(false);
+            apparent_toggle.set_sensitive(false);
+            let rescan_button_for_result = rescan_button.clone();
+            let apparent_toggle_for_result = apparent_toggle.clone();
             stack.set_visible_child_name("scanning");
             let options = ScanOptions {
                 size_mode: if apparent_toggle.is_active() {
@@ -684,6 +701,12 @@ pub fn show_disk_usage(parent: Option<&gtk::Window>, state: AppState) {
                     id.remove();
                 }
                 cancel_button_for_result.disconnect(cancel_handler);
+                if scan_generation.get() != my_generation {
+                    // Superseded by a newer scan, which owns the UI now.
+                    return;
+                }
+                rescan_button_for_result.set_sensitive(true);
+                apparent_toggle_for_result.set_sensitive(true);
                 match outcome {
                     Ok(Ok(tree)) => {
                         let root_index = tree.root;

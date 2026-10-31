@@ -155,6 +155,14 @@ pub fn build_window(
                 stack.remove(0);
             }
         }
+        // SAFETY: same qdata contract as above. Tear the tab's state down
+        // first so its watcher, action group and callbacks stop keeping it
+        // alive once the page is gone.
+        unsafe {
+            if let Some(ptr) = page.data::<crate::core::app_state::AppState>("app-state") {
+                ptr.as_ref().teardown();
+            }
+        }
         view.close_page_finish(page, true);
         glib::Propagation::Stop
     });
@@ -694,6 +702,7 @@ fn build_tab(
 
     let state_selection = state.clone();
     let preview_controller_selection = preview_controller.clone();
+    let preview_widget_selection = preview_widget.clone();
     let action_group_selection = action_group.clone();
     selection_model.connect_selection_changed(move |_, _, _| {
         state_selection.update_status();
@@ -716,7 +725,10 @@ fn build_tab(
         {
             action.set_enabled(single.is_some());
         }
-        preview_controller_selection.show(single);
+        // Hidden pane: skip the work; toggling it on refreshes it.
+        if preview_widget_selection.is_visible() {
+            preview_controller_selection.show(single);
+        }
     });
 
     let state_activate = state.clone();

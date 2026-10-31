@@ -333,7 +333,7 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
     // invocation after the first.
     macro_rules! connect_volume_refresh {
         ($signal:ident) => {{
-            let state_for_refresh = state.clone();
+            let state_for_refresh = state.downgrade();
             let drives_heading = drives_heading.downgrade();
             let drives_list_box = drives_list_box.downgrade();
             let drive_paths = drive_paths.clone();
@@ -347,6 +347,9 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
                     return;
                 };
                 let Some(network_list_box) = network_list_box.upgrade() else {
+                    return;
+                };
+                let Some(state_for_refresh) = state_for_refresh.upgrade() else {
                     return;
                 };
                 populate_drives(

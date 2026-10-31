@@ -168,7 +168,7 @@ impl IndexDb {
         let conn = self.conn.borrow();
         let mut stmt = match conn.prepare_cached(
             "SELECT path, content FROM config_content \
-             WHERE content_lower LIKE '%' || ?1 || '%' LIMIT ?2",
+             WHERE instr(content_lower, ?1) > 0 LIMIT ?2",
         ) {
             Ok(stmt) => stmt,
             Err(e) => {
@@ -232,5 +232,34 @@ impl IndexDb {
         }
 
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_wildcards_in_the_query_are_literal() {
+        let path =
+            std::env::temp_dir().join(format!("loom_index_db_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = IndexDb::open_at(&path).unwrap();
+        db.insert_chunk(&[
+            ConfigFileEntry {
+                path: PathBuf::from("/a"),
+                content: "value 1000".to_string(),
+            },
+            ConfigFileEntry {
+                path: PathBuf::from("/b"),
+                content: "value 100% done".to_string(),
+            },
+        ])
+        .unwrap();
+        let hits = db.search_content("100%", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, PathBuf::from("/b"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

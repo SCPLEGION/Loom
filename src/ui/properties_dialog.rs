@@ -366,7 +366,8 @@ fn build_permissions_editor(path: std::path::PathBuf, mode: u32, is_dir: bool) -
         let status_label = status_label.clone();
         let recursive_check = recursive_check.clone();
         apply_button.connect_clicked(move |_| {
-            let mut new_mode = 0u32;
+            // Keep setuid/setgid/sticky, which the checkboxes don't expose.
+            let mut new_mode = mode & 0o7000;
             for (row, row_checks) in checkboxes.iter().enumerate() {
                 for (col, check) in row_checks.iter().enumerate() {
                     if check.is_active() {
