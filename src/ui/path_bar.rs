@@ -133,11 +133,11 @@ impl PathBar {
 
         let for_focus = this.clone();
         let focus = gtk::EventControllerFocus::new();
-        focus.connect_leave(move |_| for_focus.stop_edit());
+        focus.connect_leave(move |_| for_focus.leave_edit(true));
         entry.add_controller(focus);
 
         let for_activate = this.clone();
-        entry.connect_activate(move |_| for_activate.stop_edit());
+        entry.connect_activate(move |_| for_activate.leave_edit(false));
 
         this
     }
@@ -166,11 +166,24 @@ impl PathBar {
         self.entry.select_region(0, -1);
     }
 
-    pub fn stop_edit(&self) {
+    /// `discard`: reset the entry to the real directory. Activation passes
+    /// `false` because the entry's own activate handler still has to read
+    /// the typed text.
+    fn leave_edit(&self, discard: bool) {
         if !self.is_editing() {
             return;
         }
         self.stack.set_visible_child_name("bar");
+        // Leaving without activation abandons whatever was typed: show the
+        // real directory again. Only touched when it differs, so the
+        // entry's changed handler can't be re-triggered needlessly.
+        let current = self.current_dir.borrow().clone();
+        if discard && let Some(current) = current {
+            let text = current().display().to_string();
+            if self.entry.text() != text {
+                self.entry.set_text(&text);
+            }
+        }
         self.refresh();
     }
 

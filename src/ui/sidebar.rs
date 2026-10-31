@@ -348,6 +348,8 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
     // in one invocation would leak into the next (rebinding `drives_heading`
     // to a `WeakRef` for the rest of the function), breaking every
     // invocation after the first.
+    let volume_handlers: std::rc::Rc<std::cell::RefCell<Vec<glib::SignalHandlerId>>> =
+        Default::default();
     macro_rules! connect_volume_refresh {
         ($signal:ident) => {{
             let state_for_refresh = state.downgrade();
@@ -356,7 +358,7 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
             let drive_paths = drive_paths.clone();
             let network_list_box = network_list_box.downgrade();
             let network_paths = network_paths.clone();
-            volume_monitor.$signal(move |_, _| {
+            let id = volume_monitor.$signal(move |_, _| {
                 let Some(drives_heading) = drives_heading.upgrade() else {
                     return;
                 };
@@ -377,6 +379,7 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
                 );
                 populate_network(&network_list_box, &network_paths);
             });
+            volume_handlers.borrow_mut().push(id);
         }};
     }
     connect_volume_refresh!(connect_mount_added);
@@ -384,6 +387,18 @@ pub fn build_sidebar(state: AppState) -> gtk::ScrolledWindow {
     connect_volume_refresh!(connect_mount_changed);
     connect_volume_refresh!(connect_volume_added);
     connect_volume_refresh!(connect_volume_removed);
+
+    // The monitor is a process-wide singleton: when the sidebar goes away
+    // (tab closed) its handlers must not stay connected to it.
+    {
+        let monitor = volume_monitor.clone();
+        let handlers = volume_handlers.clone();
+        container.connect_destroy(move |_| {
+            for id in handlers.borrow_mut().drain(..) {
+                monitor.disconnect(id);
+            }
+        });
+    }
 
     // Keep the monitor itself alive for as long as this sidebar's container
     // does - a local `VolumeMonitor` value has no other owner once this
