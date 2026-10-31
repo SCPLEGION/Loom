@@ -119,6 +119,7 @@ impl PluginManager {
                     enabled: false,
                     load_error: None,
                     last_error: None,
+                    auto_disabled: false,
                 });
                 continue;
             }
