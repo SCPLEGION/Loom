@@ -5,27 +5,13 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use crate::core::config::ConfigStore;
-use crate::core::theme::CustomTheme;
-
-/// Parses a `"#rrggbb"` (or `"rrggbb"`) hex color string into 8-bit RGB
-/// components, returning `None` (rather than panicking) on any malformed
-/// input.
-fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
-    let hex = hex.strip_prefix('#').unwrap_or(hex);
-    if hex.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some((r, g, b))
-}
+use crate::core::theme::{CustomTheme, ThemeScheme, parse_hex_color};
 
 /// Sets `button`'s color from a hex string, silently doing nothing on
 /// malformed input - used both to prefill from an existing theme and to
-/// apply a "Start from preset" quick-fill.
-fn set_hex(button: &gtk::ColorDialogButton, hex: &str) {
-    if let Some((r, g, b)) = parse_hex(hex) {
+/// apply a "Fill from ..." quick-fill.
+pub fn set_hex(button: &gtk::ColorDialogButton, hex: &str) {
+    if let Some((r, g, b)) = parse_hex_color(hex) {
         button.set_rgba(&gtk::gdk::RGBA::new(
             r as f32 / 255.0,
             g as f32 / 255.0,
@@ -35,7 +21,7 @@ fn set_hex(button: &gtk::ColorDialogButton, hex: &str) {
     }
 }
 
-fn read_hex(button: &gtk::ColorDialogButton) -> String {
+pub fn read_hex(button: &gtk::ColorDialogButton) -> String {
     let rgba = button.rgba();
     format!(
         "#{:02x}{:02x}{:02x}",
@@ -61,72 +47,205 @@ fn labeled_row(label: &str, widget: &impl IsA<gtk::Widget>) -> gtk::Box {
     row
 }
 
-/// Opens a small `adw::Window` form to create (`existing: None`) or edit
-/// (`existing: Some(theme)`) a single `CustomTheme`. On Save, the theme is
-/// written into `config` (allocating a fresh id via
-/// `config.next_custom_theme_id` when creating), selected as the active
-/// theme and applied live via `ui::theme::apply_theme`, the window closes,
-/// and `on_save` runs so the caller (`settings_dialog.rs`) can refresh its
-/// own theme list/dropdown. When editing, a Delete button removes the theme
-/// (after a confirm dialog) and clears `Settings.theme` if it was selected.
+/// All the editor's input widgets, so reading/filling/observing them is one
+/// method call instead of nine clones per closure.
+#[derive(Clone)]
+struct Form {
+    name: gtk::Entry,
+    bg: gtk::ColorDialogButton,
+    bg_alt: gtk::ColorDialogButton,
+    surface: gtk::ColorDialogButton,
+    border: gtk::ColorDialogButton,
+    fg: gtk::ColorDialogButton,
+    fg_muted: gtk::ColorDialogButton,
+    accent: gtk::ColorDialogButton,
+    warning: gtk::ColorDialogButton,
+    destructive: gtk::ColorDialogButton,
+    radius: adw::SpinRow,
+    monospace: gtk::Switch,
+    scheme: adw::ComboRow,
+}
+
+impl Form {
+    fn new() -> Self {
+        let button = || gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
+        let radius = adw::SpinRow::with_range(0.0, 20.0, 1.0);
+        radius.set_title("Corner radius");
+        let scheme = adw::ComboRow::builder()
+            .title("Light / dark")
+            .subtitle("Auto picks from the background color")
+            .model(&gtk::StringList::new(&["Auto", "Light", "Dark"]))
+            .build();
+        Form {
+            name: gtk::Entry::builder().placeholder_text("Theme name").build(),
+            bg: button(),
+            bg_alt: button(),
+            surface: button(),
+            border: button(),
+            fg: button(),
+            fg_muted: button(),
+            accent: button(),
+            warning: button(),
+            destructive: button(),
+            radius,
+            monospace: gtk::Switch::builder().active(false).build(),
+            scheme,
+        }
+    }
+
+    /// Fills colors, radius, monospace and scheme (not the name).
+    fn fill(&self, t: &CustomTheme) {
+        set_hex(&self.bg, &t.bg);
+        set_hex(&self.bg_alt, &t.bg_alt);
+        set_hex(&self.surface, &t.surface);
+        set_hex(&self.border, &t.border);
+        set_hex(&self.fg, &t.fg);
+        set_hex(&self.fg_muted, &t.fg_muted);
+        set_hex(&self.accent, &t.accent);
+        set_hex(&self.warning, &t.warning);
+        set_hex(&self.destructive, &t.destructive);
+        self.radius.set_value(t.corner_radius as f64);
+        self.monospace.set_active(t.monospace);
+        self.scheme.set_selected(match t.scheme {
+            ThemeScheme::Auto => 0,
+            ThemeScheme::Light => 1,
+            ThemeScheme::Dark => 2,
+        });
+    }
+
+    fn read(&self, id: u64) -> CustomTheme {
+        let name = self.name.text().to_string();
+        CustomTheme {
+            id,
+            name: if name.trim().is_empty() {
+                "Custom Theme".to_string()
+            } else {
+                name
+            },
+            bg: read_hex(&self.bg),
+            bg_alt: read_hex(&self.bg_alt),
+            surface: read_hex(&self.surface),
+            border: read_hex(&self.border),
+            fg: read_hex(&self.fg),
+            fg_muted: read_hex(&self.fg_muted),
+            accent: read_hex(&self.accent),
+            warning: read_hex(&self.warning),
+            destructive: read_hex(&self.destructive),
+            corner_radius: self.radius.value() as u8,
+            monospace: self.monospace.is_active(),
+            scheme: match self.scheme.selected() {
+                1 => ThemeScheme::Light,
+                2 => ThemeScheme::Dark,
+                _ => ThemeScheme::Auto,
+            },
+        }
+    }
+
+    /// Calls `f` whenever any visual field changes (drives the live preview).
+    fn connect_changed(&self, f: Rc<dyn Fn()>) {
+        for button in [
+            &self.bg,
+            &self.bg_alt,
+            &self.surface,
+            &self.border,
+            &self.fg,
+            &self.fg_muted,
+            &self.accent,
+            &self.warning,
+            &self.destructive,
+        ] {
+            let f = f.clone();
+            button.connect_rgba_notify(move |_| f());
+        }
+        let f1 = f.clone();
+        self.radius.connect_value_notify(move |_| f1());
+        let f2 = f.clone();
+        self.monospace.connect_active_notify(move |_| f2());
+        self.scheme.connect_selected_notify(move |_| f());
+    }
+}
+
+/// Asks for confirmation, then deletes custom theme `id`: removes it from
+/// the config, clears every `Settings` reference to it (single, light and
+/// dark slots), re-applies the active theme and finally runs `on_done`.
+/// Shared by the editor's Delete button and the Settings trash button.
+pub fn confirm_delete_theme(
+    parent: Option<&gtk::Window>,
+    config: Rc<ConfigStore>,
+    id: u64,
+    name: &str,
+    on_done: impl Fn() + 'static,
+) {
+    let key = format!("custom:{id}");
+    crate::ui::dialogs::confirm(
+        parent,
+        "Delete Theme?",
+        &format!("This permanently deletes \"{name}\". This action cannot be undone."),
+        "Delete",
+        true,
+        move || {
+            config.update(|c| {
+                c.custom_themes.retain(|t| t.id != id);
+                for slot in [
+                    &mut c.settings.theme,
+                    &mut c.settings.theme_light,
+                    &mut c.settings.theme_dark,
+                ] {
+                    if slot.as_deref() == Some(key.as_str()) {
+                        *slot = None;
+                    }
+                }
+            });
+            crate::ui::theme::apply_config(&config.snapshot());
+            on_done();
+        },
+    );
+}
+
+/// Opens the editor to create (`existing: None`) or edit
+/// (`existing: Some(theme)`) a single `CustomTheme`. See [`edit_theme_from`].
 pub fn edit_theme(
     parent: Option<&gtk::Window>,
     config: Rc<ConfigStore>,
     existing: Option<CustomTheme>,
     on_save: impl Fn() + 'static,
 ) {
+    edit_theme_from(parent, config, existing, None, on_save);
+}
+
+/// Opens a small `adw::Window` form to create or edit a `CustomTheme`.
+/// `existing: Some(..)` edits that saved theme; otherwise a new theme is
+/// created, starting from `prefill` (e.g. a duplicate) or the SCP Legion
+/// palette. Every change is previewed live on the whole app; closing the
+/// window without saving restores the configured theme. On Save the theme is
+/// written into `config` (allocating a fresh id when creating), a new theme
+/// is selected as the active one, the window closes, and `on_save` runs so
+/// the caller can refresh its theme list. When editing, a Delete button
+/// removes the theme (after a confirm dialog).
+pub fn edit_theme_from(
+    parent: Option<&gtk::Window>,
+    config: Rc<ConfigStore>,
+    existing: Option<CustomTheme>,
+    prefill: Option<CustomTheme>,
+    on_save: impl Fn() + 'static,
+) {
     let is_new = existing.is_none();
     let existing_id = existing.as_ref().map(|t| t.id);
 
-    let name_entry = gtk::Entry::builder().placeholder_text("Theme name").build();
+    let form = Form::new();
+    // A brand-new theme starts from the SCP Legion palette rather than the
+    // color pickers' raw GTK default (opaque black) - but with monospace
+    // off, since a blank starting point shouldn't force a font override on
+    // someone who didn't ask for the "terminal" look.
+    let base = existing.clone().or(prefill).unwrap_or_else(|| {
+        let mut t = crate::core::theme::scp_legion_palette();
+        t.monospace = false;
+        t
+    });
+    form.name.set_text(&base.name);
+    form.fill(&base);
 
-    let bg_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-    let bg_alt_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-    let surface_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-    let border_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-    let fg_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-    let fg_muted_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-    let accent_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-    let warning_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-    let destructive_button = gtk::ColorDialogButton::new(Some(gtk::ColorDialog::new()));
-
-    let radius_row = adw::SpinRow::with_range(0.0, 20.0, 1.0);
-    radius_row.set_title("Corner radius");
-
-    let monospace_switch = gtk::Switch::builder().active(false).build();
-
-    if let Some(theme) = &existing {
-        name_entry.set_text(&theme.name);
-        set_hex(&bg_button, &theme.bg);
-        set_hex(&bg_alt_button, &theme.bg_alt);
-        set_hex(&surface_button, &theme.surface);
-        set_hex(&border_button, &theme.border);
-        set_hex(&fg_button, &theme.fg);
-        set_hex(&fg_muted_button, &theme.fg_muted);
-        set_hex(&accent_button, &theme.accent);
-        set_hex(&warning_button, &theme.warning);
-        set_hex(&destructive_button, &theme.destructive);
-        radius_row.set_value(theme.corner_radius as f64);
-        monospace_switch.set_active(theme.monospace);
-    } else {
-        // A brand-new theme starts from the SCP Legion palette (same values
-        // as "Fill from SCP Legion" below) rather than the color pickers'
-        // raw GTK default (opaque black) - monospace stays off, though,
-        // since a blank starting point shouldn't force a font override on
-        // someone who didn't ask for the "terminal" look.
-        set_hex(&bg_button, "#09090B");
-        set_hex(&bg_alt_button, "#0D0D10");
-        set_hex(&surface_button, "#111114");
-        set_hex(&border_button, "#2A2A2F");
-        set_hex(&fg_button, "#E4E4E7");
-        set_hex(&fg_muted_button, "#52525B");
-        set_hex(&accent_button, "#4ADE80");
-        set_hex(&warning_button, "#FACC15");
-        set_hex(&destructive_button, "#EF4444");
-        radius_row.set_value(0.0);
-    }
-
-    let form = gtk::Box::builder()
+    let body = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(12)
         .margin_top(16)
@@ -135,7 +254,7 @@ pub fn edit_theme(
         .margin_end(16)
         .build();
 
-    form.append(&labeled_row("Name", &name_entry));
+    body.append(&labeled_row("Name", &form.name));
 
     let preset_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -145,72 +264,31 @@ pub fn edit_theme(
     let minimal_preset_button = gtk::Button::builder().label("Fill from Minimal").build();
     preset_row.append(&scp_legion_preset_button);
     preset_row.append(&minimal_preset_button);
-    form.append(&preset_row);
+    body.append(&preset_row);
 
     {
-        let bg_button = bg_button.clone();
-        let bg_alt_button = bg_alt_button.clone();
-        let surface_button = surface_button.clone();
-        let border_button = border_button.clone();
-        let fg_button = fg_button.clone();
-        let fg_muted_button = fg_muted_button.clone();
-        let accent_button = accent_button.clone();
-        let warning_button = warning_button.clone();
-        let destructive_button = destructive_button.clone();
-        let radius_row = radius_row.clone();
-        let monospace_switch = monospace_switch.clone();
-        scp_legion_preset_button.connect_clicked(move |_| {
-            set_hex(&bg_button, "#09090B");
-            set_hex(&bg_alt_button, "#0D0D10");
-            set_hex(&surface_button, "#111114");
-            set_hex(&border_button, "#2A2A2F");
-            set_hex(&fg_button, "#E4E4E7");
-            set_hex(&fg_muted_button, "#52525B");
-            set_hex(&accent_button, "#4ADE80");
-            set_hex(&warning_button, "#FACC15");
-            set_hex(&destructive_button, "#EF4444");
-            radius_row.set_value(0.0);
-            monospace_switch.set_active(true);
-        });
+        let form = form.clone();
+        scp_legion_preset_button
+            .connect_clicked(move |_| form.fill(&crate::core::theme::scp_legion_palette()));
     }
     {
-        let bg_button = bg_button.clone();
-        let bg_alt_button = bg_alt_button.clone();
-        let surface_button = surface_button.clone();
-        let border_button = border_button.clone();
-        let fg_button = fg_button.clone();
-        let fg_muted_button = fg_muted_button.clone();
-        let accent_button = accent_button.clone();
-        let warning_button = warning_button.clone();
-        let destructive_button = destructive_button.clone();
-        let radius_row = radius_row.clone();
-        let monospace_switch = monospace_switch.clone();
-        minimal_preset_button.connect_clicked(move |_| {
-            set_hex(&bg_button, "#1E1E1E");
-            set_hex(&bg_alt_button, "#1A1A1A");
-            set_hex(&surface_button, "#242424");
-            set_hex(&border_button, "#333333");
-            set_hex(&fg_button, "#E0E0E0");
-            set_hex(&fg_muted_button, "#6E6E6E");
-            set_hex(&accent_button, "#8A8A8A");
-            set_hex(&warning_button, "#FACC15");
-            set_hex(&destructive_button, "#EF4444");
-            radius_row.set_value(6.0);
-            monospace_switch.set_active(false);
-        });
+        let form = form.clone();
+        minimal_preset_button
+            .connect_clicked(move |_| form.fill(&crate::core::theme::minimal_palette()));
     }
 
-    form.append(&labeled_row("Background", &bg_button));
-    form.append(&labeled_row("Background (chrome)", &bg_alt_button));
-    form.append(&labeled_row("Surface (inputs/hover)", &surface_button));
-    form.append(&labeled_row("Border", &border_button));
-    form.append(&labeled_row("Text", &fg_button));
-    form.append(&labeled_row("Text (muted)", &fg_muted_button));
-    form.append(&labeled_row("Accent", &accent_button));
-    form.append(&labeled_row("Warning", &warning_button));
-    form.append(&labeled_row("Destructive", &destructive_button));
+    body.append(&labeled_row("Background", &form.bg));
+    body.append(&labeled_row("Background (chrome)", &form.bg_alt));
+    body.append(&labeled_row("Surface (inputs/hover)", &form.surface));
+    body.append(&labeled_row("Border", &form.border));
+    body.append(&labeled_row("Text", &form.fg));
+    body.append(&labeled_row("Text (muted)", &form.fg_muted));
+    body.append(&labeled_row("Accent", &form.accent));
+    body.append(&labeled_row("Warning", &form.warning));
+    body.append(&labeled_row("Destructive", &form.destructive));
 
-    form.append(&radius_row);
+    body.append(&form.radius);
+    body.append(&form.scheme);
 
     let monospace_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -223,8 +301,8 @@ pub fn edit_theme(
             .hexpand(true)
             .build(),
     );
-    monospace_row.append(&monospace_switch);
-    form.append(&monospace_row);
+    monospace_row.append(&form.monospace);
+    body.append(&monospace_row);
 
     let actions_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -239,8 +317,7 @@ pub fn edit_theme(
         actions_row.append(&delete_button);
     }
 
-    let spacer = gtk::Box::builder().hexpand(true).build();
-    actions_row.append(&spacer);
+    actions_row.append(&gtk::Box::builder().hexpand(true).build());
 
     let save_button = gtk::Button::builder()
         .label("Save")
@@ -248,7 +325,7 @@ pub fn edit_theme(
         .build();
     actions_row.append(&save_button);
 
-    form.append(&actions_row);
+    body.append(&actions_row);
 
     let header_bar = adw::HeaderBar::builder()
         .title_widget(&adw::WindowTitle::new(
@@ -258,7 +335,7 @@ pub fn edit_theme(
         .build();
 
     let scrolled = gtk::ScrolledWindow::builder()
-        .child(&form)
+        .child(&body)
         .vexpand(true)
         .build();
 
@@ -268,11 +345,28 @@ pub fn edit_theme(
 
     let window = adw::Window::builder()
         .default_width(420)
-        .default_height(680)
+        .default_height(720)
         .modal(true)
         .content(&toolbar_view)
         .build();
     window.set_transient_for(parent);
+
+    // Live preview: any field change re-themes the whole app with the
+    // unsaved values; closing the window (saved or not) puts the configured
+    // theme back.
+    {
+        let form = form.clone();
+        form.clone().connect_changed(Rc::new(move || {
+            crate::ui::theme::apply_custom_theme_preview(&form.read(0));
+        }));
+    }
+    {
+        let config = config.clone();
+        window.connect_close_request(move |_| {
+            crate::ui::theme::apply_config(&config.snapshot());
+            glib::Propagation::Proceed
+        });
+    }
 
     let key_controller = gtk::EventControllerKey::new();
     let window_esc = window.clone();
@@ -288,39 +382,21 @@ pub fn edit_theme(
 
     let on_save = Rc::new(on_save);
 
-    if let Some(id) = existing_id {
+    if let (Some(id), Some(theme)) = (existing_id, existing.as_ref()) {
         let window_delete = window.clone();
         let config_delete = config.clone();
-        let name_for_confirm = existing
-            .as_ref()
-            .map(|t| t.name.clone())
-            .unwrap_or_default();
+        let name = theme.name.clone();
         let parent_for_confirm = parent.cloned();
         let on_save_delete = on_save.clone();
         delete_button.connect_clicked(move |_| {
             let window_confirm = window_delete.clone();
-            let config_confirm = config_delete.clone();
             let on_save_confirm = on_save_delete.clone();
-            let target_theme_id = format!("custom:{id}");
-            crate::ui::dialogs::confirm(
+            confirm_delete_theme(
                 parent_for_confirm.as_ref(),
-                "Delete Theme?",
-                &format!(
-                    "This permanently deletes \"{name_for_confirm}\". This action cannot be undone."
-                ),
-                "Delete",
-                true,
+                config_delete.clone(),
+                id,
+                &name,
                 move || {
-                    config_confirm.update(|c| {
-                        c.custom_themes.retain(|t| t.id != id);
-                        if c.settings.theme.as_deref() == Some(target_theme_id.as_str()) {
-                            c.settings.theme = None;
-                        }
-                    });
-                    crate::ui::theme::apply_theme(
-                        config_confirm.snapshot().settings.theme.as_deref(),
-                        &config_confirm.snapshot().custom_themes,
-                    );
                     window_confirm.close();
                     on_save_confirm();
                 },
@@ -330,47 +406,14 @@ pub fn edit_theme(
 
     let window_save = window.clone();
     let config_save = config.clone();
-    let on_save_save = on_save.clone();
     save_button.connect_clicked(move |_| {
-        let name = name_entry.text().to_string();
-        let name = if name.trim().is_empty() {
-            "Custom Theme".to_string()
-        } else {
-            name
-        };
-        let bg = read_hex(&bg_button);
-        let bg_alt = read_hex(&bg_alt_button);
-        let surface = read_hex(&surface_button);
-        let border = read_hex(&border_button);
-        let fg = read_hex(&fg_button);
-        let fg_muted = read_hex(&fg_muted_button);
-        let accent = read_hex(&accent_button);
-        let warning = read_hex(&warning_button);
-        let destructive = read_hex(&destructive_button);
-        let corner_radius = radius_row.value() as u8;
-        let monospace = monospace_switch.is_active();
-
         config_save.update(|c| {
             let id = existing_id.unwrap_or_else(|| {
                 let id = c.next_custom_theme_id;
                 c.next_custom_theme_id += 1;
                 id
             });
-            let theme = CustomTheme {
-                id,
-                name: name.clone(),
-                bg: bg.clone(),
-                bg_alt: bg_alt.clone(),
-                surface: surface.clone(),
-                border: border.clone(),
-                fg: fg.clone(),
-                fg_muted: fg_muted.clone(),
-                accent: accent.clone(),
-                warning: warning.clone(),
-                destructive: destructive.clone(),
-                corner_radius,
-                monospace,
-            };
+            let theme = form.read(id);
             if let Some(existing) = c.custom_themes.iter_mut().find(|t| t.id == id) {
                 *existing = theme;
             } else {
@@ -384,12 +427,9 @@ pub fn edit_theme(
                 c.settings.theme = Some(theme_key);
             }
         });
-        crate::ui::theme::apply_theme(
-            config_save.snapshot().settings.theme.as_deref(),
-            &config_save.snapshot().custom_themes,
-        );
+        // The close-request handler re-applies the saved config.
         window_save.close();
-        on_save_save();
+        on_save();
     });
 
     window.present();
