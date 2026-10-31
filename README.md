@@ -37,7 +37,15 @@ missing.
   Permissions / Owner / Group columns, remembered sort & grouping per
   folder.
 - **Copy/cut/paste/rename/delete with full undo/redo**, including one
-  undoable batch for bulk rename.
+  undoable batch for bulk rename. Nothing is silently overwritten: a
+  Skip / Keep Both / Replace dialog handles name conflicts (Replace trashes
+  the old file, so undo restores it), with a cancellable progress strip.
+- **Breadcrumb path bar** (`Ctrl+L` to type a path), collapsible sidebar
+  (`F9`), and drag-and-drop onto folders and sidebar entries (Ctrl = copy).
+- **Themes**: nine built-in presets plus Minimal and SCP Legion, System
+  Accent, separate light/dark themes that follow the desktop, an in-app
+  editor with live preview, JSON import/export, and hot-reloaded
+  `~/.config/Loom/custom.css`.
 - **Bulk rename** (find/replace or sequential numbering) with a live
   preview.
 - **Archives**: extract `.zip`, `.tar`, `.tar.gz`/`.tgz`,
@@ -60,7 +68,8 @@ missing.
 - **A real Lua plugin system**: event hooks (`dir-changed`,
   `files-deleted`, `files-pasted`, `file-renamed`, `startup`), custom
   context-menu actions, custom list-view columns, and a file/process API
-  (`read_file`/`write_file`/`spawn`/`confirm`/`prompt`) — see
+  (`read_file`/`write_file`/`spawn`/`confirm`/`prompt`) running in a
+  restricted sandbox (time budget, 64 MiB memory cap, no `io`/`os`) — see
   [`docs/plugin-api.md`](docs/plugin-api.md) and the example plugin at
   [`examples/plugins/demo.lua`](examples/plugins/demo.lua).
 
@@ -143,6 +152,8 @@ Press **F1** (or `Ctrl+?`) in the app for the full list. The most useful:
 | `Ctrl+F` | Filter this folder |
 | `Ctrl+H` | Show hidden files |
 | `F2` / `Ctrl+F2` | Rename / bulk rename |
+| `Ctrl+1` / `Ctrl+2` | List / grid view |
+| `F9` | Toggle sidebar |
 | `F3` | Toggle preview |
 | `F4` | Open terminal here |
 | `Ctrl+Shift+N` | New folder |

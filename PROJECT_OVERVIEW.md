@@ -221,6 +221,16 @@ wiedziała, w jakim katalogu jest *aktualnie wybrana* karta) użyto GObject
 qdata: `unsafe { page.set_data("app-state", state) }` /
 `page.data::<AppState>("app-state")` — zamiast osobnej mapy `TabPage → AppState`.
 
+**Zamykanie karty:** `connect_close_page` woła `AppState::teardown()`, który
+zwalnia wszystko, co trzymałoby martwy stan przy życiu — watcher, zapisaną
+grupę akcji `win` (jej domknięcia przechwytują stan) i callback
+`on_dir_changed` — oraz unieważnia trwający skan (inkrementuje generację
+przeładowania; `reload()` na zdemontowanym stanie jest no-opem). Długo żyjące
+callbacki (sygnały procesowe, pętle w tle, domknięcia paska ścieżki, odświeżanie
+dysków w sidebarze, dialog konfliktów) trzymają `WeakAppState`
+(`AppState::downgrade()` → `upgrade()`), więc nie przedłużają życia zamkniętej
+karty.
+
 **Znane ograniczenie v1** (udokumentowane w kodzie): system pluginów,
 kolumny wtyczek i event `Startup` są ładowane tylko dla `is_first_tab ==
 true` — plugin działa efektywnie tylko w pierwszej karcie okna.
@@ -254,7 +264,38 @@ nieskończonym ping-pongiem nawigacji A→B→A między dwoma hookami — po
 przekroczeniu limitu planowany jest kolejny drain zamiast zapętlenia wątku
 głównego). Każdy hook ma własny licznik błędów (`error_count`) i po
 `MAX_CONSECUTIVE_HOOK_ERRORS = 5` błędach z rzędu jest automatycznie
-wyłączany — inne hooki/pluginy działają dalej bez przerwy.
+wyłączany — inne hooki/pluginy działają dalej bez przerwy. To samo
+dotyczy akcji menu i kolumn (każda ma własny `error_count`; udane
+wywołanie zeruje licznik), a wyłączenie ustawia `PluginInfo.auto_disabled`
+(pole w `registry.rs`; UI Ustawień go jeszcze nie wyświetla). Dodatkowe bezpieczniki kolejki:
+`MAX_PENDING_EVENTS = 1024` (przepełniona kolejka porzuca nowe zdarzenia z
+ostrzeżeniem) oraz **cascade breaker** — `MAX_SATURATED_DRAINS = 10` pełnych
+przebiegów `drain` z rzędu (każdy po `MAX_EVENTS_PER_DRAIN`) przerywa kaskadę
+(kolejka jest czyszczona, a hooki pluginów, których callbacki wygenerowały
+resztę zdarzeń, są wyłączane i oznaczane `auto_disabled`). Cache wartości kolumn jest ograniczony do
+`MAX_COLUMN_CACHE_ENTRIES = 10 000`.
+
+**Sandbox Lua (`lua_backend.rs::new_sandboxed_lua`):** interpreter dostaje
+tylko biblioteki `string`, `table`, `math`, `utf8`, `coroutine` — **bez**
+`io`, `os`, `package`, `debug`; dodatkowo zerowane są `dofile`, `loadfile`,
+`load`, `loadstring`, `require`, `collectgarbage` i `string.dump`.
+- **Budżet czasu na wejście do Lua:** `CALL_BUDGET` = 250 ms (hook, akcja menu,
+  kolumna, callbacki dialogów/procesów), `SETUP_BUDGET` = 500 ms (wczytanie
+  chunka + `setup()`). Egzekwuje go hook instrukcji (co 10 000 instrukcji
+  sprawdza `Deadline`) — a ponieważ `pcall`/`xpcall`/`coroutine.resume` są
+  podmienione na wrappery (`SANDBOX_GUARDS`), które ponownie rzucają błąd
+  watchdoga, plugin **nie może go połknąć**. Czas synchronicznych wywołań API po
+  stronie Rusta nie jest liczony do budżetu (`Deadline::paused`).
+- **Limit pamięci:** 64 MiB na interpreter (`set_memory_limit`).
+- **Limity funkcji napisowych:** `string.rep` ≤ 16 MiB wyniku; `find`/`match`/
+  `gmatch`/`gsub` (wzorce, nie `find` z `plain`) odrzucają tekst > 1 MiB i wzorzec
+  > 256 B.
+- **`api.read_file`:** tylko zwykłe pliki (nie FIFO/urządzenia), twardy limit
+  1 MiB (`take`).
+- **Nieudane `setup()` cofa rejestracje** (`unregister_plugin`): hooki, akcje
+  menu i kolumny zarejestrowane przed błędem znikają.
+- **`api.spawn`:** limit czasu 30 s, stdout/stderr po maks. 1 MiB (resztę
+  się drenuje), `kill_on_drop(true)`.
 
 Pełny opis eventów, API Lua i systemu kolumn/menu — patrz sekcja 6.2.
 
@@ -266,6 +307,20 @@ Pełny opis eventów, API Lua i systemu kolumn/menu — patrz sekcja 6.2.
   się nie zmieniło (typowo: odświeżenie wywołane przez watcher, a nie realną
   zmianę), `gio::ListStore` **nie jest niszczony i odbudowywany**
   (`store.remove_all()`), tylko pomijany.
+- **Generacja przeładowania i koalescencja (`reload()`):** każdy `reload()` dla
+  *innego* katalogu zwiększa `reload_generation` i unieważnia starszy skan
+  (jego kontynuacja po powrocie porównuje generację i się wycofuje). Kolejne
+  `reload()` dla *tego samego* katalogu, gdy jego skan już trwa
+  (`plan_reload` → `ReloadPlan::Coalesce`), tylko ustawia `reload_pending` —
+  ciągłe zdarzenia fs w wolnym folderze nie wywłaszczają już skanu, który
+  nigdy by nie wylądował. Spinner „Loading…” pojawia się po 300 ms tylko dla
+  nowego katalogu.
+- **`NavSnapshot` — rollback nieudanej nawigacji:** przed zmianą historii
+  `begin_navigation()` zapisuje katalog + stosy back/forward + tekst paska
+  adresu (z pierwszej nawigacji po ostatnim wylądowanym skanie, więc łańcuch
+  nawigacji, które nie wylądowały, cofa się do tego, co faktycznie na
+  ekranie). Jeśli skan nowego katalogu się nie powiedzie, stan jest
+  przywracany i dopiero wtedy `reload()` go ponownie synchronizuje.
 - **"Group by date" jako czysta transformacja wyświetlania**
   (`build_grouped_rows`): wstawia syntetyczne wiersze-nagłówki
   (`FileEntry.is_group_header = true`) tylko do widoku, nie dotykając
@@ -357,7 +412,15 @@ Loom/
         ├── custom_action_dialog.rs(174)— formularz edycji jednej CustomAction
         ├── open_with_dialog.rs(104)    — picker "Otwórz za pomocą"
         ├── dialogs.rs       (73 linie) — generyczne prompt_text/confirm (adw::AlertDialog)
-        └── toolbar.rs       (34 linie) — pasek nawigacji (wstecz/dalej/góra + adres)
+        ├── toolbar.rs       (34 linie) — pasek nawigacji (wstecz/dalej/góra + adres)
+        ├── path_bar.rs                 — breadcrumb ↔ pole tekstowe (Ctrl+L), tytuł/podtytuł nagłówka
+        ├── dnd.rs                      — wspólny DnD: podświetlenie `.drop-target`, COPY/MOVE (Ctrl), cele w sidebarze
+        ├── conflict_dialog.rs          — dialog Skip / Keep Both / Replace dla istniejących celów
+        ├── transfer_progress.rs        — pasek postępu kopiowania/przenoszenia z Cancel
+        ├── theme.rs                    — stosowanie motywu (CssProvider, follow-system, custom.css, hot reload)
+        └── theme_dialog.rs             — edytor motywu z podglądem na żywo
+                                         (lista nie jest kompletna; `core/theme.rs` — `CustomTheme`,
+                                         presety, `generate_css`, import/export JSON — jest GTK-free)
 ```
 
 Razem: **11 882 linie Rust** w `src/` (34 pliki), zliczone `wc -l`.
@@ -377,8 +440,23 @@ wynikiem realnego audytu funkcji, nie marketingu).
 - Wiele kart (`adw::TabView`/`adw::TabBar`), każda z niezależnym stanem;
   nowa karta otwiera się w katalogu *aktualnie wybranej* karty, nie zawsze
   w Home — `src/ui/window.rs` (`build_window`, `build_tab`), `app.new-tab`.
-- Historia wstecz/dalej/w górę, pasek adresu — `src/ui/toolbar.rs`,
+- Historia wstecz/dalej/w górę — `src/ui/toolbar.rs`,
   `AppState::go_back/go_forward/go_up/navigate_to`.
+- **Pasek ścieżki (breadcrumb)** — `src/ui/path_bar.rs`: jeden płaski przycisk
+  na segment (ścieżka pod `$HOME` zaczyna się od „Home”, inna od „/”);
+  zamienia się w zwykłe pole tekstowe po `Ctrl+L`, przycisku edycji lub
+  kliknięciu w puste miejsce (pole z dopełnianiem Tab i Escape należy do
+  wywołującego — `PathBar` tylko je opakowuje).
+- **Tytuł nagłówka** = nazwa folderu („Home”/„Root” dla `~` i `/`) + podtytuł
+  „N item(s)” (`path_bar::folder_title`/`items_subtitle`).
+- **Zwijany sidebar** — `adw::OverlaySplitView` per karta; przełącznik w
+  nagłówku i `F9` (`win.toggle-sidebar`); poniżej `600sp` szerokości okna
+  (`adw::Breakpoint`) sidebary zwijają się automatycznie do nakładek, a po
+  powiększeniu wracają do wyboru użytkownika (`window.rs::apply_collapsed`).
+- **Stany ładowania/błędu**: wolny skan (>300 ms: mount sieciowy, ogromny
+  folder) pokazuje `adw::Spinner`; nieudany skan pokazuje `adw::StatusPage`
+  (osobne teksty dla `PermissionDenied` i `NotFound`) zamiast po cichu
+  zostawiać poprzedni folder (`AppState::show_loading_page`, `scan_error_text`).
 - Zakładki (Bookmarks) — folder-only, z porządkiem i przenoszeniem —
   `AppState::add_bookmark/remove_bookmark/move_bookmark`, `core/config.rs`
   (`Bookmark`).
@@ -398,13 +476,58 @@ wynikiem realnego audytu funkcji, nie marketingu).
 - Rzeczywiste miniatury obrazów bez osobnego demona (`gdk_pixbuf`,
   cache po ścieżce+rozmiarze+mtime) — `file_view.rs::image_thumbnail`.
 - Drag-and-drop: wyciąganie plików do innych aplikacji, upuszczanie na
-  folder/tło jako przenoszenie — `gtk::DragSource`/`gtk::DropTarget` w
-  `file_view.rs`, `AppState::move_paths_into`.
+  folder/tło — `gtk::DragSource`/`gtk::DropTarget` w `file_view.rs`, wspólne
+  helpery w `ui/dnd.rs`. Cel akceptuje COPY i MOVE (domyślnie MOVE; **Ctrl**
+  podczas wewnętrznego przeciągania wybiera COPY — akcję negocjuje GTK,
+  `dnd::wants_copy`/`copy_requested`; sprawdzenie klawisza z seat jest tylko
+  fallbackiem, bo na Waylandzie bywa zawodne). Najechany cel dostaje klasę CSS
+  `.drop-target` (podświetlenie). Upuszczanie działa też na wiersze sidebara:
+  **Places, Drives, Bookmarks** (`dnd::accept_file_drops_on_rows`). Kończy się
+  tymi samymi wejściami `AppState`, co wklejanie (dialog konfliktów, pasek
+  postępu, undo).
 
 ### 5.3 Operacje na plikach + undo/redo
 - Kopiuj/wytnij/wklej, nowy folder, zmiana nazwy, usuń do kosza / usuń
   trwale — `core/file_ops.rs`, `AppState` (metody `paste`, `rename_selected`,
   `delete_selected`, `create_new_folder`).
+- **Nic nie jest nadpisywane po cichu** (`core/file_ops.rs`): kopiowanie,
+  przenoszenie i zmiana nazwy mają semantykę *no-replace* (cel tworzony
+  wyłącznie jeśli nie istnieje; `rename_noreplace` = `renameat2(RENAME_NOREPLACE)`
+  z fallbackiem exists-check + `fs::rename`).
+  - **Dialog konfliktów** (`ui/conflict_dialog.rs::ask_conflicts`): przy
+    wklejaniu/„Copy to”/„Move to”/DnD, jeśli `plan_transfer` oznaczy istniejące
+    cele, jedna odpowiedź dla całej paczki: **Skip / Keep Both / Replace**
+    (Cancel nie robi nic). Keep Both → `nazwa (copy).ext` (ten sam schemat co
+    Duplicate); Replace najpierw **przenosi stary plik do kosza**
+    (`delete_to_trash_mapped`) i zapisuje to w tej samej paczce undo, więc
+    cofnięcie go przywraca; jeśli zastępujący transfer się nie powiódł, stary
+    plik wraca z kosza (`partition_replaced`).
+  - **Pasek postępu z Cancel** (`ui/transfer_progress.rs`): „Copying 3 of 120 —
+    45%”, pojawia się dopiero po 500 ms (krótkie kopie nic nie migają);
+    kilka równoległych transferów → „N operations”, Cancel zatrzymuje
+    wszystkie. Liczniki: `file_ops::TransferProgress` (atomiki + flaga
+    anulowania, bez GTK); kopiowanie plików w kawałkach, więc anulowanie działa
+    też wewnątrz dużego pliku, a niedokończony plik jest usuwany.
+  - **Częściowa porażka**: `copy_paths`/`move_paths` zwracają
+    `TransferOutcome` = ukończone pary + pierwszy błąd; undo jest zapisywane
+    dla tego, co faktycznie się stało, a toast mówi „Pasted X of Y: błąd”.
+  - **Guard copy-into-self**: folder nie może trafić do samego siebie ani
+    potomka (`copy_recursive` odmawia; `transferable_paths` odfiltrowuje też
+    nieistniejące źródła i przenoszenie do tego samego folderu).
+  - **Symlinki kopiowane jako symlinki** (nigdy nie są śledzone; pętla
+    `loop -> ..` jest bezpieczna); `measure` liczy symlink jako 1 element, 0 B.
+  - **Przenoszenie**: zwykły `rename`; kopia + usunięcie **tylko** przy `EXDEV`
+    (między systemami plików).
+  - **Masowa zmiana nazw dwufazowa** (`rename_batch`): faza 1 → unikalne nazwy
+    tymczasowe, faza 2 → nazwy docelowe, więc zamiany/przesunięcia
+    (`a↔b`) działają; przy błędzie fazy 2 wszystko jest cofane do oryginalnych
+    nazw (pliki, których nie da się odtworzyć, są wymienione w błędzie).
+  - **Rozpakowanie zawsze do świeżego folderu** (`unique_sibling`: `nazwa`,
+    potem `nazwa (copy)`…) — nigdy nie scala z istniejącym; **archiwa są
+    zapisywane atomowo** (zip/tar.gz/7z budowane do ukrytego
+    `.loom-tmp-*.part`, publikowane przez `hard_link` — nie nadpisze istniejącego
+    pliku — i sprzątane przy błędzie). Tworzone archiwa zapisują symlinki jako
+    symlinki (zip/tar.gz); `.7z` je pomija.
 - **Undo/redo** z inline toastem "Undo" po skasowaniu, stos operacji
   odwrotnych z limitem 50 wpisów, operacje złożone (`UndoOp::Batch`)
   cofane/ponawiane jako jeden krok — `core/undo.rs`, `AppState::undo/redo`.
@@ -446,7 +569,9 @@ wynikiem realnego audytu funkcji, nie marketingu).
   wg reguł, wywoływane **wyłącznie ręcznie** (nigdy automatycznie w tle) —
   `core/organize.rs::plan_organize/execute_organize`,
   `AppState::organize_now`. Znana luka: brak UI rozwiązywania konfliktów —
-  plik którego cel już istnieje jest po prostu pomijany.
+  plik którego cel już istnieje jest pomijany (nigdy nadpisywany; ani przy
+  planowaniu, ani w `execute_organize`, jeśli cel pojawił się po
+  zaplanowaniu), a po wykonaniu toast podaje liczbę pominiętych.
 
 ### 5.7 Custom Actions
 - Definiowane przez użytkownika wpisy menu kontekstowego uruchamiające
@@ -500,6 +625,41 @@ Pełny opis architektury w sekcji 3.5, pełne API w sekcji 6.2. W skrócie:
   `log`.
 - Autoloading z `~/.config/Loom/plugins/*.lua` przy starcie,
   włączanie/wyłączanie z Ustawień (efekt po restarcie).
+
+### 5.13 Motywy
+Kod: `src/core/theme.rs` (GTK-free: `CustomTheme`, presety, `generate_css`,
+JSON), `src/ui/theme.rs` (stosowanie), `src/ui/theme_dialog.rs` (edytor),
+wybór w Ustawieniach (`settings_dialog.rs`).
+- **Wybór motywu** (`Settings.theme`, menu w `theme_choices`): System Default,
+  **System Accent** (tylko zmienne `--accent-*` z `Settings.accent_color`, resztę
+  zostawia systemowi; kolor tekstu na akcencie dobierany kontrastem),
+  ręcznie pisane **Minimal** i **SCP Legion** (`data/themes/*.css`),
+  **9 presetów danych** (`builtin_palettes`): Paper, Nord, Gruvbox Dark,
+  Catppuccin Mocha, Catppuccin Latte, Dracula, Solarized Dark, Solarized Light,
+  High Contrast Dark — plus motywy użytkownika (`custom:<id>`).
+  Preset to `CustomTheme` (9 kolorów + `corner_radius` + `monospace`), a CSS
+  generuje `generate_css`.
+- **Follow system light/dark:** `Settings.theme_follow_system` + osobne sloty
+  `theme_light` / `theme_dark`; wybierany jest slot zgodny ze schematem
+  desktopu (`adw::StyleManager`), z nasłuchem na zmianę. Jeśli wybrany motyw
+  jest jawnie ciemny/jasny wbrew systemowi, wymuszany jest pasujący schemat,
+  żeby ciemna paleta nie wylądowała na jasnych domyślnych libadwaita.
+- **Schemat per motyw:** `ThemeScheme` = `Auto` (domyślnie, z luminancji `bg`) /
+  `Light` / `Dark`; stare motywy bez pola deserializują się jako `Auto`.
+- **Import/eksport JSON** (`theme_to_json` / `theme_from_json`: każdy kolor
+  musi być poprawnym hexem — błąd wymienia złe pola; kolory normalizowane,
+  promień obcięty do 20, `id` nadawane na nowo) oraz **Duplicate** dla
+  dowolnego motywu (wbudowanego też, przez `palette_for_id`/`palette_of`).
+- **Podgląd na żywo w edytorze:** każda zmiana pola jest stosowana na całej
+  aplikacji (`apply_custom_theme_preview`); zamknięcie bez zapisu przywraca
+  skonfigurowany motyw. W trakcie podglądu watchery (zmiana schematu
+  systemu, `custom.css`) nie nadpisują go.
+- **`~/.config/Loom/custom.css`**: warstwa użytkownika nakładana na motyw
+  (`STYLE_PROVIDER_PRIORITY_USER`), **przeładowywana na gorąco** przez
+  `gio::FileMonitor`.
+- **Podświetlanie składni w podglądzie** (`preview_pane.rs`) podąża za
+  jasnym/ciemnym trybem (`StyleManager::is_dark`): `base16-ocean.dark` albo
+  `InspiredGitHub`.
 
 ---
 
@@ -562,7 +722,8 @@ steruje poziomem logów (`tracing_subscriber`).
 | `win.add-bookmark` | `Ctrl+D` | dodaj zakładkę |
 | `win.toggle-starred` | — | oznacz/odznacz jako ulubione |
 | `win.group-by` (stateful string: `none`/`date`) | — | grupowanie |
-| `win.view-mode` (stateful string: `list`/`grid`) | — | tryb widoku |
+| `win.view-mode` (stateful string: `list`/`grid`) | `Ctrl+1` (lista) / `Ctrl+2` (siatka) | tryb widoku |
+| `win.toggle-sidebar` | `F9` | pokaż/ukryj sidebar (też przycisk w nagłówku) |
 | `win.compact-view` (stateful bool) | — | widok kompaktowy |
 | `win.show-preview` (stateful bool) | `F3` | panel podglądu (F3, nie Spacja — Spacja zaznacza/aktywuje w liście i koliduje z type-ahead) |
 | `win.col-type/permissions/owner/group` (stateful bool ×4) | — | opcjonalne kolumny |
@@ -579,7 +740,7 @@ steruje poziomem logów (`tracing_subscriber`).
 | `win.go-back` / `win.go-forward` | `Alt+←` / `Alt+→` (też przyciski myszy 8/9) | historia |
 | `win.go-up` | `Alt+↑`, `Backspace` (tylko gdy fokus w widoku plików) | katalog nadrzędny |
 | `win.go-home` | `Alt+Home` (+ przycisk Home na pasku) | katalog domowy |
-| `win.focus-location` | `Ctrl+L` | fokus + zaznaczenie paska adresu (Tab = dopełnianie ścieżki) |
+| `win.focus-location` | `Ctrl+L` | przełącza breadcrumb na pole tekstowe, fokus + zaznaczenie (Tab = dopełnianie ścieżki) |
 | `win.open-in-new-tab` | — (menu kontekstowe) | otwiera zaznaczony folder w nowej karcie |
 | `win.custom-action` (parametr UINT64 = id) | — | uruchom Custom Action |
 | `win.plugin-action` (parametr string = id pluginu.n) | — | **tylko pierwsza karta**: dispatcher akcji z pluginów |
@@ -626,9 +787,9 @@ return {
 | `api.add_column(title, fn)` | własna kolumna; `fn(path) -> string`, musi być tania (wołana synchronicznie na każdy widoczny wiersz) |
 | `api.confirm(heading, body, fn)` | natywny dialog potwierdzenia |
 | `api.prompt(heading, initial, fn)` | natywny dialog z polem tekstowym |
-| `api.read_file(path) -> contents \| nil, err` | odczyt, limit 1 MiB |
+| `api.read_file(path) -> contents \| nil, err` | odczyt, tylko zwykłe pliki, limit 1 MiB |
 | `api.write_file(path, contents) -> true \| nil, err` | zapis synchroniczny |
-| `api.spawn(program, args_table, fn)` | asynchroniczne uruchomienie procesu; `fn(code, stdout, stderr)` |
+| `api.spawn(program, args_table, fn)` | asynchroniczne uruchomienie procesu (timeout 30 s, stdout/stderr po maks. 1 MiB, `kill_on_drop`); `fn(code, stdout, stderr)` |
 
 Rejestracja hooków/akcji menu/kolumn musi nastąpić **synchronicznie
 wewnątrz `setup()`** — snapshot jest brany raz, zaraz po załadowaniu
@@ -714,7 +875,14 @@ pub struct Settings {
     restore_session: bool,                // domyślnie true
     session_tabs: Vec<PathBuf>,           // katalogi otwartych kart przy zamknięciu
     session_active_tab: usize,
+    theme: Option<String>,                // None = System Default; "system-accent"/"minimal"/"scp-legion"/id presetu/"custom:<id>"
+    accent_color: Option<String>,         // "#rrggbb" dla trybu System Accent
+    theme_follow_system: bool,            // domyślnie false
+    theme_light: Option<String>,          // slot używany przy jasnym systemie
+    theme_dark: Option<String>,           // slot używany przy ciemnym systemie
 }
+// + w Config: custom_themes: Vec<CustomTheme>, next_custom_theme_id: u64
+// (wszystkie z #[serde(default)]; lista Settings powyżej nie jest kompletna)
 ```
 Każde pole dodane po pierwszym wydaniu ma jawnie udokumentowane
 `#[serde(default)]` — bez tego stare pliki `config.json` (bez tego pola)
@@ -827,9 +995,10 @@ lokalnie przez `cargo`.
 - **Kolumny pluginów i opcjonalne kolumny Type/Permissions/Owner/Group nie
   biorą udziału w sortowaniu ani grupowaniu** — świadomy zakres v1
   (`file_view.rs`).
-- **Brak UI rozwiązywania konfliktów w "Organize now"** — plik, którego
-  cel już istnieje, jest cicho pomijany zamiast zaproponować
-  rename/overwrite/merge.
+- **"Organize now" nie ma dialogu konfliktów** — plik, którego cel już
+  istnieje, jest pomijany (nigdy nadpisywany), a użytkownik dostaje toast
+  „Skipped N file(s) that already exist". Kopiowanie/przenoszenie/wklejanie
+  i DnD mają już pełny dialog konfliktów (sekcja 5.3); Organize go nie używa.
 - **Split-pane / dual-pane view** — nieobecne (uczciwie zaznaczone w
   `docs/comparison.md` jako "wash", bo stock Nautilus też tego nie ma).
 - **Directory-listing latency przy 100k+ wpisów** — nigdy nie zmierzona.
@@ -837,8 +1006,9 @@ lokalnie przez `cargo`.
   używana jako codzienny driver przez nikogo (wprost przyznane w
   `docs/comparison.md`).
 - **Pełny audyt dostępności (czytnik ekranu, Orca)** — nie wykonany;
-  zrobiono tylko tooltipy na przyciskach ikon-only i Escape-to-close w
-  dialogach.
+  zrobiono tooltipy i etykiety dostępności (`gtk::accessible::Property::Label`)
+  na przyciskach ikon-only (toolbar, menu główne, przełącznik sidebara, View
+  Options, pasek ścieżki) oraz Escape-to-close w dialogach.
 
 ### 9.3 Braki infrastrukturalne
 - **Brak pliku `README.md`** w repozytorium (ten dokument częściowo to
