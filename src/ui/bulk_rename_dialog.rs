@@ -143,6 +143,7 @@ fn validate(paths: &[PathBuf], new_names: &[String]) -> Result<(), String> {
 fn make_preview_row(old_name: &str, new_name: &str, unchanged: bool) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(old_name)
+        .use_markup(false)
         .subtitle(if unchanged {
             "(unchanged)".to_string()
         } else {

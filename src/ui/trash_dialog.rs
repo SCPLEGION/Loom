@@ -90,6 +90,7 @@ fn refresh_trash(
             let item_name = item.name.to_string_lossy().into_owned();
             let row = adw::ActionRow::builder()
                 .title(item_name.clone())
+                .use_markup(false)
                 .subtitle(subtitle)
                 .build();
 
@@ -106,40 +107,58 @@ fn refresh_trash(
             let header_bar_for_delete = header_bar.clone();
             let state_for_delete = state.clone();
             delete_button.connect_clicked(move |button| {
-                button.set_sensitive(false);
-                let (sender, receiver) = async_channel::unbounded::<Result<(), String>>();
-                let item = item_for_delete.clone();
-                crate::core::runtime::RUNTIME.spawn(async move {
-                    let result = crate::core::file_ops::purge_trash_items(vec![item])
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = sender.send(result).await;
-                });
-                let list_box = list_box_for_delete.clone();
-                let empty_label = empty_label_for_delete.clone();
-                let header_bar = header_bar_for_delete.clone();
-                let state = state_for_delete.clone();
-                let name = name_for_delete.clone();
+                let parent = button.root().and_downcast::<gtk::Window>();
                 let button = button.clone();
-                glib::MainContext::default().spawn_local(async move {
-                    match receiver.recv().await {
-                        Ok(Ok(())) => refresh_trash(list_box, empty_label, header_bar, state),
-                        Ok(Err(err)) => {
-                            button.set_sensitive(true);
-                            state.show_toast(&format!(
-                                "Couldn't delete \u{201c}{name}\u{201d}: {err}"
-                            ));
-                        }
-                        Err(_) => {
-                            button.set_sensitive(true);
-                            state.show_toast(&format!(
-                                "Couldn't delete \u{201c}{name}\u{201d}: the operation did not complete"
-                            ));
-                        }
-                    }
-                });
+                let item_for_delete = item_for_delete.clone();
+                let list_box_for_delete = list_box_for_delete.clone();
+                let empty_label_for_delete = empty_label_for_delete.clone();
+                let header_bar_for_delete = header_bar_for_delete.clone();
+                let state_for_delete = state_for_delete.clone();
+                let name_for_delete = name_for_delete.clone();
+                crate::ui::dialogs::confirm(
+                    parent.as_ref(),
+                    "Delete Permanently?",
+                    &format!(
+                        "\u{201c}{name_for_delete}\u{201d} will be permanently deleted. This action cannot be undone."
+                    ),
+                    "Delete",
+                    true,
+                    move || {
+                        button.set_sensitive(false);
+                        let (sender, receiver) = async_channel::unbounded::<Result<(), String>>();
+                        let item = item_for_delete.clone();
+                        crate::core::runtime::RUNTIME.spawn(async move {
+                            let result = crate::core::file_ops::purge_trash_items(vec![item])
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = sender.send(result).await;
+                        });
+                        let list_box = list_box_for_delete.clone();
+                        let empty_label = empty_label_for_delete.clone();
+                        let header_bar = header_bar_for_delete.clone();
+                        let state = state_for_delete.clone();
+                        let name = name_for_delete.clone();
+                        let button = button.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            match receiver.recv().await {
+                                Ok(Ok(())) => refresh_trash(list_box, empty_label, header_bar, state),
+                                Ok(Err(err)) => {
+                                    button.set_sensitive(true);
+                                    state.show_toast(&format!(
+                                        "Couldn't delete \u{201c}{name}\u{201d}: {err}"
+                                    ));
+                                }
+                                Err(_) => {
+                                    button.set_sensitive(true);
+                                    state.show_toast(&format!(
+                                        "Couldn't delete \u{201c}{name}\u{201d}: the operation did not complete"
+                                    ));
+                                }
+                            }
+                        });
+                    },
+                );
             });
-
             let restore_button = gtk::Button::builder()
                 .icon_name("edit-undo-symbolic")
                 .valign(gtk::Align::Center)
@@ -274,7 +293,7 @@ pub fn show_trash(parent: Option<&gtk::Window>, state: AppState) {
     );
 
     empty_trash_button.connect_clicked(move |button| {
-        let window_for_confirm = state.window();
+        let window_for_confirm = button.root().and_downcast::<gtk::Window>();
         let list_box = list_box.clone();
         let empty_label = empty_label.clone();
         let header_bar = header_bar.clone();

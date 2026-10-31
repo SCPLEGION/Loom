@@ -91,10 +91,21 @@ fn file_entry_for(entry: &std::fs::DirEntry) -> Option<FileEntry> {
         },
     };
 
+    // `metadata` is an lstat, so a symlink to a directory reports
+    // `is_dir == false`. Follow the link for the directory flag only (a
+    // dangling link keeps the lstat answer).
+    let is_dir = if metadata.file_type().is_symlink() {
+        std::fs::metadata(&path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+    } else {
+        metadata.is_dir()
+    };
+
     Some(FileEntry {
         name: entry.file_name().to_string_lossy().into_owned(),
         path,
-        is_dir: metadata.is_dir(),
+        is_dir,
         size: metadata.len(),
         modified: metadata.modified().ok(),
         mode: metadata.mode() & 0o7777,
@@ -362,5 +373,23 @@ mod tests {
     #[test]
     fn free_space_of_the_temp_dir_is_reported() {
         assert!(free_space_blocking(&std::env::temp_dir()).is_some());
+    }
+
+    #[test]
+    fn a_symlink_to_a_directory_is_reported_as_a_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "loom_fs_model_dir_symlink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(dir.join("nope"), dir.join("dangling")).unwrap();
+
+        let entries = scan_directory_blocking(&dir).unwrap();
+        let find = |n: &str| entries.iter().find(|e| e.name == n).unwrap();
+        assert!(find("link").is_dir);
+        assert!(!find("dangling").is_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

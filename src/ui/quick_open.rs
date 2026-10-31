@@ -34,6 +34,7 @@ fn row_icon(path: &Path) -> gtk::Image {
 fn make_path_row(path: &Path) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(path.display().to_string())
+        .use_markup(false)
         .activatable(true)
         .build();
     row.add_prefix(&row_icon(path));
@@ -43,6 +44,7 @@ fn make_path_row(path: &Path) -> adw::ActionRow {
 fn make_config_row(m: &ConfigMatch) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(m.path.display().to_string())
+        .use_markup(false)
         .subtitle(format!("line {}: {}", m.line_number, m.snippet))
         .activatable(true)
         .build();

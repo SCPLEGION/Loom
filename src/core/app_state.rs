@@ -331,6 +331,15 @@ struct AppStateInner {
     // `None` until then; every call site treats absence as "no toast surface
     // yet", never as an error - same precedent as `plugin_manager`.
     toast_overlay: RefCell<Option<adw::ToastOverlay>>,
+    // Bumped at the start of every `reload()`; a scan continuation that finds
+    // it changed was superseded (e.g. the user navigated elsewhere) and must
+    // not touch the view.
+    reload_generation: std::cell::Cell<u64>,
+    // Kind of the most recent failed directory scan (cleared on success), so
+    // the UI can pick an appropriate error presentation.
+    last_scan_error: RefCell<Option<std::io::ErrorKind>>,
+    // Set by `teardown()`: the tab was closed, skip it in `for_each_tab`.
+    torn_down: std::cell::Cell<bool>,
     pending_plugin_events: RefCell<Vec<(crate::plugins::EventKind, crate::plugins::EventPayload)>>,
 }
 
@@ -356,6 +365,21 @@ pub struct Stores {
 
 #[derive(Clone)]
 pub struct AppState(Rc<AppStateInner>);
+
+/// See [`AppState::downgrade`].
+#[derive(Clone)]
+pub struct WeakAppState(std::rc::Weak<AppStateInner>);
+
+impl WeakAppState {
+    /// `None` once the tab's state is gone or has been torn down.
+    pub fn upgrade(&self) -> Option<AppState> {
+        let inner = self.0.upgrade()?;
+        if inner.torn_down.get() {
+            return None;
+        }
+        Some(AppState(inner))
+    }
+}
 
 impl AppState {
     // One call site (`ui::window::build_tab`), which already assembles every
@@ -430,6 +454,9 @@ impl AppState {
             pending_plugin_events: RefCell::new(Vec::new()),
             undo_stack: crate::core::undo::UndoStack::new(),
             toast_overlay: RefCell::new(None),
+            reload_generation: std::cell::Cell::new(0),
+            last_scan_error: RefCell::new(None),
+            torn_down: std::cell::Cell::new(false),
         }));
         ALL_STATES.with(|all| all.borrow_mut().push(Rc::downgrade(&state.0)));
         state.reload();
@@ -633,20 +660,52 @@ impl AppState {
         }) {
             Ok(debouncer) => {
                 *self.0.watcher.borrow_mut() = Some(debouncer);
+                *self.0.watched_dir.borrow_mut() = Some(dir.to_path_buf());
             }
             Err(e) => {
                 tracing::warn!("Failed to watch directory {:?}: {}", dir, e);
                 *self.0.watcher.borrow_mut() = None;
+                // Not recorded as watched, so the next reload retries.
+                *self.0.watched_dir.borrow_mut() = None;
             }
         }
-        *self.0.watched_dir.borrow_mut() = Some(dir.to_path_buf());
 
-        let state = self.clone();
+        // Weak: this loop must not keep a closed tab's state alive.
+        let weak = self.downgrade();
         glib::MainContext::default().spawn_local(async move {
             while receiver.recv().await.is_ok() {
+                let Some(state) = weak.upgrade() else { break };
                 state.reload();
             }
         });
+    }
+
+    /// A non-owning handle for long-lived callbacks (process-wide signal
+    /// handlers, background loops) that must not keep a closed tab alive.
+    pub fn downgrade(&self) -> WeakAppState {
+        WeakAppState(Rc::downgrade(&self.0))
+    }
+
+    /// Releases everything that would keep this tab's state alive after its
+    /// page is closed: the filesystem watcher, the stored action group (whose
+    /// closures capture this state) and the directory-changed callback.
+    pub fn teardown(&self) {
+        self.0.torn_down.set(true);
+        *self.0.watcher.borrow_mut() = None;
+        *self.0.watched_dir.borrow_mut() = None;
+        *self.0.action_group.borrow_mut() = None;
+        *self.0.on_dir_changed.borrow_mut() = None;
+        // Invalidate any in-flight scan continuation.
+        self.0
+            .reload_generation
+            .set(self.0.reload_generation.get().wrapping_add(1));
+    }
+
+    /// Kind of the last failed directory scan, if the most recent scan failed.
+    // Consumed by the upcoming error-StatusPage UI.
+    #[allow(dead_code)]
+    pub fn last_scan_error(&self) -> Option<std::io::ErrorKind> {
+        *self.0.last_scan_error.borrow()
     }
 
     pub fn set_window(&self, window: &impl IsA<gtk::Window>) {
@@ -2864,6 +2923,7 @@ impl AppState {
             all.retain(|weak| weak.strong_count() > 0);
             all.iter()
                 .filter_map(|weak| weak.upgrade())
+                .filter(|inner| !inner.torn_down.get())
                 .map(AppState)
                 .collect()
         });
@@ -2952,7 +3012,43 @@ impl AppState {
         }
     }
 
+    /// After a failed scan of a newly-entered directory: puts `current_dir`,
+    /// the history stacks and the address bar back on the directory the view
+    /// is actually still showing (`last_sorted_dir`), then reloads it.
+    fn roll_back_failed_navigation(&self, failed: &Path) {
+        let Some(prev) = self.0.last_sorted_dir.borrow().clone() else {
+            return;
+        };
+        if self.0.current_dir.borrow().as_path() != failed || prev == failed {
+            return;
+        }
+        // The failed entry was reached via navigate_to / go_forward (previous
+        // dir on top of back_stack) or go_back (previous dir on top of
+        // forward_stack); drop that record again.
+        let popped_back = {
+            let mut back = self.0.back_stack.borrow_mut();
+            if back.last() == Some(&prev) {
+                back.pop();
+                true
+            } else {
+                false
+            }
+        };
+        if !popped_back {
+            let mut fwd = self.0.forward_stack.borrow_mut();
+            if fwd.last() == Some(&prev) {
+                fwd.pop();
+            }
+        }
+        *self.0.current_dir.borrow_mut() = prev;
+        // `reload` resyncs the address bar (address_bar_dir != prev) and the
+        // nav buttons.
+        self.reload();
+    }
+
     fn reload(&self) {
+        let generation = self.0.reload_generation.get().wrapping_add(1);
+        self.0.reload_generation.set(generation);
         let dir = self.0.current_dir.borrow().clone();
         // `reload` runs on *every* watcher-triggered refresh (every
         // `watcher_debounce_ms`, on any fs event in the watched dir) as well
@@ -3002,11 +3098,10 @@ impl AppState {
         // deleted mid-navigation) used to send nothing at all, so the
         // continuation below never ran and the view silently kept showing
         // the *previous* directory - indistinguishable from the app hanging.
-        let (sender, receiver) = async_channel::unbounded::<Result<Vec<FileEntry>, String>>();
+        let (sender, receiver) =
+            async_channel::unbounded::<Result<Vec<FileEntry>, std::io::Error>>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let result = crate::core::fs_model::scan_directory(scan_dir)
-                .await
-                .map_err(|e| e.to_string());
+            let result = crate::core::fs_model::scan_directory(scan_dir).await;
             let _ = sender.send(result).await;
         });
 
@@ -3015,11 +3110,22 @@ impl AppState {
             let Ok(scanned) = receiver.recv().await else {
                 return;
             };
+            // Superseded by a newer reload (or the tab was closed).
+            if state.0.reload_generation.get() != generation {
+                return;
+            }
             let entries = match scanned {
-                Ok(entries) => Some(entries),
+                Ok(entries) => {
+                    *state.0.last_scan_error.borrow_mut() = None;
+                    Some(entries)
+                }
                 Err(err) => {
                     tracing::warn!("Failed to scan {:?}: {}", dir, err);
+                    *state.0.last_scan_error.borrow_mut() = Some(err.kind());
                     state.show_toast(&format!("Couldn't open {}: {err}", dir.display()));
+                    if is_new_dir {
+                        state.roll_back_failed_navigation(&dir);
+                    }
                     None
                 }
             };

@@ -14,10 +14,27 @@ const SUPPORTED_SCHEMES: [&str; 7] = [
 // config.json.
 const NETWORK_HISTORY_LIMIT: usize = 8;
 
+/// Removes a `user:pass@` (or `user@`) prefix from the authority of a URL so
+/// credentials typed into the address never reach the saved history.
+fn strip_userinfo(address: &str) -> String {
+    let Some(scheme_end) = address.find("://") else {
+        return address.to_string();
+    };
+    let (scheme, rest) = address.split_at(scheme_end + 3);
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rfind('@') {
+        Some(at) => format!("{scheme}{}{tail}", &authority[at + 1..]),
+        None => address.to_string(),
+    }
+}
+
 /// Moves `address` to the front of `history` (removing any prior occurrence
 /// first, so reconnecting to the same server doesn't create a duplicate
 /// entry) and truncates to `NETWORK_HISTORY_LIMIT`.
 fn record_network_history(history: &mut Vec<String>, address: &str) {
+    let address = strip_userinfo(address);
+    let address = address.as_str();
     history.retain(|existing| existing != address);
     history.insert(0, address.to_string());
     history.truncate(NETWORK_HISTORY_LIMIT);
@@ -97,6 +114,7 @@ pub fn show_connect_to_server(parent: Option<&gtk::Window>, state: AppState) {
         for address in &history {
             let row = adw::ActionRow::builder()
                 .title(address.as_str())
+                .use_markup(false)
                 .activatable(true)
                 .build();
             list_box.append(&row);
@@ -137,7 +155,10 @@ pub fn show_connect_to_server(parent: Option<&gtk::Window>, state: AppState) {
 
     let connect_button_for_entry = connect_button.clone();
     address_entry.connect_activate(move |_| {
-        connect_button_for_entry.emit_clicked();
+        // Ignore Enter while a connection attempt is already in flight.
+        if connect_button_for_entry.is_sensitive() {
+            connect_button_for_entry.emit_clicked();
+        }
     });
 
     if let Some(recent_list_box) = recent_list_box {
@@ -145,6 +166,9 @@ pub fn show_connect_to_server(parent: Option<&gtk::Window>, state: AppState) {
         let connect_button_for_recent = connect_button.clone();
         recent_list_box.connect_row_activated(move |_, row| {
             if let Some(action_row) = row.downcast_ref::<adw::ActionRow>() {
+                if !connect_button_for_recent.is_sensitive() {
+                    return;
+                }
                 address_entry_for_recent.set_text(&action_row.title());
                 connect_button_for_recent.emit_clicked();
             }
@@ -224,6 +248,24 @@ pub fn show_connect_to_server(parent: Option<&gtk::Window>, state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_userinfo_removes_credentials_only() {
+        assert_eq!(
+            strip_userinfo("smb://bob:pw@host/share"),
+            "smb://host/share"
+        );
+        assert_eq!(strip_userinfo("sftp://bob@host"), "sftp://host");
+        assert_eq!(strip_userinfo("smb://host/a@b"), "smb://host/a@b");
+        assert_eq!(strip_userinfo("smb://host/share"), "smb://host/share");
+    }
+
+    #[test]
+    fn record_network_history_never_stores_credentials() {
+        let mut history = Vec::new();
+        record_network_history(&mut history, "smb://bob:pw@host/share");
+        assert_eq!(history, vec!["smb://host/share".to_string()]);
+    }
 
     #[test]
     fn record_network_history_puts_the_new_address_first() {
