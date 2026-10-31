@@ -7,7 +7,7 @@
 //! touching this file.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -38,6 +38,11 @@ pub struct PluginInfo {
     /// Set/overwritten by `record_plugin_error` whenever a hook (or, later,
     /// a menu action/column provider) errors after a successful load.
     pub last_error: Option<String>,
+    /// Set when the registry switched off at least one of this plugin's
+    /// hooks, menu actions or column providers after too many consecutive
+    /// errors (or broke an event cascade it started). A UI can use this to
+    /// tell the user the plugin was auto-disabled.
+    pub auto_disabled: bool,
 }
 
 /// Events plugins can subscribe to via `api.on(event_name, fn)`.
@@ -131,6 +136,18 @@ const MAX_CONSECUTIVE_HOOK_ERRORS: u32 = 5;
 /// draining without ever doing unbounded work synchronously.
 const MAX_EVENTS_PER_DRAIN: usize = 64;
 
+/// Hard cap on queued, not-yet-dispatched events. Beyond this the newest
+/// events are dropped (with a warning) so a runaway emitter can't grow the
+/// queue without bound.
+const MAX_PENDING_EVENTS: usize = 1024;
+
+/// How many drain passes in a row may hit `MAX_EVENTS_PER_DRAIN` before the
+/// queue is treated as a runaway cascade and cleared.
+const MAX_SATURATED_DRAINS: u32 = 10;
+
+/// Upper bound on cached column values; the cache is cleared when exceeded.
+const MAX_COLUMN_CACHE_ENTRIES: usize = 10_000;
+
 /// Selection/directory snapshot handed to a menu action's callback -
 /// computed fresh at dispatch (click) time, not at registration time.
 pub struct MenuContext {
@@ -154,6 +171,8 @@ pub struct MenuActionReg {
     /// (never derived from the user-facing, possibly-duplicate `label`).
     pub action_id: String,
     pub callback: MenuActionCallback,
+    pub error_count: Cell<u32>,
+    pub disabled: Cell<bool>,
 }
 
 /// A single registered custom-column provider. Owned by
@@ -178,8 +197,14 @@ pub struct ColumnReg {
     /// docs must steer plugin authors toward computing from the path string
     /// alone or precomputing in an event hook instead (async column support
     /// is out of v1 scope).
-    pub provider: Box<dyn Fn(&Path) -> String>,
+    pub provider: ColumnProvider,
+    pub error_count: Cell<u32>,
+    pub disabled: Cell<bool>,
 }
+
+/// Callback computing a column's display string; `Err` counts toward the
+/// same consecutive-error auto-disable as hooks.
+pub type ColumnProvider = Box<dyn Fn(&Path) -> Result<String, String>>;
 
 /// Owns the plugin metadata list, the event-hook table, the pending event
 /// queue, the registered context-menu actions, and the registered custom
@@ -188,8 +213,14 @@ pub struct ColumnReg {
 pub struct PluginRegistry {
     plugins: RefCell<Vec<PluginInfo>>,
     hooks: RefCell<Vec<Rc<HookReg>>>,
-    pending_events: RefCell<Vec<(EventKind, EventPayload)>>,
+    /// `(kind, payload, plugin that was running when it was emitted)`.
+    pending_events: RefCell<VecDeque<(EventKind, EventPayload, Option<String>)>>,
     drain_scheduled: Cell<bool>,
+    /// Consecutive drain passes that processed `MAX_EVENTS_PER_DRAIN`.
+    saturated_drains: Cell<u32>,
+    /// Plugin whose Rust-side callback is currently executing, for
+    /// attributing events emitted re-entrantly.
+    current_plugin: RefCell<Option<String>>,
     menu_actions: RefCell<Vec<Rc<MenuActionReg>>>,
     columns: RefCell<Vec<Rc<ColumnReg>>>,
     /// Keyed by `(column_id, path)` - see `column_value`'s doc comment for
@@ -204,8 +235,10 @@ impl PluginRegistry {
         Rc::new(PluginRegistry {
             plugins: RefCell::new(Vec::new()),
             hooks: RefCell::new(Vec::new()),
-            pending_events: RefCell::new(Vec::new()),
+            pending_events: RefCell::new(VecDeque::new()),
             drain_scheduled: Cell::new(false),
+            saturated_drains: Cell::new(0),
+            current_plugin: RefCell::new(None),
             menu_actions: RefCell::new(Vec::new()),
             columns: RefCell::new(Vec::new()),
             column_cache: RefCell::new(HashMap::new()),
@@ -230,6 +263,82 @@ impl PluginRegistry {
         }
     }
 
+    /// Number of registered hooks (all plugins).
+    #[cfg(test)]
+    pub(crate) fn hook_count(&self) -> usize {
+        self.hooks.borrow().len()
+    }
+
+    /// Flags `id` as having had something auto-disabled.
+    fn mark_auto_disabled(&self, id: &str) {
+        if let Some(plugin) = self.plugins.borrow_mut().iter_mut().find(|p| p.id == id) {
+            plugin.auto_disabled = true;
+        }
+    }
+
+    /// Removes every hook, menu action and column registered by
+    /// `plugin_id` (used when a plugin's `setup()` fails part-way). The
+    /// registrations are moved out and dropped only after every borrow is
+    /// released; no plugin callback is invoked.
+    pub fn unregister_plugin(&self, plugin_id: &str) {
+        let removed_hooks: Vec<Rc<HookReg>> = {
+            let mut hooks = self.hooks.borrow_mut();
+            let (gone, keep) = hooks.drain(..).partition(|h| h.plugin_id == plugin_id);
+            *hooks = keep;
+            gone
+        };
+        let removed_actions: Vec<Rc<MenuActionReg>> = {
+            let mut actions = self.menu_actions.borrow_mut();
+            let (gone, keep) = actions.drain(..).partition(|a| a.plugin_id == plugin_id);
+            *actions = keep;
+            gone
+        };
+        let removed_columns: Vec<Rc<ColumnReg>> = {
+            let mut columns = self.columns.borrow_mut();
+            let (gone, keep) = columns.drain(..).partition(|c| c.plugin_id == plugin_id);
+            *columns = keep;
+            gone
+        };
+        if !removed_columns.is_empty() {
+            self.column_cache.borrow_mut().clear();
+        }
+        drop(removed_hooks);
+        drop(removed_actions);
+        drop(removed_columns);
+    }
+
+    /// Shared consecutive-error bookkeeping for hooks, menu actions and
+    /// column providers. Returns `true` when this failure tripped the
+    /// auto-disable threshold.
+    fn note_failure(
+        &self,
+        plugin_id: &str,
+        what: &str,
+        err: String,
+        error_count: &Cell<u32>,
+        disabled: &Cell<bool>,
+    ) -> bool {
+        tracing::warn!("plugin '{plugin_id}' {what} errored: {err}");
+        self.record_plugin_error(plugin_id, err);
+        let count = error_count.get() + 1;
+        error_count.set(count);
+        if count >= MAX_CONSECUTIVE_HOOK_ERRORS && !disabled.get() {
+            disabled.set(true);
+            self.mark_auto_disabled(plugin_id);
+            tracing::warn!("plugin '{plugin_id}' {what} disabled after {count} consecutive errors");
+            return true;
+        }
+        false
+    }
+
+    /// Runs `f` with `plugin_id` recorded as the currently executing plugin.
+    fn with_current_plugin<R>(&self, plugin_id: &str, f: impl FnOnce() -> R) -> R {
+        let previous = self.current_plugin.replace(Some(plugin_id.to_string()));
+        let result = f();
+        *self.current_plugin.borrow_mut() = previous;
+        result
+    }
+
     pub fn register_hook(&self, plugin_id: String, kind: EventKind, callback: HookCallback) {
         self.hooks.borrow_mut().push(Rc::new(HookReg {
             plugin_id,
@@ -248,7 +357,18 @@ impl PluginRegistry {
     ///   the time any hook runs, this call has long since returned and no
     ///   borrow from it is outstanding.
     pub fn emit(self: &Rc<Self>, kind: EventKind, payload: EventPayload) {
-        self.pending_events.borrow_mut().push((kind, payload));
+        let origin = self.current_plugin.borrow().clone();
+        {
+            let mut pending = self.pending_events.borrow_mut();
+            if pending.len() >= MAX_PENDING_EVENTS {
+                tracing::warn!(
+                    "plugin event queue full ({MAX_PENDING_EVENTS}); dropping '{}' event",
+                    kind.name()
+                );
+                return;
+            }
+            pending.push_back((kind, payload, origin));
+        }
         self.schedule_drain();
     }
 
@@ -277,10 +397,10 @@ impl PluginRegistry {
                 if pending.is_empty() {
                     None
                 } else {
-                    Some(pending.remove(0))
+                    pending.pop_front()
                 }
             };
-            let Some((kind, payload)) = next else {
+            let Some((kind, payload, _origin)) = next else {
                 break;
             };
             processed += 1;
@@ -290,8 +410,53 @@ impl PluginRegistry {
         // Cap hit with events still queued (a genuine cascade, or just a
         // large legitimate batch): yield to the main loop once instead of
         // looping synchronously, then keep draining on the next idle turn.
-        if !self.pending_events.borrow().is_empty() {
-            self.schedule_drain();
+        if self.pending_events.borrow().is_empty() {
+            self.saturated_drains.set(0);
+            return;
+        }
+        if processed >= MAX_EVENTS_PER_DRAIN {
+            let passes = self.saturated_drains.get() + 1;
+            self.saturated_drains.set(passes);
+            if passes >= MAX_SATURATED_DRAINS {
+                self.break_cascade();
+                return;
+            }
+        } else {
+            self.saturated_drains.set(0);
+        }
+        self.schedule_drain();
+    }
+
+    /// Clears a runaway event queue and disables the hooks of the plugins
+    /// whose callbacks emitted the leftover events (when known).
+    fn break_cascade(&self) {
+        let leftover: Vec<(EventKind, EventPayload, Option<String>)> =
+            self.pending_events.borrow_mut().drain(..).collect();
+        self.saturated_drains.set(0);
+        tracing::warn!(
+            "plugin event cascade: {MAX_SATURATED_DRAINS} full drain passes in a row; \
+             discarding {} queued events",
+            leftover.len()
+        );
+        let mut culprits: Vec<String> = leftover.iter().filter_map(|(_, _, o)| o.clone()).collect();
+        culprits.sort();
+        culprits.dedup();
+        for plugin_id in culprits {
+            let hooks: Vec<Rc<HookReg>> = self
+                .hooks
+                .borrow()
+                .iter()
+                .filter(|h| h.plugin_id == plugin_id)
+                .cloned()
+                .collect();
+            for hook in hooks {
+                hook.disabled.set(true);
+            }
+            self.record_plugin_error(
+                &plugin_id,
+                "runaway event cascade: plugin hooks disabled".to_string(),
+            );
+            self.mark_auto_disabled(&plugin_id);
         }
     }
 
@@ -310,27 +475,22 @@ impl PluginRegistry {
             .collect();
 
         for hook in hooks {
-            match (hook.callback)(payload) {
+            // A cascade breaker may have disabled it since the snapshot.
+            if hook.disabled.get() {
+                continue;
+            }
+            let result = self.with_current_plugin(&hook.plugin_id, || (hook.callback)(payload));
+            match result {
                 Ok(()) => hook.error_count.set(0),
                 Err(err) => {
-                    tracing::warn!(
-                        "plugin '{}' hook for '{}' errored: {}",
-                        hook.plugin_id,
-                        kind.name(),
-                        err
+                    let what = format!("hook for '{}'", kind.name());
+                    self.note_failure(
+                        &hook.plugin_id,
+                        &what,
+                        err,
+                        &hook.error_count,
+                        &hook.disabled,
                     );
-                    self.record_plugin_error(&hook.plugin_id, err);
-                    let count = hook.error_count.get() + 1;
-                    hook.error_count.set(count);
-                    if count >= MAX_CONSECUTIVE_HOOK_ERRORS {
-                        hook.disabled.set(true);
-                        tracing::warn!(
-                            "plugin '{}' hook for '{}' disabled after {} consecutive errors",
-                            hook.plugin_id,
-                            kind.name(),
-                            count
-                        );
-                    }
                 }
             }
         }
@@ -354,6 +514,8 @@ impl PluginRegistry {
             label,
             action_id: action_id.clone(),
             callback,
+            error_count: Cell::new(0),
+            disabled: Cell::new(false),
         }));
         action_id
     }
@@ -391,14 +553,26 @@ impl PluginRegistry {
             tracing::warn!("plugin-action dispatch: unknown action id '{action_id}'");
             return;
         };
-        if let Err(err) = (action.callback)(ctx) {
+        if action.disabled.get() {
             tracing::warn!(
-                "plugin '{}' menu action '{}' errored: {}",
+                "plugin '{}' menu action '{}' is disabled after repeated errors",
                 action.plugin_id,
-                action.label,
-                err
+                action.label
             );
-            self.record_plugin_error(&action.plugin_id, err);
+            return;
+        }
+        match self.with_current_plugin(&action.plugin_id, || (action.callback)(ctx)) {
+            Ok(()) => action.error_count.set(0),
+            Err(err) => {
+                let what = format!("menu action '{}'", action.label);
+                self.note_failure(
+                    &action.plugin_id,
+                    &what,
+                    err,
+                    &action.error_count,
+                    &action.disabled,
+                );
+            }
         }
     }
 
@@ -410,7 +584,7 @@ impl PluginRegistry {
         &self,
         plugin_id: String,
         title: String,
-        provider: Box<dyn Fn(&Path) -> String>,
+        provider: ColumnProvider,
     ) -> String {
         let mut columns = self.columns.borrow_mut();
         let n = columns.iter().filter(|c| c.plugin_id == plugin_id).count();
@@ -420,6 +594,8 @@ impl PluginRegistry {
             title,
             id: id.clone(),
             provider,
+            error_count: Cell::new(0),
+            disabled: Cell::new(false),
         }));
         id
     }
@@ -450,12 +626,10 @@ impl PluginRegistry {
     /// itself re-enter the registry (e.g. register another column), and
     /// holding the borrow across that call risks the same `RefCell`
     /// double-borrow panic class this codebase has hit and fixed elsewhere.
-    /// A provider error is the Lua backend's responsibility to translate
-    /// into `""` (and record as `last_error`) *before* it ever reaches this
-    /// function - the `Box<dyn Fn(&Path) -> String>` signature is
-    /// intentionally infallible, so a broken provider still only runs once
-    /// per (dir-load, path): the `""` result gets cached exactly like any
-    /// other value.
+    /// A provider error is recorded as the plugin's `last_error`, counted
+    /// toward the consecutive-error auto-disable, and mapped to `""`, which
+    /// is cached like any other value - so a broken provider still only
+    /// runs once per (dir-load, path).
     ///
     /// Unknown `column_id` (shouldn't happen - only ever called with ids
     /// from `columns_snapshot`) returns an empty string without touching the
@@ -476,8 +650,31 @@ impl PluginRegistry {
             return String::new();
         };
 
-        let value = (column.provider)(path);
-        self.column_cache.borrow_mut().insert(key, value.clone());
+        if column.disabled.get() {
+            return String::new();
+        }
+        let value = match self.with_current_plugin(&column.plugin_id, || (column.provider)(path)) {
+            Ok(value) => {
+                column.error_count.set(0);
+                value
+            }
+            Err(err) => {
+                let what = format!("column provider '{}'", column.title);
+                self.note_failure(
+                    &column.plugin_id,
+                    &what,
+                    err,
+                    &column.error_count,
+                    &column.disabled,
+                );
+                String::new()
+            }
+        };
+        let mut cache = self.column_cache.borrow_mut();
+        if cache.len() >= MAX_COLUMN_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, value.clone());
         value
     }
 
@@ -602,6 +799,12 @@ impl PluginApi {
         self.registry.record_plugin_error(&self.plugin_id, err);
     }
 
+    /// Removes everything this plugin registered so far (hooks, menu
+    /// actions, columns); used when its `setup()` fails.
+    pub fn unregister_plugin(&self) {
+        self.registry.unregister_plugin(&self.plugin_id);
+    }
+
     /// `api.add_menu_action(label, fn)` - registers a right-click
     /// context-menu entry under this plugin's id. Returns the generated
     /// `action_id` (backends generally don't need it - the menu is
@@ -619,7 +822,7 @@ impl PluginApi {
     /// plugin columns never participate in click-to-sort or grouping, so
     /// they can't interfere with `handle_sort_change`/`apply_group_for_current_dir`,
     /// which only ever touch the three built-in columns.
-    pub fn register_column(&self, title: String, provider: Box<dyn Fn(&Path) -> String>) -> String {
+    pub fn register_column(&self, title: String, provider: ColumnProvider) -> String {
         self.registry
             .register_column(self.plugin_id.clone(), title, provider)
     }
@@ -661,7 +864,11 @@ impl PluginApi {
     /// be wrong, add a `PERMISSION_FS_READ` following the exact same
     /// pattern as the two constants below.
     pub fn read_file(&self, path: &Path) -> Result<String, String> {
+        use std::io::Read;
         let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            return Err("not a regular file".to_string());
+        }
         if metadata.len() > MAX_PLUGIN_READ_BYTES {
             return Err(format!(
                 "file too large ({} bytes, limit {})",
@@ -669,7 +876,20 @@ impl PluginApi {
                 MAX_PLUGIN_READ_BYTES
             ));
         }
-        std::fs::read_to_string(path).map_err(|e| e.to_string())
+        // Bounded read: the file may grow between the metadata check and
+        // the read, so never trust the size alone.
+        let mut contents = String::new();
+        std::fs::File::open(path)
+            .map_err(|e| e.to_string())?
+            .take(MAX_PLUGIN_READ_BYTES + 1)
+            .read_to_string(&mut contents)
+            .map_err(|e| e.to_string())?;
+        if contents.len() as u64 > MAX_PLUGIN_READ_BYTES {
+            return Err(format!(
+                "file too large (limit {MAX_PLUGIN_READ_BYTES} bytes)"
+            ));
+        }
+        Ok(contents)
     }
 
     /// `api.write_file(path, contents)` - synchronous `std::fs::write`, same
@@ -716,18 +936,7 @@ impl PluginApi {
         }
         let (sender, receiver) = async_channel::unbounded::<(i32, String, String)>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let output = tokio::process::Command::new(&program)
-                .args(&args)
-                .output()
-                .await;
-            let result = match output {
-                Ok(output) => (
-                    output.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&output.stdout).into_owned(),
-                    String::from_utf8_lossy(&output.stderr).into_owned(),
-                ),
-                Err(e) => (-1, String::new(), e.to_string()),
-            };
+            let result = run_capped_process(&program, &args).await;
             let _ = sender.send(result).await;
         });
 
@@ -737,6 +946,69 @@ impl PluginApi {
             }
         });
         Ok(())
+    }
+}
+
+/// Wall-clock limit for a plugin-spawned process.
+const SPAWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Cap on captured stdout and on captured stderr of a plugin-spawned process.
+const MAX_SPAWN_OUTPUT_BYTES: u64 = 1024 * 1024; // 1 MiB each
+
+/// Reads at most `MAX_SPAWN_OUTPUT_BYTES` from `reader`, then keeps draining
+/// (discarding) so the child never blocks on a full pipe.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    if let Some(mut reader) = reader {
+        let _ = (&mut reader)
+            .take(MAX_SPAWN_OUTPUT_BYTES)
+            .read_to_end(&mut buf)
+            .await;
+        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    }
+    buf
+}
+
+/// Runs `program` with a timeout and capped output. The child is killed if
+/// the future is dropped (timeout included).
+async fn run_capped_process(program: &str, args: &[String]) -> (i32, String, String) {
+    use std::process::Stdio;
+    let mut child = match tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => return (-1, String::new(), e.to_string()),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let work = async {
+        let (out, err, status) =
+            tokio::join!(read_capped(stdout), read_capped(stderr), child.wait());
+        (out, err, status)
+    };
+    match tokio::time::timeout(SPAWN_TIMEOUT, work).await {
+        Ok((out, err, status)) => match status {
+            Ok(status) => (
+                status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out).into_owned(),
+                String::from_utf8_lossy(&err).into_owned(),
+            ),
+            Err(e) => (-1, String::new(), e.to_string()),
+        },
+        Err(_) => (
+            -1,
+            String::new(),
+            format!(
+                "process timed out after {}s and was killed",
+                SPAWN_TIMEOUT.as_secs()
+            ),
+        ),
     }
 }
 
@@ -995,6 +1267,7 @@ mod tests {
             enabled: true,
             load_error: None,
             last_error: None,
+            auto_disabled: false,
         }
     }
 
@@ -1360,8 +1633,10 @@ mod tests {
     #[test]
     fn register_column_generates_collision_free_ids_and_snapshot_preserves_order() {
         let registry = PluginRegistry::new();
-        let id_a1 = registry.register_column("a".into(), "Ext".into(), Box::new(|_| String::new()));
-        let id_a2 = registry.register_column("a".into(), "Git".into(), Box::new(|_| String::new()));
+        let id_a1 =
+            registry.register_column("a".into(), "Ext".into(), Box::new(|_| Ok(String::new())));
+        let id_a2 =
+            registry.register_column("a".into(), "Git".into(), Box::new(|_| Ok(String::new())));
         assert_eq!(id_a1, "a.0");
         assert_eq!(id_a2, "a.1");
         assert_eq!(
@@ -1383,9 +1658,10 @@ mod tests {
             "Ext".into(),
             Box::new(move |path| {
                 calls_provider.set(calls_provider.get() + 1);
-                path.extension()
+                Ok(path
+                    .extension()
                     .map(|e| e.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                    .unwrap_or_default())
             }),
         );
 
@@ -1414,7 +1690,7 @@ mod tests {
             "Ext".into(),
             Box::new(move |_path| {
                 calls_provider.set(calls_provider.get() + 1);
-                "x".to_string()
+                Ok("x".to_string())
             }),
         );
         let path = PathBuf::from("/f");
@@ -1476,5 +1752,114 @@ mod tests {
             assert_eq!(EventKind::from_name(kind.name()), Some(kind));
         }
         assert_eq!(EventKind::from_name("not-a-real-event"), None);
+    }
+
+    #[test]
+    fn unregister_plugin_removes_only_that_plugins_registrations() {
+        let registry = PluginRegistry::new();
+        registry.add_plugin(sample_plugin("a"));
+        registry.add_plugin(sample_plugin("b"));
+        for id in ["a", "b"] {
+            registry.register_hook(id.to_string(), EventKind::DirChanged, Box::new(|_| Ok(())));
+            registry.register_menu_action(id.to_string(), "m".into(), Box::new(|_| Ok(())));
+            registry.register_column(id.to_string(), "c".into(), Box::new(|_| Ok(String::new())));
+        }
+        registry.unregister_plugin("a");
+        assert_eq!(registry.hook_count(), 1);
+        assert_eq!(registry.menu_snapshot().len(), 1);
+        assert_eq!(registry.columns_snapshot().len(), 1);
+        assert_eq!(registry.menu_snapshot()[0].0, "b.0");
+    }
+
+    #[test]
+    fn menu_action_and_column_auto_disable_after_consecutive_errors() {
+        let registry = PluginRegistry::new();
+        registry.add_plugin(sample_plugin("p"));
+        let calls = Rc::new(Cell::new(0u32));
+        let calls_a = calls.clone();
+        let action = registry.register_menu_action(
+            "p".into(),
+            "Fails".into(),
+            Box::new(move |_| {
+                calls_a.set(calls_a.get() + 1);
+                Err("nope".to_string())
+            }),
+        );
+        let ctx = MenuContext {
+            selected: vec![],
+            current_dir: PathBuf::from("/"),
+        };
+        for _ in 0..(MAX_CONSECUTIVE_HOOK_ERRORS + 3) {
+            registry.dispatch_menu_action(&action, &ctx);
+        }
+        assert_eq!(calls.get(), MAX_CONSECUTIVE_HOOK_ERRORS);
+
+        let col_calls = Rc::new(Cell::new(0u32));
+        let col_calls_p = col_calls.clone();
+        let col = registry.register_column(
+            "p".into(),
+            "C".into(),
+            Box::new(move |_| {
+                col_calls_p.set(col_calls_p.get() + 1);
+                Err("bad".to_string())
+            }),
+        );
+        for i in 0..(MAX_CONSECUTIVE_HOOK_ERRORS + 3) {
+            let value = registry.column_value(&col, &PathBuf::from(format!("/f{i}")));
+            assert_eq!(value, "");
+        }
+        assert_eq!(col_calls.get(), MAX_CONSECUTIVE_HOOK_ERRORS);
+        assert!(registry.plugin_infos()[0].auto_disabled);
+    }
+
+    #[test]
+    fn column_cache_is_cleared_when_it_exceeds_its_cap() {
+        let registry = PluginRegistry::new();
+        let col = registry.register_column("p".into(), "C".into(), Box::new(|_| Ok("v".into())));
+        for i in 0..(MAX_COLUMN_CACHE_ENTRIES + 5) {
+            registry.column_value(&col, &PathBuf::from(format!("/f{i}")));
+        }
+        assert!(registry.column_cache.borrow().len() <= MAX_COLUMN_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn pending_event_queue_is_capped() {
+        dispatch_to_shared_test_thread(|| {
+            let _guard = glib_test_lock();
+            let registry = PluginRegistry::new();
+            for _ in 0..(MAX_PENDING_EVENTS + 100) {
+                registry.emit(EventKind::DirChanged, EventPayload::None);
+            }
+            assert_eq!(registry.pending_events.borrow().len(), MAX_PENDING_EVENTS);
+            pump_until_idle(200);
+        });
+    }
+
+    #[test]
+    fn runaway_event_cascade_is_broken_and_the_emitter_disabled() {
+        dispatch_to_shared_test_thread(|| {
+            let _guard = glib_test_lock();
+            let registry = PluginRegistry::new();
+            registry.add_plugin(sample_plugin("loopy"));
+            let reg = registry.clone();
+            registry.register_hook(
+                "loopy".to_string(),
+                EventKind::DirChanged,
+                Box::new(move |_| {
+                    // Two events per event: the queue can only grow.
+                    reg.emit(EventKind::DirChanged, EventPayload::None);
+                    reg.emit(EventKind::DirChanged, EventPayload::None);
+                    Ok(())
+                }),
+            );
+            registry.emit(EventKind::DirChanged, EventPayload::None);
+            pump_until_idle(500);
+            assert!(registry.pending_events.borrow().is_empty());
+            let info = registry.plugin_infos().into_iter().next().unwrap();
+            assert!(info.auto_disabled);
+            assert!(info.last_error.unwrap().contains("cascade"));
+            // Break the Rc cycle so the test doesn't leak.
+            registry.unregister_plugin("loopy");
+        });
     }
 }

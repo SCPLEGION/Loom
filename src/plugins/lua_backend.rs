@@ -4,9 +4,12 @@
 //! EventKind, EventPayload}` - so a future JS/Python backend can be added
 //! alongside this one without touching the registry at all.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use mlua::{Lua, Table, Value};
+use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Table, Value, VmState};
 
 use super::ScriptBackend;
 use super::registry::{EventKind, EventPayload, MenuContext, PluginApi, PluginInfo};
@@ -15,6 +18,77 @@ use super::registry::{EventKind, EventPayload, MenuContext, PluginApi, PluginInf
 /// payloads - a generous but finite cap guards against e.g. accidentally
 /// pointing the plugins directory at something huge.
 const MAX_PLUGIN_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB
+
+/// Hard cap on a plugin interpreter's heap.
+const LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+
+/// Wall-clock budget for one entry into Lua from a hook, menu action, column
+/// provider or dialog/process callback. All Lua runs on the GTK main thread,
+/// so an unbounded plugin would freeze the whole UI.
+const CALL_BUDGET: Duration = Duration::from_millis(100);
+
+/// Larger budget for evaluating the plugin chunk and running `setup()`.
+const SETUP_BUDGET: Duration = Duration::from_millis(500);
+
+/// The VM checks the deadline once per this many instructions.
+const HOOK_INSTRUCTION_INTERVAL: u32 = 10_000;
+
+/// Shared per-interpreter deadline checked by the instruction-count hook.
+/// Must be re-armed before **every** entry into Lua; `None` means "no limit
+/// currently armed".
+#[derive(Clone, Default)]
+struct Deadline(Rc<Cell<Option<Instant>>>);
+
+impl Deadline {
+    fn arm(&self, budget: Duration) {
+        self.0.set(Some(Instant::now() + budget));
+    }
+
+    fn expired(&self) -> bool {
+        self.0.get().is_some_and(|d| Instant::now() >= d)
+    }
+}
+
+/// Creates a sandboxed interpreter: no `io`/`os`/`package`/`debug`, no way to
+/// load code from disk or strings, a memory cap and a wall-clock watchdog.
+fn new_sandboxed_lua(deadline: &Deadline) -> mlua::Result<Lua> {
+    let lua = Lua::new_with(
+        StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE,
+        LuaOptions::default(),
+    )?;
+    lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES)?;
+
+    let globals = lua.globals();
+    for name in [
+        "dofile",
+        "loadfile",
+        "load",
+        "loadstring",
+        "require",
+        "package",
+        "collectgarbage",
+    ] {
+        globals.set(name, Value::Nil)?;
+    }
+    if let Ok(string) = globals.get::<Table>("string") {
+        string.set("dump", Value::Nil)?;
+    }
+
+    let hook_deadline = deadline.clone();
+    lua.set_global_hook(
+        HookTriggers::new().every_nth_instruction(HOOK_INSTRUCTION_INTERVAL),
+        move |_, _| {
+            if hook_deadline.expired() {
+                Err(mlua::Error::runtime(
+                    "plugin exceeded its execution time limit",
+                ))
+            } else {
+                Ok(VmState::Continue)
+            }
+        },
+    )?;
+    Ok(lua)
+}
 
 pub struct LuaBackend;
 
@@ -51,6 +125,7 @@ impl ScriptBackend for LuaBackend {
             enabled: true,
             load_error: None,
             last_error: None,
+            auto_disabled: false,
         };
 
         let metadata = match std::fs::metadata(path) {
@@ -83,9 +158,18 @@ impl ScriptBackend for LuaBackend {
             }
         };
 
-        let lua = Lua::new();
+        let deadline = Deadline::default();
+        let lua = match new_sandboxed_lua(&deadline) {
+            Ok(lua) => lua,
+            Err(e) => {
+                let msg = format!("failed to create Lua sandbox: {e}");
+                tracing::error!("plugin '{id}': {msg}");
+                info.load_error = Some(msg);
+                return info;
+            }
+        };
 
-        let api_table = match install_api_table(&lua, &api) {
+        let api_table = match install_api_table(&lua, &api, &deadline) {
             Ok(t) => t,
             Err(e) => {
                 let msg = format!("failed to install plugin API: {e}");
@@ -95,6 +179,7 @@ impl ScriptBackend for LuaBackend {
             }
         };
 
+        deadline.arm(SETUP_BUDGET);
         let table: Table = match lua.load(&src).set_name(file_name).eval::<Table>() {
             Ok(t) => t,
             Err(e) => {
@@ -137,10 +222,14 @@ impl ScriptBackend for LuaBackend {
 
         match table.get::<mlua::Function>("setup") {
             Ok(setup) => {
+                deadline.arm(SETUP_BUDGET);
                 if let Err(e) = setup.call::<()>(api_table) {
                     let msg = e.to_string();
                     tracing::warn!("plugin '{id}' setup() failed: {msg}");
                     info.load_error = Some(msg);
+                    // A half-run setup() may already have registered hooks,
+                    // menu actions or columns - none of them may stay live.
+                    api.unregister_plugin();
                 }
             }
             Err(_) => {
@@ -150,6 +239,7 @@ impl ScriptBackend for LuaBackend {
             }
         }
 
+        deadline.0.set(None);
         info
     }
 }
@@ -164,7 +254,7 @@ fn plugin_id(path: &Path) -> String {
 /// Every function closes over a `PluginApi` clone (cheap: `AppState` clone +
 /// `Rc` clone + `String` clone) rather than any raw `AppState`/GTK type, so
 /// this file stays the only place that has to reconcile Rust <-> Lua types.
-fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
+fn install_api_table(lua: &Lua, api: &PluginApi, deadline: &Deadline) -> mlua::Result<Table> {
     let table = lua.create_table()?;
 
     let api_log = api.clone();
@@ -223,6 +313,7 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
     // build the payload table.
     let api_on = api.clone();
     let lua_for_on = lua.clone();
+    let deadline_on = deadline.clone();
     table.set(
         "on",
         lua.create_function(move |_, (event_name, callback): (String, mlua::Function)| {
@@ -232,11 +323,13 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
                 )));
             };
             let lua_for_hook = lua_for_on.clone();
+            let deadline = deadline_on.clone();
             api_on.register_hook(
                 kind,
                 Box::new(move |payload: &EventPayload| {
                     let value =
                         payload_to_lua(&lua_for_hook, payload).map_err(|e| e.to_string())?;
+                    deadline.arm(CALL_BUDGET);
                     callback.call::<()>(value).map_err(|e| e.to_string())
                 }),
             );
@@ -252,15 +345,18 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
     // loaded.
     let api_menu = api.clone();
     let lua_for_menu = lua.clone();
+    let deadline_menu = deadline.clone();
     table.set(
         "add_menu_action",
         lua.create_function(move |_, (label, callback): (String, mlua::Function)| {
             let lua_for_cb = lua_for_menu.clone();
+            let deadline = deadline_menu.clone();
             api_menu.register_menu_action(
                 label,
                 Box::new(move |ctx: &MenuContext| {
                     let ctx_table =
                         menu_context_to_lua(&lua_for_cb, ctx).map_err(|e| e.to_string())?;
+                    deadline.arm(CALL_BUDGET);
                     callback.call::<()>(ctx_table).map_err(|e| e.to_string())
                 }),
             );
@@ -289,10 +385,11 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
     // value.
     let api_column = api.clone();
     let lua_for_column = lua.clone();
+    let deadline_column = deadline.clone();
     table.set(
         "add_column",
         lua.create_function(move |_, (title, callback): (String, mlua::Function)| {
-            let api_err = api_column.clone();
+            let deadline = deadline_column.clone();
             // Moved into the closure below purely to keep the interpreter
             // alive for as long as this provider is registered (see the
             // doc comment above) - never otherwise used.
@@ -302,19 +399,8 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
                 Box::new(move |path: &Path| {
                     let _keep_lua_alive = &_lua_for_column;
                     let path_str = path.to_string_lossy().into_owned();
-                    match callback.call::<String>(path_str) {
-                        Ok(value) => value,
-                        Err(e) => {
-                            let msg = e.to_string();
-                            tracing::warn!(
-                                "plugin '{}' column provider errored: {}",
-                                api_err.plugin_id(),
-                                msg
-                            );
-                            api_err.record_error(msg);
-                            String::new()
-                        }
-                    }
+                    deadline.arm(CALL_BUDGET);
+                    callback.call::<String>(path_str).map_err(|e| e.to_string())
                 }),
             );
             Ok(())
@@ -327,15 +413,18 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
     // sensible to propagate *to* by the time this runs (the dialog has
     // already closed).
     let api_confirm = api.clone();
+    let deadline_confirm = deadline.clone();
     table.set(
         "confirm",
         lua.create_function(
             move |_, (heading, body, callback): (String, String, mlua::Function)| {
                 let api_err = api_confirm.clone();
+                let deadline = deadline_confirm.clone();
                 api_confirm.confirm(
                     heading,
                     body,
                     Box::new(move || {
+                        deadline.arm(CALL_BUDGET);
                         if let Err(e) = callback.call::<()>(()) {
                             let msg = e.to_string();
                             tracing::warn!(
@@ -355,15 +444,18 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
     // `api.prompt(heading, initial, fn)` - `fn(text)` runs only if the user
     // confirms; same error-containment note as `confirm` above.
     let api_prompt = api.clone();
+    let deadline_prompt = deadline.clone();
     table.set(
         "prompt",
         lua.create_function(
             move |_, (heading, initial, callback): (String, String, mlua::Function)| {
                 let api_err = api_prompt.clone();
+                let deadline = deadline_prompt.clone();
                 api_prompt.prompt(
                     heading,
                     initial,
                     Box::new(move |text: String| {
+                        deadline.arm(CALL_BUDGET);
                         if let Err(e) = callback.call::<()>(text) {
                             let msg = e.to_string();
                             tracing::warn!(
@@ -414,6 +506,7 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
     // once `program` exits, asynchronously (the UI stays responsive while it
     // runs). `args_table` is a plain Lua array of strings.
     let api_spawn = api.clone();
+    let deadline_spawn = deadline.clone();
     table.set(
         "spawn",
         lua.create_function(
@@ -422,6 +515,7 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
                     .sequence_values::<String>()
                     .collect::<mlua::Result<Vec<String>>>()?;
                 let api_err = api_spawn.clone();
+                let deadline = deadline_spawn.clone();
                 // Unlike `read_file`/`write_file`, `spawn` has no established
                 // `nil, err` return convention (its normal return is nothing
                 // at all - the outcome only ever reaches Lua later, via
@@ -434,6 +528,7 @@ fn install_api_table(lua: &Lua, api: &PluginApi) -> mlua::Result<Table> {
                         program,
                         args,
                         Box::new(move |code, stdout, stderr| {
+                            deadline.arm(CALL_BUDGET);
                             if let Err(e) = callback.call::<()>((code, stdout, stderr)) {
                                 let msg = e.to_string();
                                 tracing::warn!(
@@ -508,6 +603,7 @@ mod tests {
     use crate::core::app_state::AppState;
     use crate::plugins::registry::PluginRegistry;
     use std::path::PathBuf;
+    use std::rc::Rc;
 
     /// Dispatches exactly whatever is ready on the default main context right
     /// now, without blocking to wait for anything new - mirrors one turn of
@@ -1240,5 +1336,116 @@ mod tests {
         if ran.is_none() {
             eprintln!("skipping: no display available to initialize GTK");
         }
+    }
+
+    /// Loads `src` as plugin `name` against a real `AppState` and hands the
+    /// result to `check`. Self-skips without a display.
+    fn with_loaded_plugin(
+        name: &'static str,
+        src: &'static str,
+        check: impl FnOnce(&Rc<PluginRegistry>, PluginInfo) + Send + std::panic::UnwindSafe + 'static,
+    ) {
+        let ran = run_gtk_test(move || {
+            let _guard = crate::plugins::registry::glib_test_lock();
+            let dir = scratch_dir(name);
+            let state = test_app_state(dir.clone()).expect("GTK was already confirmed available");
+            settle_gtk_main_loop(std::time::Duration::from_millis(300));
+            let registry = PluginRegistry::new();
+            let api = PluginApi::new(state, registry.clone(), name.to_string());
+            let path = dir.join(format!("{name}.lua"));
+            std::fs::write(&path, src).unwrap();
+            let info = LuaBackend.load(&path, api);
+            registry.add_plugin(info.clone());
+            check(&registry, info);
+        });
+        if ran.is_none() {
+            eprintln!("skipping: no display available to initialize GTK");
+        }
+    }
+
+    #[test]
+    fn dangerous_globals_are_absent_from_the_plugin_environment() {
+        with_loaded_plugin(
+            "sandbox_globals",
+            r#"
+            local bad = {}
+            for _, n in ipairs({"os","io","package","require","load","loadfile","dofile","collectgarbage","debug"}) do
+                if _G[n] ~= nil then bad[#bad+1] = n end
+            end
+            if string.dump ~= nil then bad[#bad+1] = "string.dump" end
+            return { setup = function(api)
+                if #bad > 0 then error("leaked: " .. table.concat(bad, ",")) end
+                if type(print) ~= "function" or type(string.format) ~= "function" then error("missing safe libs") end
+            end }
+            "#,
+            |_, info| assert!(info.load_error.is_none(), "{:?}", info.load_error),
+        );
+    }
+
+    #[test]
+    fn infinite_loop_in_setup_returns_a_load_error_instead_of_hanging() {
+        with_loaded_plugin(
+            "loop_setup",
+            "return { setup = function() while true do end end }",
+            |registry, info| {
+                let err = info.load_error.expect("setup must time out");
+                assert!(err.contains("time limit"), "{err}");
+                assert_eq!(registry.plugin_infos().len(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn infinite_loop_in_hook_errors_out_and_disables_the_hook() {
+        with_loaded_plugin(
+            "loop_hook",
+            "return { setup = function(api) api.on('dir-changed', function() while true do end end) end }",
+            |registry, info| {
+                assert!(info.load_error.is_none(), "{:?}", info.load_error);
+                let start = std::time::Instant::now();
+                for _ in 0..8 {
+                    registry.emit(
+                        crate::plugins::registry::EventKind::DirChanged,
+                        EventPayload::Dir(PathBuf::from("/tmp")),
+                    );
+                    pump_until_idle(10);
+                }
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                let info = registry.plugin_infos().into_iter().next().unwrap();
+                assert!(info.last_error.unwrap().contains("time limit"));
+                assert!(info.auto_disabled);
+            },
+        );
+    }
+
+    #[test]
+    fn read_file_rejects_non_regular_files() {
+        with_loaded_plugin(
+            "read_devzero",
+            r#"return { setup = function(api)
+                local ok, err = api.read_file("/dev/zero")
+                if ok ~= nil or err == nil then error("expected failure") end
+            end }"#,
+            |_, info| assert!(info.load_error.is_none(), "{:?}", info.load_error),
+        );
+    }
+
+    #[test]
+    fn failed_setup_leaves_nothing_registered() {
+        with_loaded_plugin(
+            "half_setup",
+            r#"return { setup = function(api)
+                api.on('dir-changed', function() end)
+                api.add_menu_action('x', function() end)
+                api.add_column('c', function() return '' end)
+                error('boom')
+            end }"#,
+            |registry, info| {
+                assert!(info.load_error.is_some());
+                assert!(registry.menu_snapshot().is_empty());
+                assert!(registry.columns_snapshot().is_empty());
+                assert_eq!(registry.hook_count(), 0);
+            },
+        );
     }
 }
