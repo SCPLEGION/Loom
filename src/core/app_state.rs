@@ -338,6 +338,10 @@ struct AppStateInner {
     // Kind of the most recent failed directory scan (cleared on success), so
     // the UI can pick an appropriate error presentation.
     last_scan_error: RefCell<Option<std::io::ErrorKind>>,
+    // Generation of the newest scan whose result has been handled; the
+    // delayed "Loading..." timer checks it so a scan that finished quickly
+    // never flashes the spinner.
+    scan_landed_generation: std::cell::Cell<u64>,
     // Set by `teardown()`: the tab was closed, skip it in `for_each_tab`.
     torn_down: std::cell::Cell<bool>,
     pending_plugin_events: RefCell<Vec<(crate::plugins::EventKind, crate::plugins::EventPayload)>>,
@@ -456,6 +460,7 @@ impl AppState {
             toast_overlay: RefCell::new(None),
             reload_generation: std::cell::Cell::new(0),
             last_scan_error: RefCell::new(None),
+            scan_landed_generation: std::cell::Cell::new(0),
             torn_down: std::cell::Cell::new(false),
         }));
         ALL_STATES.with(|all| all.borrow_mut().push(Rc::downgrade(&state.0)));
@@ -702,8 +707,6 @@ impl AppState {
     }
 
     /// Kind of the last failed directory scan, if the most recent scan failed.
-    // Consumed by the upcoming error-StatusPage UI.
-    #[allow(dead_code)]
     pub fn last_scan_error(&self) -> Option<std::io::ErrorKind> {
         *self.0.last_scan_error.borrow()
     }
@@ -2881,6 +2884,7 @@ impl AppState {
         let (icon, title, description) = match kind {
             EmptyKind::NotEmpty => {
                 page.set_visible(false);
+                page.set_child(None::<&gtk::Widget>);
                 return;
             }
             EmptyKind::Empty => ("folder-symbolic", "Folder is empty", None),
@@ -2891,10 +2895,49 @@ impl AppState {
                 Some("Only hidden files \u{2014} press Ctrl+H to show them"),
             ),
         };
-        page.set_icon_name(Some(icon));
+        Self::present_page(&page, Some(icon), title, description);
+    }
+
+    /// Fills the overlay status page; clears any spinner a previous
+    /// "Loading..." state left in it.
+    fn present_page(
+        page: &adw::StatusPage,
+        icon: Option<&str>,
+        title: &str,
+        description: Option<&str>,
+    ) {
+        page.set_child(None::<&gtk::Widget>);
+        page.set_icon_name(icon);
         page.set_title(title);
         page.set_description(description);
         page.set_visible(true);
+    }
+
+    /// Shown only when a navigation's scan is still running after a short
+    /// grace period (see `reload`).
+    fn show_loading_page(&self) {
+        let Some(page) = self.0.empty_page.borrow().clone() else {
+            return;
+        };
+        Self::present_page(&page, None, "Loading\u{2026}", None);
+        let spinner = adw::Spinner::new();
+        spinner.set_width_request(32);
+        spinner.set_height_request(32);
+        spinner.set_halign(gtk::Align::Center);
+        page.set_child(Some(&spinner));
+    }
+
+    /// Error presentation for a folder that can't be listed (permissions
+    /// removed, deleted underneath us, ...), based on `last_scan_error`.
+    fn show_error_page(&self, detail: &str) {
+        let Some(page) = self.0.empty_page.borrow().clone() else {
+            return;
+        };
+        let Some(kind) = self.last_scan_error() else {
+            return;
+        };
+        let (icon, title, description) = scan_error_text(kind, detail);
+        Self::present_page(&page, Some(icon), title, Some(&description));
     }
 
     /// Re-presents the cached scan under the current view settings (hidden
@@ -3093,6 +3136,19 @@ impl AppState {
         // column sort).
         let is_new_dir = self.0.last_sorted_dir.borrow().as_deref() != Some(dir.as_path());
 
+        if is_new_dir {
+            // Only a slow scan (network mount, huge folder) gets a spinner;
+            // a fast one lands before the timer fires and never flashes it.
+            let state = self.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                if state.0.reload_generation.get() == generation
+                    && state.0.scan_landed_generation.get() != generation
+                {
+                    state.show_loading_page();
+                }
+            });
+        }
+
         let scan_dir = dir.clone();
         // A `Result`, not a bare `Vec`: a failed scan (unreadable directory,
         // deleted mid-navigation) used to send nothing at all, so the
@@ -3114,6 +3170,7 @@ impl AppState {
             if state.0.reload_generation.get() != generation {
                 return;
             }
+            state.0.scan_landed_generation.set(generation);
             let entries = match scanned {
                 Ok(entries) => {
                     *state.0.last_scan_error.borrow_mut() = None;
@@ -3122,9 +3179,19 @@ impl AppState {
                 Err(err) => {
                     tracing::warn!("Failed to scan {:?}: {}", dir, err);
                     *state.0.last_scan_error.borrow_mut() = Some(err.kind());
-                    state.show_toast(&format!("Couldn't open {}: {err}", dir.display()));
                     if is_new_dir {
+                        state.show_toast(&format!("Couldn't open {}: {err}", dir.display()));
                         state.roll_back_failed_navigation(&dir);
+                    }
+                    // Still on the broken folder (it became unreadable or was
+                    // deleted while shown, or there was nowhere to roll back
+                    // to): replace the stale listing with an error page.
+                    if state.current_dir() == dir {
+                        state.0.store.remove_all();
+                        state.0.last_entries.borrow_mut().clear();
+                        *state.0.last_scan.borrow_mut() = None;
+                        state.update_status();
+                        state.show_error_page(&err.to_string());
                     }
                     None
                 }
@@ -3212,6 +3279,49 @@ impl AppState {
                 state.drain_plugin_events();
             }
         });
+    }
+}
+
+/// Icon, title and description for the error page of a failed folder scan.
+fn scan_error_text(kind: std::io::ErrorKind, detail: &str) -> (&'static str, &'static str, String) {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::PermissionDenied => (
+            "dialog-password-symbolic",
+            "No Permission",
+            "You don't have access to this folder".to_string(),
+        ),
+        ErrorKind::NotFound => (
+            "action-unavailable-symbolic",
+            "Folder Not Found",
+            "It may have been moved or deleted".to_string(),
+        ),
+        _ => (
+            "dialog-error-symbolic",
+            "Couldn't Open Folder",
+            detail.to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod scan_error_tests {
+    use super::scan_error_text;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn maps_error_kinds_to_titles() {
+        assert_eq!(
+            scan_error_text(ErrorKind::PermissionDenied, "x").1,
+            "No Permission"
+        );
+        assert_eq!(
+            scan_error_text(ErrorKind::NotFound, "x").1,
+            "Folder Not Found"
+        );
+        let other = scan_error_text(ErrorKind::TimedOut, "timed out");
+        assert_eq!(other.1, "Couldn't Open Folder");
+        assert_eq!(other.2, "timed out");
     }
 }
 

@@ -163,6 +163,7 @@ fn main() -> glib::ExitCode {
         let snapshot = config.snapshot();
         // Also picks the app-wide `adw::ColorScheme` to match `theme_id` -
         // see `ui::theme::apply_theme`'s doc comment.
+        ui::theme::install_base_css();
         ui::theme::apply_config(&snapshot);
         ui::theme::init_watchers(config.clone());
         let folder_db = crate::core::folder_db::FolderDb::open_default()

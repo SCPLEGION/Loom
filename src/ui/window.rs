@@ -132,6 +132,14 @@ pub fn build_window(
         window.maximize();
     }
 
+    // Narrow windows: sidebars become overlays instead of eating the width.
+    if let Ok(condition) = adw::BreakpointCondition::parse("max-width: 600sp") {
+        let breakpoint = adw::Breakpoint::new(condition);
+        breakpoint.connect_apply(|_| set_all_sidebars_collapsed(true));
+        breakpoint.connect_unapply(|_| set_all_sidebars_collapsed(false));
+        adw::prelude::AdwApplicationWindowExt::add_breakpoint(&window, breakpoint);
+    }
+
     // Confirms every close-page request immediately - a file manager has no
     // "unsaved changes" concept to prompt about. Without a handler here,
     // AdwTabView leaves the page waiting on a confirmation that never
@@ -448,6 +456,40 @@ fn attach_tab_labels(
     });
 }
 
+thread_local! {
+    // Every tab's sidebar split view, so the window-level breakpoint can
+    // collapse them all (tabs are separate widget trees).
+    static SPLIT_VIEWS: std::cell::RefCell<Vec<glib::WeakRef<adw::OverlaySplitView>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static SIDEBAR_COLLAPSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tracks a tab's split view and puts it in the window's current
+/// (collapsed / docked) state.
+fn register_split_view(split_view: &adw::OverlaySplitView) {
+    let collapsed = SIDEBAR_COLLAPSED.with(|c| c.get());
+    apply_collapsed(split_view, collapsed);
+    SPLIT_VIEWS.with(|views| {
+        let mut views = views.borrow_mut();
+        views.retain(|w| w.upgrade().is_some());
+        views.push(split_view.downgrade());
+    });
+}
+
+fn apply_collapsed(split_view: &adw::OverlaySplitView, collapsed: bool) {
+    split_view.set_collapsed(collapsed);
+    split_view.set_show_sidebar(!collapsed);
+}
+
+fn set_all_sidebars_collapsed(collapsed: bool) {
+    SIDEBAR_COLLAPSED.with(|c| c.set(collapsed));
+    let live: Vec<adw::OverlaySplitView> =
+        SPLIT_VIEWS.with(|views| views.borrow().iter().filter_map(|w| w.upgrade()).collect());
+    for view in live {
+        apply_collapsed(&view, collapsed);
+    }
+}
+
 fn tab_title(dir: &std::path::Path) -> String {
     dir.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -479,8 +521,9 @@ fn build_tab(
 ) -> (gtk::Widget, crate::core::app_state::AppState) {
     let action_group = gio::SimpleActionGroup::new();
 
+    let window_title = adw::WindowTitle::new("Loom", "");
     let header_bar = adw::HeaderBar::builder()
-        .title_widget(&adw::WindowTitle::new("Loom", ""))
+        .title_widget(&window_title)
         .build();
 
     let main_menu = gio::Menu::new();
@@ -509,7 +552,18 @@ fn build_tab(
         .menu_model(&main_menu)
         .tooltip_text("Main Menu")
         .build();
+    menu_button.update_property(&[gtk::accessible::Property::Label("Main Menu")]);
     header_bar.pack_end(&menu_button);
+
+    // Sidebar toggle; bound to the split view's `show-sidebar` further down
+    // (the split view doesn't exist yet at this point).
+    let sidebar_toggle = gtk::ToggleButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text("Toggle Sidebar (F9)")
+        .active(true)
+        .build();
+    sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Toggle Sidebar")]);
+    header_bar.pack_start(&sidebar_toggle);
 
     let (
         scrolled_file_view,
@@ -532,8 +586,14 @@ fn build_tab(
         .find(|(id, _)| *id == "type")
         .map(|(_, column)| column.clone())
         .expect("build_file_view always creates the type column");
-    let (nav_box, back_button, forward_button, up_button, address_entry) =
-        crate::ui::toolbar::build_navigation_bar();
+    let crate::ui::toolbar::NavigationBar {
+        nav_box,
+        back_button,
+        forward_button,
+        up_button,
+        address_entry,
+        path_bar,
+    } = crate::ui::toolbar::build_navigation_bar();
 
     // "View" menu (grouping + row density): built here, alongside the
     // hamburger Settings menu, for consistency - appended directly into the
@@ -579,6 +639,7 @@ fn build_tab(
         .menu_model(&view_menu)
         .tooltip_text("View Options")
         .build();
+    view_menu_button.update_property(&[gtk::accessible::Property::Label("View Options")]);
     nav_box.append(&view_menu_button);
 
     let status_label = gtk::Label::builder()
@@ -609,6 +670,45 @@ fn build_tab(
     );
     *file_view_state_cell.borrow_mut() = Some(state.clone());
 
+    // Breadcrumbs follow the tab's directory. `AppState` only syncs the
+    // address entry's text on a real navigation, so a text change is the
+    // (single-slot-callback-free) signal that the directory moved; the bar
+    // itself re-reads `current_dir()` and ignores edits in progress.
+    let state_crumb_nav = state.clone();
+    path_bar.connect_navigate(move |path| state_crumb_nav.navigate_to(path));
+    let state_crumb_dir = state.clone();
+    path_bar.connect_current_dir(move || state_crumb_dir.current_dir());
+    path_bar.refresh();
+
+    // Header title: folder name + item count.
+    let update_title = {
+        let state = state.clone();
+        let window_title = window_title.clone();
+        let selection_model = selection_model.clone();
+        move || {
+            let home = directories::BaseDirs::new()
+                .map(|b| b.home_dir().to_path_buf())
+                .unwrap_or_default();
+            window_title.set_title(&crate::ui::path_bar::folder_title(
+                &state.current_dir(),
+                &home,
+            ));
+            window_title.set_subtitle(&crate::ui::path_bar::items_subtitle(
+                selection_model.n_items(),
+            ));
+        }
+    };
+    update_title();
+    let path_bar_changed = path_bar.clone();
+    let update_title_changed = update_title.clone();
+    address_entry.connect_changed(move |_| {
+        if !path_bar_changed.is_editing() {
+            path_bar_changed.refresh();
+        }
+        update_title_changed();
+    });
+    selection_model.connect_items_changed(move |_, _, _, _| update_title());
+
     let state_back = state.clone();
     back_button.connect_clicked(move |_| {
         state_back.go_back();
@@ -625,6 +725,7 @@ fn build_tab(
     });
 
     let state_address = state.clone();
+    let view_stack_activate = view_stack.clone();
     address_entry.connect_activate(move |entry| {
         let target = crate::core::path_complete::parse_address_input(
             &entry.text(),
@@ -638,6 +739,11 @@ fn build_tab(
         } else {
             state_address.show_toast(&format!("Path not found: {}", target.display()));
             entry.set_text(&state_address.current_dir().display().to_string());
+        }
+        // The entry is about to be swapped out for the breadcrumbs; park
+        // keyboard focus on the file view rather than letting it vanish.
+        if let Some(child) = view_stack_activate.visible_child() {
+            child.grab_focus();
         }
     });
 
@@ -839,19 +945,27 @@ fn build_tab(
         .shrink_start_child(false)
         .build();
 
-    let paned = gtk::Paned::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .start_child(&sidebar)
-        .end_child(&content_paned)
-        .position(180)
-        .resize_start_child(false)
-        .shrink_start_child(false)
+    // Collapsible sidebar: a docked column on wide windows, an overlay once
+    // the window breakpoint collapses it (see `build_window`).
+    let split_view = adw::OverlaySplitView::builder()
+        .sidebar(&sidebar)
+        .content(&content_paned)
+        .min_sidebar_width(180.0)
+        .max_sidebar_width(280.0)
+        .sidebar_width_fraction(0.2)
+        .show_sidebar(true)
         .build();
+    sidebar_toggle
+        .bind_property("active", &split_view, "show-sidebar")
+        .bidirectional()
+        .sync_create()
+        .build();
+    register_split_view(&split_view);
 
     // Wraps the content (not the top/bottom bars) so undo/redo/paste/delete
     // toasts float over the file view, matching Nautilus' toast placement.
     let toast_overlay = adw::ToastOverlay::new();
-    toast_overlay.set_child(Some(&paned));
+    toast_overlay.set_child(Some(&split_view));
 
     let toolbar_view = adw::ToolbarView::new();
     toolbar_view.add_top_bar(&header_bar);
@@ -1566,6 +1680,13 @@ fn build_tab(
     go_up_action.connect_activate(move |_, _| state_go_up.go_up());
     action_group.add_action(&go_up_action);
 
+    let toggle_sidebar_action = gio::SimpleAction::new("toggle-sidebar", None);
+    let sidebar_toggle_action = sidebar_toggle.clone();
+    toggle_sidebar_action.connect_activate(move |_, _| {
+        sidebar_toggle_action.set_active(!sidebar_toggle_action.is_active());
+    });
+    action_group.add_action(&toggle_sidebar_action);
+
     let go_home_action = gio::SimpleAction::new("go-home", None);
     let state_go_home = state.clone();
     go_home_action.connect_activate(move |_, _| {
@@ -1576,11 +1697,8 @@ fn build_tab(
     action_group.add_action(&go_home_action);
 
     let focus_location_action = gio::SimpleAction::new("focus-location", None);
-    let address_entry_focus = address_entry.clone();
-    focus_location_action.connect_activate(move |_, _| {
-        address_entry_focus.grab_focus();
-        address_entry_focus.select_region(0, -1);
-    });
+    let path_bar_focus = path_bar.clone();
+    focus_location_action.connect_activate(move |_, _| path_bar_focus.start_edit());
     action_group.add_action(&focus_location_action);
 
     // Only meaningful for a single selected folder; its enabled state is
