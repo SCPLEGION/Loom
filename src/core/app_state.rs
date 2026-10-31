@@ -67,6 +67,48 @@ fn is_move_into_self_or_descendant(src: &Path, dest_dir: &Path) -> bool {
     src.parent() == Some(dest_dir) || dest_dir.starts_with(src)
 }
 
+/// Runs one copy/move after resolving conflicts with `policy`. Returns the
+/// pairs actually completed plus any trash items created by `Replace`.
+async fn run_transfer(
+    paths: Vec<PathBuf>,
+    dest: PathBuf,
+    mode: ClipboardMode,
+    policy: crate::core::file_ops::ConflictPolicy,
+) -> std::io::Result<(Vec<(PathBuf, PathBuf)>, Vec<trash::TrashItem>)> {
+    use crate::core::file_ops::{self, ConflictPolicy};
+    let items = file_ops::plan_transfer(&paths, &dest);
+    let to_trash: Vec<PathBuf> = if policy == ConflictPolicy::Replace {
+        items
+            .iter()
+            .filter(|i| i.conflict)
+            .map(|i| i.dst.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let pairs = file_ops::resolve_transfer(items, policy);
+    let trashed = if to_trash.is_empty() {
+        Vec::new()
+    } else {
+        file_ops::delete_to_trash(to_trash)
+            .await
+            .map_err(std::io::Error::other)?
+    };
+    let result = match mode {
+        ClipboardMode::Copy => file_ops::copy_paths(pairs).await,
+        ClipboardMode::Cut => file_ops::move_paths(pairs).await,
+    };
+    match result {
+        Ok(done) => Ok((done, trashed)),
+        Err(e) => {
+            if !trashed.is_empty() {
+                let _ = file_ops::restore_from_trash(trashed).await;
+            }
+            Err(e)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
     Zip,
@@ -740,8 +782,9 @@ impl AppState {
             return;
         };
         let description = op.description();
-        let (sender, receiver) =
-            async_channel::unbounded::<Result<crate::core::undo::UndoOp, String>>();
+        let (sender, receiver) = async_channel::unbounded::<
+            Result<crate::core::undo::UndoOp, crate::core::undo::UndoError>,
+        >();
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = crate::core::undo::perform_undo(op).await;
             let _ = sender.send(result).await;
@@ -756,8 +799,13 @@ impl AppState {
                         state.show_toast(&format!("Undid {description}"));
                     }
                     Err(err) => {
-                        eprintln!("undo failed: {err}");
-                        state.show_toast(&format!("Undo failed: {err}"));
+                        if let Some(rem) = err.remaining {
+                            state.0.undo_stack.push_undo_silent(rem);
+                        }
+                        if let Some(done) = err.completed {
+                            state.0.undo_stack.push_redo(done);
+                        }
+                        state.show_toast(&format!("Undo failed: {}", err.message));
                     }
                 }
                 state.sync_undo_actions();
@@ -773,8 +821,9 @@ impl AppState {
             return;
         };
         let description = op.description();
-        let (sender, receiver) =
-            async_channel::unbounded::<Result<crate::core::undo::UndoOp, String>>();
+        let (sender, receiver) = async_channel::unbounded::<
+            Result<crate::core::undo::UndoOp, crate::core::undo::UndoError>,
+        >();
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = crate::core::undo::perform_redo(op).await;
             let _ = sender.send(result).await;
@@ -789,8 +838,13 @@ impl AppState {
                         state.show_toast(&format!("Redid {description}"));
                     }
                     Err(err) => {
-                        eprintln!("redo failed: {err}");
-                        state.show_toast(&format!("Redo failed: {err}"));
+                        if let Some(rem) = err.remaining {
+                            state.0.undo_stack.push_redo(rem);
+                        }
+                        if let Some(done) = err.completed {
+                            state.0.undo_stack.push_undo_silent(done);
+                        }
+                        state.show_toast(&format!("Redo failed: {}", err.message));
                     }
                 }
                 state.sync_undo_actions();
@@ -1531,8 +1585,8 @@ impl AppState {
     }
 
     /// Shared copy/move core behind paste (internal and system clipboard)
-    /// and Copy To. `from_internal` clears the internal clipboard after a
-    /// successful cut, since the moved sources no longer exist.
+    /// and Copy To. Name conflicts are kept side by side (`KeepBoth`);
+    /// `transfer_with_policy` is the seam for a user-chosen policy.
     fn transfer_paths_to(
         &self,
         paths: Vec<PathBuf>,
@@ -1540,86 +1594,98 @@ impl AppState {
         mode: ClipboardMode,
         from_internal: bool,
     ) {
+        self.transfer_with_policy(
+            paths,
+            dest,
+            mode,
+            from_internal,
+            crate::core::file_ops::ConflictPolicy::KeepBoth,
+        );
+    }
+
+    /// Copies/moves `paths` into `dest`, resolving name conflicts with
+    /// `policy`. `from_internal` clears the internal clipboard after a
+    /// successful cut, since the moved sources no longer exist. Existing
+    /// files are never overwritten: `Replace` first moves the old target to
+    /// the trash and records that step in the same undo batch.
+    pub fn transfer_with_policy(
+        &self,
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        mode: ClipboardMode,
+        from_internal: bool,
+        policy: crate::core::file_ops::ConflictPolicy,
+    ) {
         // Clipboards can outlive the files they name (deleted since, or an
-        // unmounted drive), and copying a file onto itself would truncate it.
+        // unmounted drive); a folder can't go into itself, and a move into
+        // the folder it is already in is a no-op.
         let paths: Vec<PathBuf> = paths
             .into_iter()
             .filter(|p| p.symlink_metadata().is_ok())
-            .filter(|p| mode == ClipboardMode::Cut || p.parent() != Some(dest.as_path()))
+            .filter(|p| !is_move_into_self_or_descendant(p, &dest))
             .collect();
         if paths.is_empty() {
             self.show_toast("Nothing to paste");
             return;
         }
-        // Cloned before the `RUNTIME.spawn` block below moves `paths`/`dest`
-        // - the plugin event needs its own copy of exactly what was
-        // requested, queued only once the operation actually succeeds.
         let event_sources = paths.clone();
         let event_dest = dest.clone();
-        // Precomputed per-file destination paths for the undo stack -
-        // mirrors exactly what `copy_paths`/`move_paths` compute internally
-        // (`dest_dir.join(file_name)`), so the recorded undo entry matches
-        // reality without the async op needing to report its own results.
-        let undo_targets: Vec<PathBuf> = paths
-            .iter()
-            .filter_map(|p| p.file_name().map(|name| dest.join(name)))
-            .collect();
-        let undo_sources = paths.clone();
         let undo_dest = dest.clone();
 
-        let (sender, receiver) = async_channel::unbounded::<Result<(), std::io::Error>>();
+        type Outcome = std::io::Result<(Vec<(PathBuf, PathBuf)>, Vec<trash::TrashItem>)>;
+        let (sender, receiver) = async_channel::unbounded::<Outcome>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let result = match mode {
-                ClipboardMode::Copy => crate::core::file_ops::copy_paths(paths, dest).await,
-                ClipboardMode::Cut => crate::core::file_ops::move_paths(paths, dest).await,
-            };
+            let result = run_transfer(paths, dest, mode, policy).await;
             let _ = sender.send(result).await;
         });
 
         let state = self.clone();
         glib::MainContext::default().spawn_local(async move {
             if let Ok(result) = receiver.recv().await {
-                if let Err(err) = result {
-                    eprintln!("paste failed: {err}");
-                } else {
-                    if mode == ClipboardMode::Cut && from_internal {
-                        *state.0.clipboard.borrow_mut() = None;
-                    }
-                    state.queue_plugin_event(
-                        crate::plugins::EventKind::FilesPasted,
-                        crate::plugins::EventPayload::Pasted {
-                            sources: event_sources,
-                            dest: event_dest,
-                        },
-                    );
-                    let count = undo_targets.len();
-                    match mode {
-                        ClipboardMode::Copy => {
-                            state.0.undo_stack.push(crate::core::undo::UndoOp::Copy {
-                                sources: undo_sources,
-                                dest: undo_dest,
-                                created: undo_targets,
-                            });
-                            state.show_toast(&format!(
-                                "Copied {} item{}",
-                                count,
-                                if count == 1 { "" } else { "s" }
-                            ));
+                match result {
+                    Err(err) => state.show_toast(&format!("Paste failed: {err}")),
+                    Ok((pairs, _)) if pairs.is_empty() => state.show_toast("Nothing to paste"),
+                    Ok((pairs, trashed)) => {
+                        if mode == ClipboardMode::Cut && from_internal {
+                            *state.0.clipboard.borrow_mut() = None;
                         }
-                        ClipboardMode::Cut => {
-                            let pairs = undo_sources.into_iter().zip(undo_targets).collect();
-                            state
-                                .0
-                                .undo_stack
-                                .push(crate::core::undo::UndoOp::Move { pairs });
-                            state.show_toast(&format!(
-                                "Moved {} item{}",
-                                count,
-                                if count == 1 { "" } else { "s" }
-                            ));
-                        }
+                        state.queue_plugin_event(
+                            crate::plugins::EventKind::FilesPasted,
+                            crate::plugins::EventPayload::Pasted {
+                                sources: event_sources,
+                                dest: event_dest,
+                            },
+                        );
+                        let count = pairs.len();
+                        let (verb, op) = match mode {
+                            ClipboardMode::Copy => (
+                                "Copied",
+                                crate::core::undo::UndoOp::Copy {
+                                    sources: pairs.iter().map(|(s, _)| s.clone()).collect(),
+                                    dest: undo_dest,
+                                    created: pairs.into_iter().map(|(_, d)| d).collect(),
+                                },
+                            ),
+                            ClipboardMode::Cut => {
+                                ("Moved", crate::core::undo::UndoOp::Move { pairs })
+                            }
+                        };
+                        let op = if trashed.is_empty() {
+                            op
+                        } else {
+                            crate::core::undo::UndoOp::Batch(vec![
+                                crate::core::undo::UndoOp::Trash { items: trashed },
+                                op,
+                            ])
+                        };
+                        state.0.undo_stack.push(op);
+                        state.show_toast(&format!(
+                            "{verb} {} item{}",
+                            count,
+                            if count == 1 { "" } else { "s" }
+                        ));
+                        state.sync_undo_actions();
                     }
-                    state.sync_undo_actions();
                 }
                 state.reload();
             }
@@ -1648,16 +1714,15 @@ impl AppState {
             return;
         }
 
-        let undo_targets: Vec<PathBuf> = sources
-            .iter()
-            .filter_map(|p| p.file_name().map(|name| dest_dir.join(name)))
-            .collect();
-        let undo_sources = sources.clone();
-
-        let (sender, receiver) = async_channel::unbounded::<Result<(), std::io::Error>>();
-        let dest_for_task = dest_dir.clone();
+        let (sender, receiver) =
+            async_channel::unbounded::<Result<Vec<(PathBuf, PathBuf)>, std::io::Error>>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let result = crate::core::file_ops::move_paths(sources, dest_for_task).await;
+            let items = crate::core::file_ops::plan_transfer(&sources, &dest_dir);
+            let pairs = crate::core::file_ops::resolve_transfer(
+                items,
+                crate::core::file_ops::ConflictPolicy::KeepBoth,
+            );
+            let result = crate::core::file_ops::move_paths(pairs).await;
             let _ = sender.send(result).await;
         });
 
@@ -1665,9 +1730,9 @@ impl AppState {
         glib::MainContext::default().spawn_local(async move {
             if let Ok(result) = receiver.recv().await {
                 match result {
-                    Ok(()) => {
-                        let count = undo_targets.len();
-                        let pairs = undo_sources.into_iter().zip(undo_targets).collect();
+                    Ok(pairs) if pairs.is_empty() => {}
+                    Ok(pairs) => {
+                        let count = pairs.len();
                         state
                             .0
                             .undo_stack
@@ -1679,10 +1744,7 @@ impl AppState {
                             if count == 1 { "" } else { "s" }
                         ));
                     }
-                    Err(err) => {
-                        eprintln!("move failed: {err}");
-                        state.show_toast(&format!("Move failed: {err}"));
-                    }
+                    Err(err) => state.show_toast(&format!("Move failed: {err}")),
                 }
                 state.reload();
             }
@@ -2234,9 +2296,9 @@ impl AppState {
 
     /// Renames every `(from, to)` pair in one batch, undoable as a single
     /// Ctrl+Z (`UndoOp::Batch`) rather than N separate entries. Used by the
-    /// bulk rename dialog. Stops at the first failure - already-renamed
-    /// entries stay renamed, and the toast reports exactly how many
-    /// succeeded before the error.
+    /// bulk rename dialog. Two-phase (see `file_ops::rename_batch`), so
+    /// swaps and shifts are safe; on a failure the untouched items are put
+    /// back and the toast reports exactly how many were renamed.
     pub fn bulk_rename(&self, renames: Vec<(PathBuf, PathBuf)>) {
         if renames.is_empty() {
             return;
@@ -2244,17 +2306,8 @@ impl AppState {
         let (sender, receiver) =
             async_channel::unbounded::<(Vec<(PathBuf, PathBuf)>, Option<String>)>();
         crate::core::runtime::RUNTIME.spawn(async move {
-            let mut succeeded = Vec::new();
-            let mut error = None;
-            for (from, to) in renames {
-                match crate::core::file_ops::rename_exact(from.clone(), to.clone()).await {
-                    Ok(()) => succeeded.push((from, to)),
-                    Err(e) => {
-                        error = Some(e.to_string());
-                        break;
-                    }
-                }
-            }
+            let (succeeded, error) = crate::core::file_ops::rename_batch(renames).await;
+            let error = error.map(|e| e.to_string());
             let _ = sender.send((succeeded, error)).await;
         });
 

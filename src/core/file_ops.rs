@@ -177,17 +177,137 @@ pub async fn create_links(
     .expect("create_links task panicked")
 }
 
+/// Rejects names that can't be a single path component: empty, `.`, `..`,
+/// or containing `/` or NUL.
+pub fn validate_file_name(name: &str) -> std::io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid file name: \"{name}\""),
+        ));
+    }
+    Ok(())
+}
+
+/// Renames `src` to `dst` without ever replacing an existing `dst`
+/// (`renameat2(RENAME_NOREPLACE)`); falls back to an exists-check plus
+/// `fs::rename` on filesystems that don't support the flag.
+pub fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let to_c = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
+    };
+    let (c_src, c_dst) = (to_c(src)?, to_c(dst)?);
+    // SAFETY: both pointers come from live, NUL-terminated CStrings.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+            if dst.symlink_metadata().is_ok() {
+                return Err(already_exists(dst));
+            }
+            std::fs::rename(src, dst)
+        }
+        _ => Err(err),
+    }
+}
+
 pub async fn rename(path: PathBuf, new_name: String) -> std::io::Result<PathBuf> {
     tokio::task::spawn_blocking(move || {
+        validate_file_name(&new_name)?;
         let parent = path.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent directory")
         })?;
         let new_path = parent.join(&new_name);
-        std::fs::rename(&path, &new_path)?;
+        rename_noreplace(&path, &new_path)?;
         Ok(new_path)
     })
     .await
     .expect("rename task panicked")
+}
+
+/// Renames many `(from, to)` pairs (same directory each) safely even when
+/// names overlap (swaps, shifts): phase 1 moves every changed item to a
+/// unique temp name, phase 2 moves temp -> final. Returns the pairs that
+/// ended up renamed plus the first error, if any. On a phase-2 failure the
+/// remaining temp files are put back to their original names.
+pub async fn rename_batch(
+    pairs: Vec<(PathBuf, PathBuf)>,
+) -> (Vec<(PathBuf, PathBuf)>, Option<std::io::Error>) {
+    tokio::task::spawn_blocking(move || rename_batch_sync(pairs))
+        .await
+        .expect("rename_batch task panicked")
+}
+
+type BatchOutcome = (Vec<(PathBuf, PathBuf)>, Option<std::io::Error>);
+
+fn rename_batch_sync(pairs: Vec<(PathBuf, PathBuf)>) -> BatchOutcome {
+    use std::collections::HashSet;
+    use std::io::{Error, ErrorKind};
+
+    let pairs: Vec<_> = pairs.into_iter().filter(|(f, t)| f != t).collect();
+    let sources: HashSet<&Path> = pairs.iter().map(|(f, _)| f.as_path()).collect();
+    for (_, to) in &pairs {
+        let bad = to
+            .file_name()
+            .map(|n| validate_file_name(&n.to_string_lossy()))
+            .unwrap_or_else(|| Err(Error::new(ErrorKind::InvalidInput, "no file name")));
+        if let Err(e) = bad {
+            return (Vec::new(), Some(e));
+        }
+        if to.symlink_metadata().is_ok() && !sources.contains(to.as_path()) {
+            return (Vec::new(), Some(already_exists(to)));
+        }
+    }
+
+    // Phase 1: originals -> unique temp names.
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new(); // (from, temp, to)
+    for (n, (from, to)) in pairs.iter().enumerate() {
+        let temp = from
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".loom-rename-{pid}-{n}"));
+        match rename_noreplace(from, &temp) {
+            Ok(()) => staged.push((from.clone(), temp, to.clone())),
+            Err(e) => {
+                for (f, t, _) in staged.iter().rev() {
+                    let _ = rename_noreplace(t, f);
+                }
+                return (Vec::new(), Some(e));
+            }
+        }
+    }
+
+    // Phase 2: temp -> final.
+    let mut done = Vec::new();
+    let mut error = None;
+    for (from, temp, to) in &staged {
+        if error.is_some() {
+            let _ = rename_noreplace(temp, from);
+            continue;
+        }
+        match rename_noreplace(temp, to) {
+            Ok(()) => done.push((from.clone(), to.clone())),
+            Err(e) => {
+                let _ = rename_noreplace(temp, from);
+                error = Some(e);
+            }
+        }
+    }
+    (done, error)
 }
 
 /// Sets `path`'s Unix permission bits to exactly `mode` (e.g. `0o644`) -
@@ -309,7 +429,7 @@ pub async fn empty_trash() -> Result<usize, trash::Error> {
 /// `parent.join(new_name)` - used by undo/redo, which already knows both
 /// exact endpoints of a rename.
 pub async fn rename_exact(from: PathBuf, to: PathBuf) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || std::fs::rename(&from, &to))
+    tokio::task::spawn_blocking(move || rename_noreplace(&from, &to))
         .await
         .expect("rename_exact task panicked")
 }
@@ -340,72 +460,179 @@ pub async fn delete_permanently(paths: Vec<PathBuf>) -> std::io::Result<()> {
     .expect("delete_permanently task panicked")
 }
 
+fn already_exists(dst: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("\"{}\" already exists", dst.display()),
+    )
+}
+
+/// Copies `src` to `dst`, never overwriting and never following symlinks.
+/// Refuses to copy a folder into itself.
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
-        std::fs::create_dir_all(dst)?;
+    if src.symlink_metadata()?.is_dir() {
+        let real_src = src.canonicalize()?;
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let real_parent = parent.canonicalize()?;
+        if real_parent.starts_with(&real_src) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot copy a folder into itself",
+            ));
+        }
+    }
+    copy_tree(src, dst)
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = src.symlink_metadata()?;
+    if meta.file_type().is_symlink() {
+        if dst.symlink_metadata().is_ok() {
+            return Err(already_exists(dst));
+        }
+        std::os::unix::fs::symlink(std::fs::read_link(src)?, dst)
+    } else if meta.is_dir() {
+        std::fs::create_dir(dst)?; // AlreadyExists if present
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
-            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
         }
         Ok(())
     } else {
+        if dst.symlink_metadata().is_ok() {
+            return Err(already_exists(dst));
+        }
         std::fs::copy(src, dst).map(|_| ())
     }
 }
 
-pub async fn copy_paths(sources: Vec<PathBuf>, dest_dir: PathBuf) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || {
-        for src in &sources {
-            if let Some(file_name) = src.file_name() {
-                copy_recursive(src, &dest_dir.join(file_name))?;
+/// One planned source -> destination transfer.
+#[derive(Debug, Clone)]
+pub struct TransferItem {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    /// `dst` already exists (dangling symlinks count).
+    pub conflict: bool,
+}
+
+/// What to do with items whose destination already exists.
+// Skip/Replace are only reachable through `AppState::transfer_with_policy`,
+// which the (not yet written) conflict dialog will call with the user's choice.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    KeepBoth,
+    Skip,
+    Replace,
+}
+
+/// Pairs each source with `dest_dir/<name>` and flags existing targets.
+pub fn plan_transfer(sources: &[PathBuf], dest_dir: &Path) -> Vec<TransferItem> {
+    sources
+        .iter()
+        .filter_map(|src| {
+            let dst = dest_dir.join(src.file_name()?);
+            let conflict = dst.symlink_metadata().is_ok();
+            Some(TransferItem {
+                src: src.clone(),
+                dst,
+                conflict,
+            })
+        })
+        .collect()
+}
+
+/// Applies `policy` to a plan, yielding the `(src, dst)` pairs to run.
+/// `KeepBoth` renames conflicting targets to `name (copy).ext` (numbered
+/// when needed, same scheme as Duplicate); `Replace` keeps `dst` as-is (the
+/// caller must trash the old one first).
+pub fn resolve_transfer(
+    items: Vec<TransferItem>,
+    policy: ConflictPolicy,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut taken: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let dst = if !item.conflict && !taken.contains(&item.dst) {
+            item.dst
+        } else {
+            match policy {
+                ConflictPolicy::Skip => continue,
+                ConflictPolicy::Replace if item.conflict => item.dst,
+                _ => {
+                    let dir = item.dst.parent().unwrap_or_else(|| Path::new("."));
+                    let name = item
+                        .dst
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let is_dir = item.src.symlink_metadata().is_ok_and(|m| m.is_dir());
+                    (1u32..)
+                        .map(|n| dir.join(suffixed_name(&name, is_dir, "copy", n)))
+                        .find(|p| p.symlink_metadata().is_err() && !taken.contains(p))
+                        .expect("unbounded range")
+                }
             }
+        };
+        taken.insert(dst.clone());
+        out.push((item.src, dst));
+    }
+    out
+}
+
+/// Copies each `(src, dst)` pair; never overwrites. Returns the pairs
+/// completed (stops at the first error).
+pub async fn copy_paths(
+    pairs: Vec<(PathBuf, PathBuf)>,
+) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
+    tokio::task::spawn_blocking(move || {
+        let mut done = Vec::new();
+        for (src, dst) in pairs {
+            copy_recursive(&src, &dst)?;
+            done.push((src, dst));
         }
-        Ok(())
+        Ok(done)
     })
     .await
     .expect("copy_paths task panicked")
 }
 
-pub async fn move_paths(sources: Vec<PathBuf>, dest_dir: PathBuf) -> std::io::Result<()> {
+/// Moves each `(src, dst)` pair; never overwrites. Falls back to
+/// copy + delete only for cross-device (`EXDEV`) renames. Returns the pairs
+/// completed (stops at the first error).
+pub async fn move_paths(
+    pairs: Vec<(PathBuf, PathBuf)>,
+) -> std::io::Result<Vec<(PathBuf, PathBuf)>> {
     tokio::task::spawn_blocking(move || {
-        for src in &sources {
-            if let Some(file_name) = src.file_name() {
-                let dst = dest_dir.join(file_name);
-                if std::fs::rename(src, &dst).is_err() {
-                    copy_recursive(src, &dst)?;
-                    if src.is_dir() {
-                        std::fs::remove_dir_all(src)?;
-                    } else {
-                        std::fs::remove_file(src)?;
-                    }
-                }
-            }
+        let mut done = Vec::new();
+        for (src, dst) in pairs {
+            move_one(&src, &dst)?;
+            done.push((src, dst));
         }
-        Ok(())
+        Ok(done)
     })
     .await
     .expect("move_paths task panicked")
 }
 
-/// Like `move_paths`, but takes explicit (source, destination) pairs
-/// instead of a shared destination directory - used by undo/redo, which
-/// already knows both exact endpoints of every move.
-pub async fn move_pairs(pairs: Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || {
-        for (src, dst) in &pairs {
-            if std::fs::rename(src, dst).is_err() {
-                copy_recursive(src, dst)?;
-                if src.is_dir() {
-                    std::fs::remove_dir_all(src)?;
-                } else {
-                    std::fs::remove_file(src)?;
-                }
+fn move_one(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match rename_noreplace(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            copy_recursive(src, dst)?;
+            if src.symlink_metadata()?.is_dir() {
+                std::fs::remove_dir_all(src)
+            } else {
+                std::fs::remove_file(src)
             }
         }
-        Ok(())
-    })
-    .await
-    .expect("move_pairs task panicked")
+        Err(e) => Err(e),
+    }
+}
+
+/// Same as `move_paths` but used by undo/redo with exact endpoints.
+pub async fn move_pairs(pairs: Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
+    move_paths(pairs).await.map(|_| ())
 }
 
 #[cfg(test)]
@@ -602,5 +829,138 @@ mod tests {
             "purge_trash_items must actually remove the item from the trash, not just restore-then-reappear"
         );
         assert!(!file.exists(), "purged file must not exist anywhere");
+    }
+
+    fn w(p: &Path, c: &str) {
+        std::fs::write(p, c).unwrap();
+    }
+    fn r(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    #[tokio::test]
+    async fn copy_onto_existing_does_not_overwrite() {
+        let d = scratch_dir("copy_noover");
+        std::fs::create_dir_all(d.join("dest")).unwrap();
+        w(&d.join("a.txt"), "new");
+        w(&d.join("dest/a.txt"), "old");
+        let err = copy_paths(vec![(d.join("a.txt"), d.join("dest/a.txt"))])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(r(&d.join("dest/a.txt")), "old");
+    }
+
+    #[tokio::test]
+    async fn keep_both_and_skip_policies() {
+        let d = scratch_dir("policies");
+        std::fs::create_dir_all(d.join("dest")).unwrap();
+        w(&d.join("a.txt"), "new");
+        w(&d.join("dest/a.txt"), "old");
+        let plan = plan_transfer(&[d.join("a.txt")], &d.join("dest"));
+        assert!(plan[0].conflict);
+        let skipped = resolve_transfer(plan.clone(), ConflictPolicy::Skip);
+        assert!(skipped.is_empty());
+        let both = resolve_transfer(plan, ConflictPolicy::KeepBoth);
+        assert_eq!(both[0].1, d.join("dest/a (copy).txt"));
+        let done = copy_paths(both).await.unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(r(&d.join("dest/a.txt")), "old");
+        assert_eq!(r(&d.join("dest/a (copy).txt")), "new");
+    }
+
+    #[tokio::test]
+    async fn move_onto_existing_does_not_overwrite() {
+        let d = scratch_dir("move_noover");
+        w(&d.join("a.txt"), "new");
+        w(&d.join("b.txt"), "old");
+        let err = move_paths(vec![(d.join("a.txt"), d.join("b.txt"))])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(r(&d.join("a.txt")), "new");
+        assert_eq!(r(&d.join("b.txt")), "old");
+    }
+
+    #[tokio::test]
+    async fn copy_folder_into_itself_rejected() {
+        let d = scratch_dir("copy_self");
+        std::fs::create_dir_all(d.join("A/sub")).unwrap();
+        let err = copy_paths(vec![(d.join("A"), d.join("A/sub/A"))])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!d.join("A/sub/A").exists());
+    }
+
+    #[tokio::test]
+    async fn symlink_loop_copied_as_symlink() {
+        let d = scratch_dir("symloop");
+        std::fs::create_dir_all(d.join("A")).unwrap();
+        std::os::unix::fs::symlink("..", d.join("A/loop")).unwrap();
+        copy_paths(vec![(d.join("A"), d.join("B"))]).await.unwrap();
+        let meta = d.join("B/loop").symlink_metadata().unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(d.join("B/loop")).unwrap(),
+            PathBuf::from("..")
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_validation_and_no_replace() {
+        let d = scratch_dir("rename_val");
+        w(&d.join("a.txt"), "a");
+        w(&d.join("b.txt"), "b");
+        for bad in ["a/b", "..", ".", "", "x\0y"] {
+            let e = rename(d.join("a.txt"), bad.to_string()).await.unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        let e = rename(d.join("a.txt"), "b.txt".into()).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(r(&d.join("b.txt")), "b");
+        assert_eq!(r(&d.join("a.txt")), "a");
+    }
+
+    #[tokio::test]
+    async fn rename_batch_swap_and_shift() {
+        let d = scratch_dir("batch");
+        w(&d.join("a"), "A");
+        w(&d.join("b"), "B");
+        let (done, err) =
+            rename_batch(vec![(d.join("a"), d.join("b")), (d.join("b"), d.join("a"))]).await;
+        assert!(err.is_none());
+        assert_eq!(done.len(), 2);
+        assert_eq!(r(&d.join("a")), "B");
+        assert_eq!(r(&d.join("b")), "A");
+
+        let s = scratch_dir("batch_shift");
+        for n in 1..=3 {
+            w(&s.join(format!("0{n}")), &n.to_string());
+        }
+        let (done, err) = rename_batch(vec![
+            (s.join("01"), s.join("02")),
+            (s.join("02"), s.join("03")),
+            (s.join("03"), s.join("04")),
+        ])
+        .await;
+        assert!(err.is_none());
+        assert_eq!(done.len(), 3);
+        assert!(!s.join("01").exists());
+        assert_eq!(r(&s.join("02")), "1");
+        assert_eq!(r(&s.join("03")), "2");
+        assert_eq!(r(&s.join("04")), "3");
+    }
+
+    #[tokio::test]
+    async fn rename_batch_conflict_changes_nothing() {
+        let d = scratch_dir("batch_conflict");
+        w(&d.join("a"), "A");
+        w(&d.join("x"), "X");
+        let (done, err) = rename_batch(vec![(d.join("a"), d.join("x"))]).await;
+        assert!(done.is_empty());
+        assert!(err.is_some());
+        assert_eq!(r(&d.join("a")), "A");
+        assert_eq!(r(&d.join("x")), "X");
     }
 }

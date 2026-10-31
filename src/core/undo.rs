@@ -158,7 +158,60 @@ impl UndoStack {
 /// onto the redo stack - usually `op` itself unchanged, EXCEPT `Trash`:
 /// restoring invalidates the old `TrashItem`s (their ids no longer exist in
 /// the trash), so a subsequent redo must re-delete and capture a fresh set.
-pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, String> {
+pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, UndoError> {
+    match op {
+        UndoOp::Batch(mut ops) => {
+            let mut done_rev = Vec::with_capacity(ops.len());
+            // Reverse order: the last sub-op applied is the first one undone.
+            while let Some(sub) = ops.pop() {
+                match Box::pin(perform_undo(sub)).await {
+                    Ok(redo) => done_rev.push(redo),
+                    Err(e) => {
+                        ops.extend(e.remaining);
+                        done_rev.extend(e.completed);
+                        done_rev.reverse();
+                        return Err(UndoError {
+                            message: e.message,
+                            remaining: batch_of(ops),
+                            completed: batch_of(done_rev),
+                        });
+                    }
+                }
+            }
+            done_rev.reverse();
+            Ok(UndoOp::Batch(done_rev))
+        }
+        other => {
+            let keep = other.clone();
+            undo_single(other).await.map_err(|message| UndoError {
+                message,
+                remaining: Some(keep),
+                completed: None,
+            })
+        }
+    }
+}
+
+/// Failure of `perform_undo`/`perform_redo`. Nothing is lost: `remaining`
+/// is what is still to do (push it back onto the stack it came from) and
+/// `completed` is the already-processed part of a batch (push it onto the
+/// opposite stack so it stays reversible).
+#[derive(Debug)]
+pub struct UndoError {
+    pub message: String,
+    pub remaining: Option<UndoOp>,
+    pub completed: Option<UndoOp>,
+}
+
+fn batch_of(ops: Vec<UndoOp>) -> Option<UndoOp> {
+    if ops.is_empty() {
+        None
+    } else {
+        Some(UndoOp::Batch(ops))
+    }
+}
+
+async fn undo_single(op: UndoOp) -> Result<UndoOp, String> {
     match op {
         UndoOp::CreateFolder(path) => {
             file_ops::delete_permanently(vec![path.clone()])
@@ -167,9 +220,15 @@ pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, String> {
             Ok(UndoOp::CreateFolder(path))
         }
         UndoOp::Created(items) => {
-            file_ops::delete_permanently(items.iter().map(|i| i.path().clone()).collect())
-                .await
-                .map_err(|e| e.to_string())?;
+            // Already-missing paths are fine (the user may have removed
+            // them); keep deleting the rest.
+            for item in &items {
+                match file_ops::delete_permanently(vec![item.path().clone()]).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
             Ok(UndoOp::Created(items))
         }
         UndoOp::Rename { from, to } => {
@@ -208,25 +267,46 @@ pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, String> {
                 .map_err(|e| e.to_string())?;
             Ok(UndoOp::Trash { items })
         }
-        // Reverse order: the last sub-op applied is the first one undone.
-        // Stops at the first failure - already-processed entries stay
-        // undone, and the error propagates to the caller's toast. This
-        // matches how every file manager handles partial-batch failures;
-        // there is no atomic multi-file rename primitive to fall back on.
-        UndoOp::Batch(ops) => {
-            let mut redo_ops = Vec::with_capacity(ops.len());
-            for op in ops.into_iter().rev() {
-                redo_ops.push(Box::pin(perform_undo(op)).await?);
-            }
-            redo_ops.reverse();
-            Ok(UndoOp::Batch(redo_ops))
-        }
+        UndoOp::Batch(_) => unreachable!("handled by perform_undo"),
     }
 }
 
 /// Executes `op` forward again (a redo). Mirror of `perform_undo` - see its
 /// doc comment for the `Trash` round-trip rationale.
-pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, String> {
+pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, UndoError> {
+    match op {
+        UndoOp::Batch(mut ops) => {
+            ops.reverse(); // pop from the front of the original order
+            let mut done = Vec::with_capacity(ops.len());
+            while let Some(sub) = ops.pop() {
+                match Box::pin(perform_redo(sub)).await {
+                    Ok(undo) => done.push(undo),
+                    Err(e) => {
+                        let mut remaining: Vec<UndoOp> = e.remaining.into_iter().collect();
+                        remaining.extend(ops.into_iter().rev());
+                        done.extend(e.completed);
+                        return Err(UndoError {
+                            message: e.message,
+                            remaining: batch_of(remaining),
+                            completed: batch_of(done),
+                        });
+                    }
+                }
+            }
+            Ok(UndoOp::Batch(done))
+        }
+        other => {
+            let keep = other.clone();
+            redo_single(other).await.map_err(|message| UndoError {
+                message,
+                remaining: Some(keep),
+                completed: None,
+            })
+        }
+    }
+}
+
+async fn redo_single(op: UndoOp) -> Result<UndoOp, String> {
     match op {
         UndoOp::CreateFolder(path) => {
             file_ops::create_dir_exact(path.clone())
@@ -266,7 +346,8 @@ pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, String> {
             dest,
             created,
         } => {
-            file_ops::copy_paths(sources.clone(), dest.clone())
+            let pairs = sources.iter().cloned().zip(created.iter().cloned());
+            file_ops::copy_paths(pairs.collect())
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(UndoOp::Copy {
@@ -282,15 +363,7 @@ pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, String> {
                 .map_err(|e| e.to_string())?;
             Ok(UndoOp::Trash { items: new_items })
         }
-        // Forward order: mirrors `perform_undo`'s reverse - same
-        // stop-at-first-failure behavior.
-        UndoOp::Batch(ops) => {
-            let mut undo_ops = Vec::with_capacity(ops.len());
-            for op in ops {
-                undo_ops.push(Box::pin(perform_redo(op)).await?);
-            }
-            Ok(UndoOp::Batch(undo_ops))
-        }
+        UndoOp::Batch(_) => unreachable!("handled by perform_redo"),
     }
 }
 
@@ -505,5 +578,42 @@ mod tests {
             }
             _ => panic!("unexpected op"),
         }
+    }
+
+    #[tokio::test]
+    async fn undo_created_ignores_missing_paths() {
+        let dir = scratch_dir("created_missing");
+        let gone = dir.join("gone.txt");
+        let kept = dir.join("kept.txt");
+        std::fs::write(&kept, b"x").unwrap();
+        let op = UndoOp::Created(vec![
+            CreatedItem::EmptyFile(gone),
+            CreatedItem::EmptyFile(kept.clone()),
+        ]);
+        perform_undo(op).await.unwrap();
+        assert!(!kept.exists());
+    }
+
+    #[tokio::test]
+    async fn batch_undo_failure_returns_remaining() {
+        let dir = scratch_dir("batch_partial");
+        let (a, a2, b, b2) = (dir.join("a"), dir.join("a2"), dir.join("b"), dir.join("b2"));
+        std::fs::write(&a2, b"a").unwrap();
+        // b2 is missing, so undoing the second rename fails first (reverse
+        // order) and the first rename must be handed back untouched.
+        let batch = UndoOp::Batch(vec![
+            UndoOp::Rename {
+                from: a.clone(),
+                to: a2.clone(),
+            },
+            UndoOp::Rename { from: b, to: b2 },
+        ]);
+        let err = perform_undo(batch).await.unwrap_err();
+        assert!(err.completed.is_none());
+        let Some(UndoOp::Batch(rem)) = err.remaining else {
+            panic!("expected remaining batch");
+        };
+        assert_eq!(rem.len(), 2);
+        assert!(a2.exists() && !a.exists());
     }
 }
