@@ -26,7 +26,7 @@ glib = "0.22.8"
 # --- Async runtime ---
 # All I/O (scanning, copy/move, hashing, thumbnailing) runs on tokio tasks so
 # the GTK main loop / UI thread never blocks.
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "fs", "macros", "sync", "time", "process"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "fs", "io-util", "macros", "sync", "time", "process"] }
 futures = "0.3.32"
 # Bridges tokio-task results back onto glib's MainContext; the standard pattern
 # used by gtk4-rs examples since glib's own channel isn't Send/Sync-friendly.
