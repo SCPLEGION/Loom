@@ -973,15 +973,15 @@ lokalnie przez `cargo`.
 ## 9. Stan projektu
 
 ### 9.1 Co jest skończone
-- **19 commitów** (`2026-07-07` → `2026-07-23`), każdy odpowiadający
-  jednej spójnej funkcji lub grupie funkcji (widoczne w `git log`).
+- **68 commitów** (`2026-07-07` → `2026-10-31`), wydania tagowane `vX.Y.Z`
+  (release budowany przez `.github/workflows/release.yml`).
 - Wszystkie funkcje wymienione w sekcji 5 są w pełni zaimplementowane i
   zweryfikowane — brak w kodzie ani jednego `TODO`/`FIXME`/`unimplemented!`/
-  `todo!` (potwierdzone przez `grep -rn` po całym `src/`).
+  `todo!`.
 - System pluginów Lua zaimplementowany **kompletnie wg 6-fazowego planu**
   (skeleton → eventy → menu actions → file/app API → custom columns →
   strona Ustawień) — wszystkie 6 faz obecne w kodzie, bez zaślepek.
-- 69 przechodzących testów automatycznych + 3 świadomie pominięte
+- Ponad 300 przechodzących testów automatycznych + 4 świadomie pominięte
   (integracyjne/benchmarkowe) — `cargo test` przechodzi czysto.
 - Dokument `docs/comparison.md` jest sam w sobie dowodem dojrzałości
   procesu: zawiera realnie zmierzone dane (startup latency, throughput
@@ -1010,19 +1010,15 @@ lokalnie przez `cargo`.
   na przyciskach ikon-only (toolbar, menu główne, przełącznik sidebara, View
   Options, pasek ścieżki) oraz Escape-to-close w dialogach.
 
-### 9.3 Braki infrastrukturalne
-- **Brak pliku `README.md`** w repozytorium (ten dokument częściowo to
-  kompensuje).
-- **Brak CI** — brak `.github/workflows`, brak jakiegokolwiek pliku
-  `*.yml`/`*.yaml` konfigurującego pipeline w repo.
-- **Brak pliku `.desktop`, ikony aplikacji, manifestu Flatpak** ani innego
-  mechanizmu dystrybucji/pakowania.
-- **Brak `LICENSE`** — nie znaleziono pliku licencji w repozytorium
-  (`Cargo.toml` ma `publish = false`).
-- `zbus` jest zadeklarowaną zależnością (D-Bus/UDisks2/NetworkManager),
-  ale bezpośrednie wywołania D-Bus nie zostały odnalezione w kodzie
-  `src/core` — obecna implementacja list dysków idzie przez `lsblk -J`
-  (subprocess), nie przez UDisks2 na D-Bus mimo zadeklarowanej zależności.
-  To nie błąd, ale warto to mieć na uwadze przy dalszym rozwoju
-  (zależność wygląda na przygotowaną pod przyszłą funkcję, jeszcze
-  niezaimplementowaną tą drogą).
+### 9.3 Infrastruktura
+- `README.md`, `LICENSE`, `PKGBUILD`, plik `.desktop` i ikona
+  (`data/`) są w repozytorium.
+- CI: `.github/workflows/ci.yml` (fmt, clippy `-D warnings` na
+  najnowszym stable w kontenerze Arch, testy pod `xvfb-run`) i
+  `release.yml` (uruchamiany przez push tagu `v*.*.*`). CI używa
+  najnowszego stable, więc nowe linty clippy potrafią zepsuć build bez
+  zmian w kodzie — warto lokalnie sprawdzać też najnowszym toolchainem.
+- `zbus` jest używany bezpośrednio do zmiany etykiety dysku przez UDisks2
+  (`core::drives::set_drive_label`); sama lista dysków nadal idzie przez
+  `lsblk -J`.
+- Brak manifestu Flatpak.

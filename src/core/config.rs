@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -349,6 +349,51 @@ pub fn cache_dir() -> Option<PathBuf> {
         .map(|proj_dirs| proj_dirs.cache_dir().to_path_buf())
 }
 
+/// `config.json.corrupt-<unix seconds>` next to `path`, never an existing
+/// file (a second corrupt load in the same second gets a `-N` suffix).
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let base = path.with_file_name(format!("config.json.corrupt-{secs}"));
+    std::iter::once(base.clone())
+        .chain((1..).map(|n| path.with_file_name(format!("config.json.corrupt-{secs}-{n}"))))
+        .find(|p| p.symlink_metadata().is_err())
+        .unwrap_or(base)
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Reads and parses `path`; any failure yields `Config::default()`. A file
+/// that exists but can't be read or parsed is moved aside first (see
+/// `corrupt_backup_path`).
+fn read_config(path: &Path) -> Config {
+    let error = match std::fs::read_to_string(path) {
+        Ok(contents) => match serde_json::from_str::<Config>(&contents) {
+            Ok(config) => return config,
+            Err(e) => e.to_string(),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Config::default(),
+        Err(e) => e.to_string(),
+    };
+    tracing::warn!("Failed to load config file {:?}: {}", path, error);
+    // Move the unusable file aside: the next `update()` writes the defaults
+    // over `path`, and without this the user's bookmarks, rules and themes
+    // would be gone for good instead of recoverable by hand.
+    let backup = corrupt_backup_path(path);
+    match std::fs::rename(path, &backup) {
+        Ok(()) => tracing::warn!("Kept the unusable config as {:?}", backup),
+        Err(e) => tracing::error!("Failed to back up unusable config to {:?}: {}", backup, e),
+    }
+    Config::default()
+}
+
 pub struct ConfigStore {
     path: PathBuf,
     inner: RefCell<Rc<Config>>,
@@ -367,20 +412,7 @@ impl ConfigStore {
 
                 let path = config_dir.join("config.json");
 
-                let mut config = match std::fs::read_to_string(&path) {
-                    Ok(contents) => match serde_json::from_str::<Config>(&contents) {
-                        Ok(config) => config,
-                        Err(e) => {
-                            tracing::warn!("Failed to parse config file {:?}: {}", path, e);
-                            Config::default()
-                        }
-                    },
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Config::default(),
-                    Err(e) => {
-                        tracing::warn!("Failed to read config file {:?}: {}", path, e);
-                        Config::default()
-                    }
-                };
+                let mut config = read_config(&path);
 
                 if config.settings.index_roots.is_empty()
                     && let Some(home) =
@@ -429,7 +461,10 @@ impl ConfigStore {
 
         let tmp_path = self.path.with_file_name("config.json.tmp");
 
-        if let Err(e) = std::fs::write(&tmp_path, json) {
+        // fsync before the rename: otherwise a crash or power loss can leave
+        // a renamed-but-empty config.json behind (ext4/btrfs delayed
+        // allocation), which then fails to parse on the next launch.
+        if let Err(e) = write_synced(&tmp_path, json.as_bytes()) {
             tracing::error!("Failed to write temp config file {:?}: {}", tmp_path, e);
             return;
         }
@@ -441,6 +476,46 @@ impl ConfigStore {
                 e
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn unparseable_config_is_moved_aside_not_left_to_be_overwritten() {
+        let dir = std::env::temp_dir().join(format!("loom_config_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{ not json").unwrap();
+
+        let config = read_config(&path);
+        assert!(config.bookmarks.is_empty());
+        assert!(
+            !path.exists(),
+            "the corrupt file must not stay where update() writes"
+        );
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("config.json.corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&backups[0])).unwrap(),
+            "{ not json"
+        );
+    }
+
+    #[test]
+    fn missing_config_yields_defaults_without_creating_anything() {
+        let dir = std::env::temp_dir().join(format!("loom_config_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = read_config(&dir.join("config.json"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
 }
 

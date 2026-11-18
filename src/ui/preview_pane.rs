@@ -194,7 +194,8 @@ impl PreviewController {
             return;
         }
 
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let metadata = std::fs::metadata(&path).ok();
+        let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -205,6 +206,15 @@ impl PreviewController {
         let is_text = mime.as_deref().is_some_and(|m| m.starts_with("text/"));
         let other_info =
             preview_info::other_summary(mime.as_deref().unwrap_or(content_type.as_str()), size);
+
+        // A FIFO/device named like an image or text file must never be
+        // read: `Texture::from_filename` would block the main thread on a
+        // FIFO until a writer appears.
+        if metadata.is_some_and(|m| !m.is_file()) {
+            self.stack.set_visible_child_name("empty");
+            self.set_info(&other_info);
+            return;
+        }
 
         if is_image {
             match gtk::gdk::Texture::from_filename(&path) {
@@ -319,13 +329,21 @@ fn set_info_label(label: &gtk::Label, text: &str) {
     label.set_visible(!text.is_empty());
 }
 
-/// Reads at most `max` bytes from the start of `path`.
+/// Reads at most `max` bytes from the start of `path`, which must be a
+/// regular file (see `file_ops::open_regular`: the file may have been
+/// replaced by a FIFO since `show()` checked it).
 async fn read_head(path: &Path, max: u64) -> Option<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path).await.ok()?;
-    let mut buf = Vec::new();
-    file.take(max).read_to_end(&mut buf).await.ok()?;
-    Some(buf)
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let file = crate::core::file_ops::open_regular(&path).ok()?;
+        let mut buf = Vec::new();
+        file.take(max).read_to_end(&mut buf).ok()?;
+        Some(buf)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Builds the preview panel widget plus its controller. The widget is a

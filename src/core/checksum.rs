@@ -48,7 +48,7 @@ pub fn hash_reader<R: Read>(
 }
 
 pub fn hash_file(path: &Path, cancel: &AtomicBool) -> std::io::Result<Option<Checksums>> {
-    hash_reader(std::fs::File::open(path)?, cancel)
+    hash_reader(crate::core::file_ops::open_regular(path)?, cancel)
 }
 
 /// Which digest a pasted hash could be, going by hex length alone.

@@ -239,7 +239,13 @@ fn build_index_blocking(
                 }
             };
             if fits_size_budget {
-                match std::fs::read_to_string(&path) {
+                // `open_regular`, not `read_to_string`: a FIFO named
+                // `*.conf` would otherwise block the whole index build.
+                let read = crate::core::file_ops::open_regular(&path).and_then(|mut f| {
+                    let mut content = String::new();
+                    std::io::Read::read_to_string(&mut f, &mut content).map(|_| content)
+                });
+                match read {
                     Ok(content) => {
                         config_bytes_used += content.len() as u64;
                         result.config_files.push(ConfigFileEntry { path, content });

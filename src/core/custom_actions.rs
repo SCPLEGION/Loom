@@ -23,6 +23,11 @@ fn shell_quote(s: &str) -> String {
 /// `shell_quote`. Placeholders not present in `command` are simply never
 /// substituted - a command with no `%f`/`%d` at all (e.g. "open a terminal
 /// here") is valid and runs as-is.
+///
+/// Single pass over `command`, never chained `str::replace` calls: with
+/// `.replace("%f", ..).replace("%d", ..)` a filename containing `%d` gets
+/// the quoted directory spliced *inside* its own quotes, which closes them
+/// and leaves the directory path unquoted in the shell string.
 pub fn substitute(command: &str, selected: &[PathBuf], current_dir: &Path) -> String {
     let quoted_files = selected
         .iter()
@@ -30,9 +35,24 @@ pub fn substitute(command: &str, selected: &[PathBuf], current_dir: &Path) -> St
         .collect::<Vec<_>>()
         .join(" ");
     let quoted_dir = shell_quote(&current_dir.to_string_lossy());
-    command
-        .replace("%f", &quoted_files)
-        .replace("%d", &quoted_dir)
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(pos) = rest.find('%') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some(tail) = after.strip_prefix('f') {
+            out.push_str(&quoted_files);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix('d') {
+            out.push_str(&quoted_dir);
+            rest = tail;
+        } else {
+            out.push('%');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Runs `command` (already-substituted, see `substitute`) via `sh -c` -
@@ -89,6 +109,27 @@ mod tests {
             !result.contains("rm -rf ~ #';"),
             "the injection must not appear as a bare, executable command"
         );
+    }
+
+    #[test]
+    fn placeholders_inside_a_substituted_filename_are_not_expanded_again() {
+        // A filename containing `%d` must stay literal: expanding it would
+        // splice the quoted directory into the filename's quotes and leave
+        // the directory path unquoted (and command substitution live).
+        let file = PathBuf::from("/tmp/a%db.txt");
+        let dir = PathBuf::from("/tmp/$(touch pwned)");
+        let result = substitute("echo %f %d", &[file], &dir);
+        assert_eq!(result, "echo '/tmp/a%db.txt' '/tmp/$(touch pwned)'");
+
+        let file = PathBuf::from("/tmp/%f.txt");
+        let result = substitute("echo %f", &[file], Path::new("/tmp"));
+        assert_eq!(result, "echo '/tmp/%f.txt'");
+    }
+
+    #[test]
+    fn unknown_percent_sequences_are_left_alone() {
+        let result = substitute("printf '%s 100%' %d", &[], Path::new("/tmp"));
+        assert_eq!(result, "printf '%s 100%' '/tmp'");
     }
 
     #[test]

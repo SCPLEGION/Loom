@@ -627,10 +627,14 @@ fn add_path_to_zip<W: Write + std::io::Seek>(
         for entry in entries {
             add_path_to_zip(writer, &entry, base, options)?;
         }
+    } else if !meta.is_file() {
+        // FIFO/socket/device: no content to store, and opening a FIFO
+        // would block until a writer appears.
+        tracing::warn!("skipping special file (not stored in .zip): {:?}", path);
     } else {
         let options = options.large_file(meta.len() >= 0xFFFF_FFFF);
         writer.start_file_from_path(name, options)?;
-        let mut f = std::fs::File::open(path)?;
+        let mut f = crate::core::file_ops::open_regular(path)?;
         std::io::copy(&mut f, writer)?;
     }
     Ok(())
@@ -740,6 +744,10 @@ fn add_path_to_7z<W: Write + std::io::Seek>(
         );
         return Ok(());
     }
+    if !meta.is_dir() && !meta.is_file() {
+        tracing::warn!("skipping special file (not stored in .7z): {:?}", path);
+        return Ok(());
+    }
     let entry = sevenz_rust2::ArchiveEntry::from_path(path, name);
     if meta.is_dir() {
         writer
@@ -755,7 +763,7 @@ fn add_path_to_7z<W: Write + std::io::Seek>(
             add_path_to_7z(writer, &entry_path, base)?;
         }
     } else {
-        let file = std::fs::File::open(path)?;
+        let file = crate::core::file_ops::open_regular(path)?;
         writer
             .push_archive_entry(entry, Some(file))
             .map_err(|e| std::io::Error::other(e.to_string()))?;

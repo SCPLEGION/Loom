@@ -194,6 +194,28 @@ pub async fn create_links(
     .expect("create_links task panicked")
 }
 
+/// Opens `path` (following symlinks) for reading only if it is a regular
+/// file. A plain `File::open` on a FIFO blocks until some writer shows up -
+/// possibly forever, wedging whatever thread asked - and a device or socket
+/// is never something to read as file content. `O_NONBLOCK` makes the open
+/// itself return immediately; the type check then runs on the opened fd, so
+/// there is no window to swap the file between check and open. (Reads on a
+/// regular file ignore `O_NONBLOCK`.)
+pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// Rejects names that can't be a single path component: empty, `.`, `..`,
 /// or containing `/` or NUL.
 pub fn validate_file_name(name: &str) -> std::io::Result<()> {
@@ -703,6 +725,7 @@ fn copy_recursive(
 }
 
 fn copy_tree(src: &Path, dst: &Path, progress: Option<&TransferProgress>) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     if is_cancelled(progress) {
         return Err(interrupted());
     }
@@ -722,12 +745,44 @@ fn copy_tree(src: &Path, dst: &Path, progress: Option<&TransferProgress>) -> std
             let entry = entry?;
             copy_tree(&entry.path(), &dst.join(entry.file_name()), progress)?;
         }
+        // After the children, whose creation bumps it. Best effort: a
+        // folder's mtime is cosmetic, unlike a file's.
+        if let Ok(modified) = meta.modified() {
+            let _ = std::fs::File::open(dst)
+                .and_then(|d| d.set_times(std::fs::FileTimes::new().set_modified(modified)));
+        }
         Ok(())
-    } else {
+    } else if meta.file_type().is_fifo() {
+        // Reading a FIFO would block on its writer; copy the node instead,
+        // like `cp -R` does.
+        use std::os::unix::ffi::OsStrExt;
+        if dst.symlink_metadata().is_ok() {
+            return Err(already_exists(dst));
+        }
+        let c_dst = std::ffi::CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL")
+        })?;
+        // SAFETY: `c_dst` is a live, NUL-terminated CString.
+        if unsafe { libc::mkfifo(c_dst.as_ptr(), meta.permissions().mode() & 0o7777) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if let Some(p) = progress {
+            p.files_done.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    } else if meta.is_file() {
         if dst.symlink_metadata().is_ok() {
             return Err(already_exists(dst));
         }
         copy_file(src, dst, &meta, progress)
+    } else {
+        // Socket or device node: no content to copy, and recreating a
+        // device needs root. Fail the item rather than hang or fake it, so a
+        // cross-device move never deletes a source it didn't reproduce.
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("cannot copy special file {}", src.display()),
+        ))
     }
 }
 
@@ -743,7 +798,7 @@ fn copy_file(
     progress: Option<&TransferProgress>,
 ) -> std::io::Result<()> {
     use std::io::{Read, Write};
-    let mut input = std::fs::File::open(src)?;
+    let mut input = open_regular(src)?;
     let mut output = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -764,6 +819,11 @@ fn copy_file(
             }
         }
         output.set_permissions(meta.permissions())?;
+        // Keep the source's modification time, like `cp -p`/Nautilus; a
+        // copy stamped "now" breaks sort-by-date and backup tools.
+        if let Ok(modified) = meta.modified() {
+            output.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+        }
         Ok(())
     })();
     drop(output);
@@ -890,7 +950,18 @@ pub async fn copy_paths_with_progress(
         (done, None)
     })
     .await
-    .expect("copy_paths task panicked")
+    .unwrap_or_else(task_panicked)
+}
+
+/// A panicking transfer must still report back: the caller restores the
+/// trashed originals of a Replace and clears the progress strip only when
+/// it gets an outcome. What completed before the panic is unknown, so the
+/// whole batch reports as not done.
+fn task_panicked(e: tokio::task::JoinError) -> TransferOutcome {
+    (
+        Vec::new(),
+        Some(std::io::Error::other(format!("transfer task failed: {e}"))),
+    )
 }
 
 fn remove_any(path: &Path) {
@@ -940,7 +1011,7 @@ pub async fn move_paths_with_progress(
         (done, None)
     })
     .await
-    .expect("move_paths task panicked")
+    .unwrap_or_else(task_panicked)
 }
 
 fn move_one(src: &Path, dst: &Path, progress: Option<&TransferProgress>) -> std::io::Result<()> {
@@ -965,6 +1036,14 @@ fn move_one(src: &Path, dst: &Path, progress: Option<&TransferProgress>) -> std:
                 remove_any(dst);
                 return Err(e);
             }
+            // The copy must be on disk before the only other copy goes: a
+            // crash between the delete and writeback would lose the data.
+            // The parent, not `dst`: a copied symlink may dangle.
+            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+            if let Err(e) = sync_filesystem_of(parent) {
+                remove_any(dst);
+                return Err(e);
+            }
             let removed = if src.symlink_metadata()?.is_dir() {
                 std::fs::remove_dir_all(src)
             } else {
@@ -982,6 +1061,18 @@ fn move_one(src: &Path, dst: &Path, progress: Option<&TransferProgress>) -> std:
         }
         Err(e) => Err(e),
     }
+}
+
+/// `syncfs(2)` on the filesystem holding `path`: one call flushes a whole
+/// copied tree, instead of an fsync per file.
+fn sync_filesystem_of(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path)?;
+    // SAFETY: `file` keeps the fd open for the duration of the call.
+    if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Same as `move_paths` but used by undo/redo with exact endpoints.
@@ -1545,5 +1636,66 @@ mod tests {
         let (kept, restore) = partition_replaced(trashed, &completed);
         assert_eq!(kept, vec!["old-a"]);
         assert_eq!(restore, vec!["old-b"]);
+    }
+
+    fn mkfifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+    }
+
+    #[tokio::test]
+    async fn copy_keeps_the_source_modification_time() {
+        let dir = scratch_dir("copy_mtime");
+        let src = dir.join("old.txt");
+        std::fs::write(&src, b"x").unwrap();
+        let then =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(then))
+            .unwrap();
+        let dst = dir.join("copy.txt");
+        let (_, err) = copy_paths(vec![(src, dst.clone())]).await;
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(std::fs::metadata(&dst).unwrap().modified().unwrap(), then);
+    }
+
+    #[test]
+    fn open_regular_rejects_a_fifo_without_blocking() {
+        let dir = scratch_dir("open_regular_fifo");
+        let fifo = dir.join("pipe.txt");
+        mkfifo(&fifo);
+        let err = open_regular(&fifo).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        std::fs::write(dir.join("plain.txt"), b"x").unwrap();
+        assert!(open_regular(&dir.join("plain.txt")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn copying_a_folder_with_a_fifo_recreates_the_fifo_instead_of_hanging() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = scratch_dir("copy_fifo");
+        let src = dir.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        mkfifo(&src.join("pipe"));
+
+        let dst = dir.join("dst");
+        let copy = copy_paths(vec![(src.clone(), dst.clone())]);
+        let (done, err) = tokio::time::timeout(std::time::Duration::from_secs(5), copy)
+            .await
+            .expect("copying a FIFO must not block");
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(done.len(), 1);
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"hello");
+        assert!(
+            std::fs::symlink_metadata(dst.join("pipe"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
     }
 }
