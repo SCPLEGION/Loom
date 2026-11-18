@@ -1017,7 +1017,7 @@ impl AppState {
         };
         let description = op.description();
         let (sender, receiver) = async_channel::unbounded::<
-            Result<crate::core::undo::UndoOp, crate::core::undo::UndoError>,
+            Result<crate::core::undo::UndoOp, Box<crate::core::undo::UndoError>>,
         >();
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = crate::core::undo::perform_undo(op).await;
@@ -1056,7 +1056,7 @@ impl AppState {
         };
         let description = op.description();
         let (sender, receiver) = async_channel::unbounded::<
-            Result<crate::core::undo::UndoOp, crate::core::undo::UndoError>,
+            Result<crate::core::undo::UndoOp, Box<crate::core::undo::UndoError>>,
         >();
         crate::core::runtime::RUNTIME.spawn(async move {
             let result = crate::core::undo::perform_redo(op).await;

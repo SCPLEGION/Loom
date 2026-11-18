@@ -158,7 +158,7 @@ impl UndoStack {
 /// onto the redo stack - usually `op` itself unchanged, EXCEPT `Trash`:
 /// restoring invalidates the old `TrashItem`s (their ids no longer exist in
 /// the trash), so a subsequent redo must re-delete and capture a fresh set.
-pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, UndoError> {
+pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, Box<UndoError>> {
     match op {
         UndoOp::Batch(mut ops) => {
             let mut done_rev = Vec::with_capacity(ops.len());
@@ -170,11 +170,11 @@ pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, UndoError> {
                         ops.extend(e.remaining);
                         done_rev.extend(e.completed);
                         done_rev.reverse();
-                        return Err(UndoError {
+                        return Err(Box::new(UndoError {
                             message: e.message,
                             remaining: batch_of(ops),
                             completed: batch_of(done_rev),
-                        });
+                        }));
                     }
                 }
             }
@@ -183,10 +183,12 @@ pub async fn perform_undo(op: UndoOp) -> Result<UndoOp, UndoError> {
         }
         other => {
             let keep = other.clone();
-            undo_single(other).await.map_err(|message| UndoError {
-                message,
-                remaining: Some(keep),
-                completed: None,
+            undo_single(other).await.map_err(|message| {
+                Box::new(UndoError {
+                    message,
+                    remaining: Some(keep),
+                    completed: None,
+                })
             })
         }
     }
@@ -273,7 +275,7 @@ async fn undo_single(op: UndoOp) -> Result<UndoOp, String> {
 
 /// Executes `op` forward again (a redo). Mirror of `perform_undo` - see its
 /// doc comment for the `Trash` round-trip rationale.
-pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, UndoError> {
+pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, Box<UndoError>> {
     match op {
         UndoOp::Batch(mut ops) => {
             ops.reverse(); // pop from the front of the original order
@@ -285,11 +287,11 @@ pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, UndoError> {
                         let mut remaining: Vec<UndoOp> = e.remaining.into_iter().collect();
                         remaining.extend(ops.into_iter().rev());
                         done.extend(e.completed);
-                        return Err(UndoError {
+                        return Err(Box::new(UndoError {
                             message: e.message,
                             remaining: batch_of(remaining),
                             completed: batch_of(done),
-                        });
+                        }));
                     }
                 }
             }
@@ -297,10 +299,12 @@ pub async fn perform_redo(op: UndoOp) -> Result<UndoOp, UndoError> {
         }
         other => {
             let keep = other.clone();
-            redo_single(other).await.map_err(|message| UndoError {
-                message,
-                remaining: Some(keep),
-                completed: None,
+            redo_single(other).await.map_err(|message| {
+                Box::new(UndoError {
+                    message,
+                    remaining: Some(keep),
+                    completed: None,
+                })
             })
         }
     }
