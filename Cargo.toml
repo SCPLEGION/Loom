@@ -1,6 +1,6 @@
 [package]
 name = "loom"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 description = "Native GTK4/libadwaita file manager for Linux (Wayland-first)"
 license = "GPL-3.0-or-later"

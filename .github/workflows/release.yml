@@ -11,7 +11,7 @@ env:
 jobs:
   fmt:
     name: cargo fmt --check
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -21,7 +21,7 @@ jobs:
 
   clippy:
     name: cargo clippy -D warnings
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     # See ci.yml's clippy job for why this runs in an Arch container rather
     # than bare ubuntu-latest + apt (gtk4-rs's "v4_22" feature needs GTK4
     # >= 4.21, which Ubuntu's own gtk4 apt package doesn't provide).
@@ -40,7 +40,7 @@ jobs:
 
   test:
     name: cargo test
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     container:
       image: archlinux:latest
     steps:
@@ -63,14 +63,12 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            platform: linux/amd64
             image: archlinux:latest
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            platform: linux/arm64
             image: fedora:rawhide
-    runs-on: ${{ matrix.runner }}
-    container:
-      image: ${{ matrix.image }}
+    runs-on: [self-hosted, linux, x64]
     defaults:
       run:
         shell: bash
@@ -80,25 +78,41 @@ jobs:
     # crate builds. `test` still runs and reports independently.
     needs: [fmt, clippy]
     steps:
-      - name: Install Arch build dependencies
-        if: matrix.arch == 'x86_64'
-        run: pacman -Sy --noconfirm base-devel git curl gtk4 libadwaita pkgconf
-      - name: Install Fedora build dependencies
-        if: matrix.arch == 'aarch64'
-        run: dnf install -y gcc gcc-c++ make cmake perl git tar gzip pkgconf-pkg-config gtk4-devel libadwaita-devel
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
+      - name: Enable ARM64 emulation
+        if: matrix.arch == 'aarch64'
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - name: Compile release binary
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          mkdir -p release-bin
+          docker run --rm --pull=always --platform "$PLATFORM" \
+            -v "$GITHUB_WORKSPACE:/src:ro" -w /src \
+            -v "$GITHUB_WORKSPACE/release-bin:/out" -e ARCH "$IMAGE" bash -eu -c '
+              test "$(uname -m)" = "$ARCH"
+              case "$ARCH" in
+                x86_64) pacman -Syu --noconfirm base-devel rust git cmake gtk4 libadwaita pkgconf ;;
+                aarch64) dnf install -y cargo rust gcc gcc-c++ make cmake perl git pkgconf-pkg-config gtk4-devel libadwaita-devel binutils ;;
+              esac
+              cargo build --release --locked --target-dir /tmp/loom-target
+              if [[ "$ARCH" == aarch64 ]]; then
+                readelf -h /tmp/loom-target/release/loom | grep -Eq "Machine: +AArch64"
+              fi
+              install -m755 /tmp/loom-target/release/loom /out/loom
+            '
 
       - name: Package release tarball
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          test "$(uname -m)" = "${{ matrix.arch }}"
           stage="loom-${version}-${{ matrix.arch }}-linux"
           mkdir -p "$stage"
-          cp target/release/loom "$stage/"
+          cp release-bin/loom "$stage/"
           cp README.md LICENSE "$stage/"
           cp data/io.github.scplegion.Loom.desktop "$stage/"
           cp data/icons/io.github.scplegion.Loom.svg "$stage/"
@@ -114,7 +128,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: write
     steps:
