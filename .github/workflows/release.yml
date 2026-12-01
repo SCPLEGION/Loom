@@ -57,22 +57,35 @@ jobs:
       - name: cargo test (under Xvfb - a couple of tests touch real GTK init)
         run: xvfb-run --auto-servernum cargo test --all-targets -- --skip plugins::registry
 
-  publish:
-    name: Build release binary and publish GitHub Release
-    runs-on: ubuntu-latest
+  build:
+    name: Build Linux release (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            image: archlinux:latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: fedora:rawhide
+    runs-on: ${{ matrix.runner }}
     container:
-      image: archlinux:latest
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
     # See ci.yml's `build` job for why `test` isn't in this list: a known,
     # pre-existing, timing-dependent crash in the Lua plugin test harness
     # aborts the whole test binary intermittently, unrelated to whether the
     # crate builds. `test` still runs and reports independently.
     needs: [fmt, clippy]
-    permissions:
-      contents: write
     steps:
-      - name: Install toolchain + GTK4 / libadwaita dev headers
-        run: |
-          pacman -Sy --noconfirm base-devel git curl gtk4 libadwaita pkgconf
+      - name: Install Arch build dependencies
+        if: matrix.arch == 'x86_64'
+        run: pacman -Sy --noconfirm base-devel git curl gtk4 libadwaita pkgconf
+      - name: Install Fedora build dependencies
+        if: matrix.arch == 'aarch64'
+        run: dnf install -y gcc gcc-c++ make cmake perl git tar gzip pkgconf-pkg-config gtk4-devel libadwaita-devel
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -82,7 +95,8 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          stage="loom-${version}-x86_64-linux"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          stage="loom-${version}-${{ matrix.arch }}-linux"
           mkdir -p "$stage"
           cp target/release/loom "$stage/"
           cp README.md LICENSE "$stage/"
@@ -92,9 +106,26 @@ jobs:
           tar -czf "${stage}.tar.gz" "$stage"
           echo "ASSET=${stage}.tar.gz" >> "$GITHUB_ENV"
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loom-${{ matrix.arch }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: loom-*
+          path: assets
+          merge-multiple: true
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ env.ASSET }}
+          files: assets/*.tar.gz
           generate_release_notes: true
           fail_on_unmatched_files: true

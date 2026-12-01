@@ -75,15 +75,15 @@ missing.
 
 ## Installing
 
-### Prebuilt release (any distro, x86_64)
+### Prebuilt release (Linux, x86_64 and aarch64)
 
-Download the `loom-<version>-x86_64-linux.tar.gz` asset from the
+Download the `loom-<version>-<arch>-linux.tar.gz` asset matching `uname -m` from the
 [Releases](https://github.com/SCPLEGION/Loom/releases)
 page, extract it, and run the bundled installer:
 
 ```bash
-tar -xzf loom-*-x86_64-linux.tar.gz
-cd loom-*-x86_64-linux
+tar -xzf loom-*-"$(uname -m)"-linux.tar.gz
+cd loom-*-"$(uname -m)"-linux
 ./install.sh          # installs to ~/.local; run with sudo for /usr/local
 ```
 

@@ -3,14 +3,12 @@
 # VCS package: no tagged release exists yet, so this tracks git HEAD.
 # Once a real release is tagged, split this into a non-git `ultimate-file-manager`
 # PKGBUILD (source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")).
-#
-# Only tested on x86_64 - drop the arch= restriction once verified elsewhere.
 
 pkgname=loom-git
 pkgver=r19.0000000
 pkgrel=1
 pkgdesc="Native GTK4/libadwaita file manager with a Lua plugin system, syntax-highlighted preview, and full archive support"
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 url="https://github.com/SCPLEGION/Loom"
 license=('GPL-3.0-or-later')
 depends=('gtk4' 'libadwaita' 'glib2' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
