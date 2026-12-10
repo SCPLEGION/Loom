@@ -1,4 +1,5 @@
 /target
+/dist
 /graphify-out
 
 # added when publishing to GitHub

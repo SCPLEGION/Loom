@@ -65,9 +65,8 @@ jobs:
           - arch: x86_64
             platform: linux/amd64
             image: archlinux:latest
-          - arch: aarch64
-            platform: linux/arm64
-            image: fedora:rawhide
+          # aarch64 is built locally with scripts/build-arm64.sh and
+          # attached to the release by hand.
     runs-on: [self-hosted, linux, x64]
     defaults:
       run:
@@ -79,11 +78,6 @@ jobs:
     needs: [fmt, clippy]
     steps:
       - uses: actions/checkout@v4
-      - name: Enable ARM64 emulation
-        if: matrix.arch == 'aarch64'
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: arm64
       - name: Compile release binary
         env:
           ARCH: ${{ matrix.arch }}
@@ -95,14 +89,8 @@ jobs:
             -v "$GITHUB_WORKSPACE:/src:ro" -w /src \
             -v "$GITHUB_WORKSPACE/release-bin:/out" -e ARCH "$IMAGE" bash -eu -c '
               test "$(uname -m)" = "$ARCH"
-              case "$ARCH" in
-                x86_64) pacman -Syu --noconfirm base-devel rust git cmake gtk4 libadwaita pkgconf ;;
-                aarch64) dnf install -y cargo rust gcc gcc-c++ make cmake perl git pkgconf-pkg-config gtk4-devel libadwaita-devel binutils ;;
-              esac
+              pacman -Syu --noconfirm base-devel rust git cmake gtk4 libadwaita pkgconf
               cargo build --release --locked --target-dir /tmp/loom-target
-              if [[ "$ARCH" == aarch64 ]]; then
-                readelf -h /tmp/loom-target/release/loom | grep -Eq "Machine: +AArch64"
-              fi
               install -m755 /tmp/loom-target/release/loom /out/loom
             '
 
