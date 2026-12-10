@@ -4,9 +4,11 @@
 # (--platform linux/arm64), then packaged with README, LICENSE, the .desktop
 # file, the icon and install.sh.
 #
-#   scripts/build-arm64.sh            build in a container (docker or podman)
-#   scripts/build-arm64.sh --native   build with the host toolchain instead
-#                                   (only when the host is aarch64)
+#   scripts/build-arm64.sh              auto: on an aarch64 host build natively
+#                                     right away; otherwise ask whether to
+#                                     build in an emulated container
+#   scripts/build-arm64.sh --native     force a native build (aarch64 host only)
+#   scripts/build-arm64.sh --container  force a container build, no question
 #
 # Output: dist/loom-<version>-aarch64-linux.tar.gz
 #
@@ -98,8 +100,25 @@ build_in_container() {
 [[ -n "$version" ]] || die "could not read version from Cargo.toml"
 mkdir -p "$dist"
 
+auto() {
+    if [[ "$(uname -m)" == "$arch" ]]; then
+        build_native
+        return
+    fi
+    if [[ ! -t 0 ]]; then
+        die "host is $(uname -m), not $arch; pass --container to build in an emulated container"
+    fi
+    local answer
+    read -r -p "Host is $(uname -m), not $arch. Build in an emulated $image container? [y/N] " answer
+    case "$answer" in
+        [yYtT]*) build_in_container ;;
+        *) echo "Aborted." ;;
+    esac
+}
+
 case "${1:-}" in
-    "") build_in_container ;;
+    "") auto ;;
+    --container) build_in_container ;;
     --native) build_native ;;
     -h | --help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//' ;;
     *) die "unknown option '$1' (see --help)" ;;
